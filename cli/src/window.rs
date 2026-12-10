@@ -437,7 +437,7 @@ fn settings_json(ctx: &Ctx) -> String {
 
 /// The client's settings the in-game menu (F2) has too, with the client's defaults. The launcher writes them
 /// to larp\mods\vimp.ini, and a running game picks the change up within a second.
-const GAME_SETTINGS: [(&str, &str); 11] = [
+const GAME_SETTINGS: [(&str, &str); 13] = [
     ("debug", "0"),
     ("tags", "1"),
     ("tag_range", "150"),
@@ -449,6 +449,8 @@ const GAME_SETTINGS: [(&str, &str); 11] = [
     ("voice_mode", "ptt"),
     ("voice_volume", "1"),
     ("mic_gain", "1"),
+    ("voice_input_device", ""),
+    ("voice_output_device", ""),
 ];
 
 /// The client's vimp.ini: in the mods folder of the larp the launcher plays with.
@@ -472,6 +474,9 @@ fn check_game_setting(key: &str, value: &str) -> Result<String, String> {
         "ui_scale" => range(0.5, 3.0),
         "voice_volume" => range(0.0, 2.0),
         "mic_gain" => range(0.0, 4.0),
+        // Windows' endpoint ids ("{0.0.1.00000000}.{guid}"); "" is the default device.
+        "voice_input_device" | "voice_output_device" if v.len() <= 300 && !v.chars().any(|c| c.is_control() || c == '[' || c == ']') => Ok(v.to_string()),
+        "voice_input_device" | "voice_output_device" => Err(format!("{key}: not a device id")),
         _ => Err(format!("unknown setting {key}")),
     }
 }
@@ -574,6 +579,8 @@ struct Host {
     proxy: EventLoopProxy<UserEvent>,
     refresh: Sender<()>,
     hosted: Mutex<Option<Hosted>>,
+    /// The microphone, while Settings tests it.
+    mic: Mutex<Option<crate::audio::MicTest>>,
 }
 
 impl Host {
@@ -677,6 +684,62 @@ impl Host {
                     let _ = self.refresh.send(());
                 }
             }
+            "audio_devices" => {
+                let me = self.clone();
+                std::thread::spawn(move || {
+                    let list = |input: bool| {
+                        crate::audio::devices(input)
+                            .iter()
+                            .map(|d| format!("{{\"id\":{},\"name\":{},\"default\":{}}}", jstr(&d.id), jstr(&d.name), d.default))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    me.eval(format!("window.vimp.audio&&window.vimp.audio({{inputs:[{}],outputs:[{}]}})", list(true), list(false)));
+                });
+            }
+            "mic_test" => {
+                // A new one replaces the old one (another device, hearing yourself on or off).
+                let mut mic = self.mic.lock().unwrap();
+                *mic = None;
+                if field(msg, "on").as_deref() != Some("true") {
+                    return;
+                }
+                let me = self.clone();
+                let last = Mutex::new((Instant::now(), 0f32));
+                let level = Box::new(move |rms: f32| {
+                    // 25 times a second, the loudest of what came since.
+                    let mut l = last.lock().unwrap();
+                    l.1 = l.1.max(rms);
+                    if l.0.elapsed() >= Duration::from_millis(40) || rms == 0.0 {
+                        me.eval(format!("window.vimp.level&&window.vimp.level({:.3})", crate::audio::meter(l.1)));
+                        *l = (Instant::now(), 0.0);
+                    }
+                });
+                let gain = field(msg, "gain").and_then(|g| g.parse::<f32>().ok()).filter(|g| (0.0..=4.0).contains(g)).unwrap_or(1.0);
+                match crate::audio::MicTest::start(
+                    &field(msg, "input").unwrap_or_default(),
+                    &field(msg, "output").unwrap_or_default(),
+                    field(msg, "monitor").as_deref() == Some("true"),
+                    gain,
+                    level,
+                ) {
+                    Ok(t) => *mic = Some(t),
+                    Err(e) => {
+                        drop(mic);
+                        self.notice("bad", &e);
+                        self.eval("window.vimp.level&&window.vimp.level(-1)".into());
+                    }
+                }
+            }
+            "sound_test" => {
+                let me = self.clone();
+                let out = field(msg, "output").unwrap_or_default();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::audio::play_test(&out) {
+                        me.notice("bad", &e);
+                    }
+                });
+            }
             "host_stop" => {
                 if self.stop_hosted() {
                     self.notice("info", "The server stopped.");
@@ -707,7 +770,7 @@ impl Host {
                     for (k, _) in GAME_SETTINGS {
                         let Some(v) = field(msg, k) else { continue };
                         match check_game_setting(k, &v) {
-                            Ok(v) if ini.get("vimp", k).as_deref() != Some(v.as_str()) => {
+                            Ok(v) if ini.get("vimp", k).unwrap_or_default() != v => {
                                 ini.set("vimp", k, &v);
                                 changed = true;
                             }
@@ -1088,7 +1151,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot open the window: {e}"))?;
 
     let (refresh, wake) = channel::<()>();
-    let host = Arc::new(Host { proxy: proxy.clone(), refresh, hosted: Mutex::new(None) });
+    let host = Arc::new(Host { proxy: proxy.clone(), refresh, hosted: Mutex::new(None), mic: Mutex::new(None) });
 
     // The server list, every few seconds or when something changed.
     {
@@ -1207,6 +1270,10 @@ mod tests {
         assert!(check_game_setting("ui_scale", "9").is_err());
         assert_eq!(check_game_setting("voice_mode", "open"), Ok("open".into()));
         assert!(check_game_setting("server", "1").is_err());
+        let mic = "{0.0.1.00000000}.{8a3f1c52-07b1-4c1e-9d8e-2a4b6c8d0e1f}";
+        assert_eq!(check_game_setting("voice_input_device", mic), Ok(mic.into()));
+        assert_eq!(check_game_setting("voice_output_device", ""), Ok("".into()));
+        assert!(check_game_setting("voice_input_device", "a\nb").is_err());
         assert!(GAME_SETTINGS.iter().all(|(k, d)| check_game_setting(k, d).is_ok()));
     }
 
