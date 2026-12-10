@@ -600,7 +600,7 @@ impl Core {
                     }
                     blob::KIND_HELLO_CHAT if !p.chat => {
                         p.chat = true;
-                        let hi = format!("Welcome to {}. T to chat.", self.cfg.name);
+                        let hi = format!("Welcome to {}. Enter to chat.", self.cfg.name);
                         self.chat_to(id, 0, "", &hi);
                     }
                     blob::KIND_CHAT => self.on_chat(id, &body),
