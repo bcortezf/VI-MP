@@ -1,0 +1,170 @@
+# Builds VI:MP on Windows and publishes a GitHub release. Two ways to start it:
+#   - a push to main or develop that changes `version` in cli/Cargo.toml to one with no release yet:
+#     the workflow makes the tag v<version> on that commit itself;
+#   - pushing a tag v<version> by hand.
+#   0.2.5          -> normal release, marked latest (Stable channel)
+#   0.2.5-beta.1   -> pre-release (Beta channel); any version with a "-" suffix is a pre-release
+# A tag must match `version` in cli/Cargo.toml (tags with "-ci." are test builds and skip that check).
+# Notes come from docs/releases/<tag>.md when it exists, otherwise GitHub writes them from the commits;
+# the SHA-256 list is added at the end either way. See docs/UPDATES.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main, develop]
+    paths: ['cli/Cargo.toml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # ACDevkit/vicehook, branch larp-support; third_party/vicehook-patches is applied on top.
+  VICEHOOK_REPO: https://github.com/ACDevkit/vicehook
+  VICEHOOK_COMMIT: a204bbbc2bf056a11dd3f5813e0d8736288297d9
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $cargo = (Select-String -Path cli/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+            $ver = $tag -replace '^v', ''
+            if ($ver -ne $cargo -and $ver -notmatch '-ci\.') { throw "tag $tag does not match cli/Cargo.toml version $cargo" }
+          } else {
+            $ver = $cargo
+            $tag = "v$ver"
+            gh api "repos/${{ github.repository }}/git/ref/tags/$tag" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Tag $tag already exists: nothing to release."
+              "skip=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') { throw "version $ver is not X.Y.Z or X.Y.Z-suffix" }
+          $pre = if ($ver.Contains('-')) { 'true' } else { 'false' }
+          "skip=false" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "prerelease=$pre" >> $env:GITHUB_OUTPUT
+          Write-Host "release $tag, prerelease $pre (cli/Cargo.toml: $cargo)"
+          exit 0  # the tag lookup above leaves a failing exit code when the tag is new
+
+      - name: Rust toolchain
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.ver.outputs.skip != 'true'
+
+      - name: Cache libopus
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: third_party/opus
+          key: opus-1.5.2
+
+      - name: Fetch libopus
+        if: steps.ver.outputs.skip != 'true'
+        run: ./tools/fetch-opus.ps1
+
+      - name: Build ViceHook (with VI:MP's overlay patch)
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $vh = Join-Path $env:RUNNER_TEMP 'vicehook'
+          git -c init.defaultBranch=main init -q $vh
+          git -C $vh config core.autocrlf false
+          git -C $vh fetch -q --depth 1 $env:VICEHOOK_REPO $env:VICEHOOK_COMMIT
+          git -C $vh checkout -q FETCH_HEAD
+          Get-ChildItem third_party/vicehook-patches/*.patch | Sort-Object Name | ForEach-Object {
+            git -C $vh apply --whitespace=nowarn $_.FullName
+            if ($LASTEXITCODE) { throw "patch $($_.Name) does not apply" }
+          }
+          cmake -S $vh -B "$vh/build" -A x64
+          if ($LASTEXITCODE) { throw 'ViceHook configure failed' }
+          cmake --build "$vh/build" --config Release --target ViceHook
+          if ($LASTEXITCODE) { throw 'ViceHook build failed' }
+          "VICEHOOK_DIR=$vh" >> $env:GITHUB_ENV
+
+      - name: Build Rust (vimp.exe, vimp-server, vimp-bot)
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          # Static C runtime (no VC++ redistributable), and no build-machine paths in the binaries.
+          RUSTFLAGS: -C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=vimp
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) { throw 'cargo build failed' }
+          cargo test --release --locked -q
+          if ($LASTEXITCODE) { throw 'cargo test failed' }
+
+      - name: Build vimp.asi
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          cmake -S client -B build/client -A x64 "-DVICEHOOK_DIR=$env:VICEHOOK_DIR"
+          if ($LASTEXITCODE) { throw 'vimp.asi configure failed' }
+          cmake --build build/client --config Release --target vimp
+          if ($LASTEXITCODE) { throw 'vimp.asi build failed' }
+
+      - name: Package
+        if: steps.ver.outputs.skip != 'true'
+        run: ./tools/package-release.ps1 -Version '${{ steps.ver.outputs.version }}' -ViceHook $env:VICEHOOK_DIR -Out dist
+
+      - uses: actions/upload-artifact@v4
+        if: steps.ver.outputs.skip != 'true'
+        with:
+          name: VI-MP-${{ steps.ver.outputs.tag }}-windows-x64
+          path: dist/*.zip
+
+      - name: Publish release
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.ver.outputs.tag }}'
+          $ver = '${{ steps.ver.outputs.version }}'
+          $zip = "dist/VI-MP-v$ver-windows-x64.zip"
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          $own = "docs/releases/$tag.md"
+          if (Test-Path $own) {
+            Get-Content -Raw $own | Set-Content -NoNewline $notes
+          } else {
+            $gen = gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name=$tag --jq .body
+            if ($LASTEXITCODE) { $gen = '' }
+            ("**Experimental.** VI:MP is an early multiplayer mod for GTA VI running under larp. Expect bugs and back up your saves.`n`nSee ``README-RELEASE.txt`` in the zip to install and play.`n`n" + ($gen -join "`n")) | Set-Content -NoNewline $notes
+          }
+          $sums = Get-Content dist/SHA256SUMS.txt
+          Add-Content $notes "`n`n## SHA-256`n`n``````"
+          Add-Content $notes $sums
+          Add-Content $notes '```'
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists: replacing its zip only."
+            gh release upload $tag $zip --clobber
+          } else {
+            $flags = @('--title', "VI:MP v$ver", '--notes-file', $notes)
+            if ('${{ github.ref_type }}' -eq 'tag') { $flags += '--verify-tag' } else { $flags += @('--target', '${{ github.sha }}') }
+            if ('${{ steps.ver.outputs.prerelease }}' -eq 'true') { $flags += @('--prerelease', '--latest=false') } else { $flags += '--latest' }
+            gh release create $tag $zip @flags
+          }
+          if ($LASTEXITCODE) { throw 'publishing the release failed' }
