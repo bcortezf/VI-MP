@@ -3,12 +3,12 @@
 # types a chat line with T and takes screenshots with the ViceHook overlay. Honours the JUEGO-EN-USO.txt lock and puts
 # back the vimp.asi that was in mods.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\ui-test.ps1 [-Minutes 3] [-Say "hola a todos"]
+#   powershell -ExecutionPolicy Bypass -File tools\ui-test.ps1 [-Minutes 3] [-Say "hello everyone"]
 param(
     [int]$Minutes = 3,
     [string]$Profile = 'Larp 1',
-    [string]$Name = 'Benja',
-    [string]$Say = 'hola a todos, voy al puerto',
+    [string]$Name = 'Player',
+    [string]$Say = 'hello everyone, heading to the port',
     [string]$Extra = '',
     [double]$Ahead = 4.5
 )
@@ -53,7 +53,7 @@ public static class U {
 [U]::SetProcessDPIAware() | Out-Null
 
 $root = Split-Path $PSScriptRoot -Parent
-$lock = 'C:\Projects\VIctory-runs\JUEGO-EN-USO.txt'
+$lock = if ($env:VIMP_LOCK) { $env:VIMP_LOCK } else { "$root\runs\JUEGO-EN-USO.txt" }
 $stamp = Get-Date -Format yyyyMMdd-HHmmss
 $out = "$root\runs\ui\$stamp"
 New-Item -ItemType Directory -Force $out | Out-Null
