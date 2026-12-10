@@ -8,8 +8,8 @@ name=
 model=auto
 ; What to show a player whose model can't be created here (Jason and Lucia can't, for now).
 fallback_model=32EDCFD0174003E8
-; Test bench (hito 2). probe: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
-probe=1
+; Test bench. probe=1: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
+probe=0
 ; mirror=1: a copy of you, mirror_delay_ms behind and mirror_offset (x,y m) aside, driven as a remote player is;
 ; every 10 s vimp.log says how far off it is. Works with no server and one game.
 mirror=0
@@ -29,8 +29,8 @@ delay_ms=120
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
 
-; debug panel and world marks (pose crosses, a YO tag over you)
-debug=1
+; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
+debug=0
 ; the key that shows and hides them (larp uses F5 to F10; ViceHook F4)
 debug_key=F11
 

@@ -366,7 +366,7 @@ fn settings_json(ctx: &Ctx) -> String {
 /// The client's settings the in-game menu (F2) has too, with the client's defaults. The launcher writes them
 /// to larp\mods\vimp.ini, and a running game picks the change up within a second.
 const GAME_SETTINGS: [(&str, &str); 11] = [
-    ("debug", "1"),
+    ("debug", "0"),
     ("tags", "1"),
     ("tag_range", "150"),
     ("players_list", "1"),

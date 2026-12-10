@@ -53,7 +53,7 @@ struct Settings {
     int delayMs = 120;                       // interpolation delay
     float teleportM = 8.0f;
     bool sendRealModel = true;               // model=auto (default): the others are asked for our own ped's model
-    bool probe = true;                       // probe=0: no natives probe in the log
+    bool probe = false;                      // probe=1: natives probe in the log (tests)
     float autotestAt[4] = {-2283.9f, -5936.5f, 2.9f, 0.0f};  // autotest_at=x,y,z,heading: the route starts here (open ground; "here": where we are)
     bool autotestTeleport = true;
     int jumpPlace = 2;                       // jump_place=clear (2, default: clear its walk order, then SET_ENTITY_COORDS), nooffset (1), coords (0)
@@ -98,7 +98,7 @@ struct Settings {
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
     int leadMs = 700;                        // lead_ms: lead aims at the timeline this far ahead
     bool autotest = false;                   // autotest=1 (or VIMP_AUTOTEST=1): walk ourselves through a fixed route, measure
-    bool debug = true;                       // debug=1: the panel and world marks
+    bool debug = false;                      // debug=1: the panel and world marks
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
 } g_cfg;
 
@@ -202,7 +202,7 @@ void loadSettings() {
     if (!g_cfg.sendRealModel) g_cfg.model = std::strtoull(model.c_str(), nullptr, 16);
     std::string fallback = iniString("fallback_model", "");
     if (!fallback.empty()) g_cfg.model = std::strtoull(fallback.c_str(), nullptr, 16);
-    g_cfg.probe = iniString("probe", "1") != "0";
+    g_cfg.probe = iniString("probe", "0") == "1";
     g_cfg.mirror = iniString("mirror", "0") == "1";
     g_cfg.mirrorDelayMs = std::atoi(iniString("mirror_delay_ms", "1500").c_str());
     std::sscanf(iniString("mirror_offset", "2,0").c_str(), "%f,%f", &g_cfg.mirrorOffset[0], &g_cfg.mirrorOffset[1]);
@@ -211,7 +211,7 @@ void loadSettings() {
     g_cfg.record = iniString("record", "0") == "1";
     std::string jm = iniString("jump_mode", "5");
     g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 15);  // 0-12, see kJumpWayCount
-    g_cfg.debug = iniString("debug", "1") != "0";
+    g_cfg.debug = iniString("debug", "0") == "1";
     g_cfg.scripts = iniString("scripts", "1") != "0";
     g_cfg.voice = iniString("voice", "1") != "0";
     {
