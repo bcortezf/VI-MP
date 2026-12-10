@@ -27,6 +27,31 @@ pub const KIND_CONVAR: u8 = 7;
 pub const KIND_CHAT: u8 = 8;
 /// Client to server, after WELCOME: "I show chat" (body: nothing). Only such clients are sent KIND_CHAT.
 pub const KIND_HELLO_CHAT: u8 = 9;
+/// Both ways, after WELCOME (body: nothing). Client: "I take vehicles the server hands me, and ask for seats".
+/// Server, in answer: "I hand vehicles over and check seats". Only such clients are sent the three below,
+/// and a client sends KIND_SEAT_REQUEST only to a server that answered (an older one ignores both).
+pub const KIND_HELLO_VEHICLES: u8 = 10;
+/// Server to client: who drives (simulates and reports) a vehicle now: `owner` (see `owner`).
+pub const KIND_OWNER: u8 = 11;
+/// Client to server: take (or leave) a seat of a vehicle (see `seat_request`).
+pub const KIND_SEAT_REQUEST: u8 = 12;
+/// Server to client: who sits in a seat now, or why a request of ours was refused (see `seat`).
+pub const KIND_SEAT: u8 = 13;
+
+/// Why a vehicle changed hands (KIND_OWNER).
+pub const OWNER_DRIVER: u8 = 1;
+/// Its driver got out: the nearest player who can take it.
+pub const OWNER_NEAREST: u8 = 2;
+/// Its owner left the server.
+pub const OWNER_LEFT: u8 = 3;
+/// The player it was handed to sent no pose of it within `vimp_server::HANDOVER_MS`.
+pub const OWNER_SILENT: u8 = 4;
+
+/// KIND_SEAT results: the seat's state (to everyone who sees the vehicle), or a refusal (to the asker).
+pub const SEAT_OK: u8 = 0;
+pub const SEAT_TAKEN: u8 = 1;
+pub const SEAT_TOO_FAR: u8 = 2;
+pub const SEAT_NO_VEHICLE: u8 = 3;
 
 /// The longest chat line, in characters; longer ones are cut.
 pub const MAX_CHAT_CHARS: usize = 150;
@@ -188,6 +213,52 @@ pub fn read_chat(b: &[u8]) -> Option<(u16, String, String)> {
     let from = u16::from_le_bytes([b[0], b[1]]);
     let mut rest = &b[2..];
     Some((from, take_str(&mut rest)?.to_string(), take_str(&mut rest)?.to_string()))
+}
+
+/// KIND_OWNER: u16 vehicle net, u16 owner (0: the server keeps it, still), u16 epoch (one more at every
+/// hand-over: a MOVE of the vehicle that carries another epoch is dropped), u8 reason (`OWNER_*`).
+pub fn owner(net: u16, owner: u16, epoch: u16, reason: u8) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.extend_from_slice(&owner.to_le_bytes());
+    v.extend_from_slice(&epoch.to_le_bytes());
+    v.push(reason);
+    v
+}
+
+pub fn read_owner(b: &[u8]) -> Option<(u16, u16, u16, u8)> {
+    let u = |i: usize| -> Option<u16> { Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?)) };
+    Some((u(0)?, u(2)?, u(4)?, *b.get(6)?))
+}
+
+/// KIND_SEAT_REQUEST: u16 vehicle net, i8 seat (-1 the driver), u8 1 take / 0 leave.
+pub fn seat_request(net: u16, seat: i8, take: bool) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.push(seat as u8);
+    v.push(take as u8);
+    v
+}
+
+pub fn read_seat_request(b: &[u8]) -> Option<(u16, i8, bool)> {
+    Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), *b.get(2)? as i8, *b.get(3)? != 0))
+}
+
+/// KIND_SEAT: u16 vehicle net, i8 seat, u16 player in it (0: free), u8 result (`SEAT_*`; with a refusal the
+/// player is whoever holds the seat, 0 if no one).
+pub fn seat(net: u16, seat: i8, player: u16, result: u8) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.push(seat as u8);
+    v.extend_from_slice(&player.to_le_bytes());
+    v.push(result);
+    v
+}
+
+pub fn read_seat(b: &[u8]) -> Option<(u16, i8, u16, u8)> {
+    Some((
+        u16::from_le_bytes(b.get(0..2)?.try_into().ok()?),
+        *b.get(2)? as i8,
+        u16::from_le_bytes(b.get(3..5)?.try_into().ok()?),
+        *b.get(5)?,
+    ))
 }
 
 /// What a player typed, made fit to show: invalid UTF-8 replaced, control characters (new lines,

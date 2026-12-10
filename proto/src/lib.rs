@@ -506,6 +506,23 @@ impl Msg {
         Some(m)
     }
 
+    /// A MOVE of a vehicle with its owner's epoch after the pose (KIND_OWNER): an older server does not read
+    /// past the pose, a newer one drops a MOVE whose epoch is not the vehicle's.
+    pub fn move_with_epoch(net: u16, seq: u32, t: u32, pose: &Pose, epoch: u16) -> Vec<u8> {
+        let mut b = Msg::Move { net, seq, t, pose: *pose }.encode();
+        b.extend_from_slice(&epoch.to_le_bytes());
+        b
+    }
+
+    /// The epoch a MOVE carries after its pose, if any (older clients send none).
+    pub fn move_epoch(b: &[u8]) -> Option<u16> {
+        const AT: usize = 3 + 2 + 4 + 4 + Pose::SIZE;
+        if b.len() < AT + 2 || b[..2] != MAGIC || b[2] != MOVE {
+            return None;
+        }
+        Some(u16::from_le_bytes([b[AT], b[AT + 1]]))
+    }
+
     /// The protocol version a HELLO asks for, even from a client too old to decode (v1 HELLO
     /// is u16 version, name, u64 model: the version is in the same place).
     pub fn hello_version(b: &[u8]) -> Option<u16> {
@@ -940,6 +957,18 @@ mod tests {
         assert_eq!(read_health(&health(-5, true)), Some((-5, true)));
         assert_eq!(read_shot(&shot([1.5, -2.0, 3.25])), Some([1.5, -2.0, 3.25]));
         assert_eq!(read_shot(&[0, 1]), None);
+    }
+
+    #[test]
+    fn a_move_may_carry_an_epoch_and_still_decodes() {
+        let p = pose(1.0);
+        let b = Msg::move_with_epoch(4, 9, 77, &p, 513);
+        assert_eq!(Msg::decode(&b), Some(Msg::Move { net: 4, seq: 9, t: 77, pose: p }));
+        assert_eq!(Msg::move_epoch(&b), Some(513));
+        assert_eq!(Msg::move_epoch(&Msg::Move { net: 4, seq: 9, t: 77, pose: p }.encode()), None);
+        assert_eq!(blob::read_owner(&blob::owner(5, 6, 7, blob::OWNER_SILENT)), Some((5, 6, 7, blob::OWNER_SILENT)));
+        assert_eq!(blob::read_seat_request(&blob::seat_request(5, -1, true)), Some((5, -1, true)));
+        assert_eq!(blob::read_seat(&blob::seat(5, 2, 9, blob::SEAT_TAKEN)), Some((5, 2, 9, blob::SEAT_TAKEN)));
     }
 
     #[test]

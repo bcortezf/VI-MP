@@ -36,6 +36,16 @@ pub struct Client {
     pub events: Vec<Event>,
     /// Whole blobs from the server (kind, body), for the caller to take.
     pub blobs: Vec<(u8, Vec<u8>)>,
+    /// The server hands vehicles over and checks seats (it answered HELLO_VEHICLES).
+    pub vehicles: bool,
+    /// Vehicles the server handed to me (or kept with me): net -> epoch. Their MOVEs carry the epoch.
+    pub driving: BTreeMap<u16, u16>,
+    /// Every vehicle's owner as the server last said: net -> (owner, epoch).
+    pub owners: BTreeMap<u16, (u16, u16)>,
+    /// Who sits where, as the server says: (vehicle, seat) -> player.
+    pub seats: BTreeMap<(u16, i8), u16>,
+    /// Seat requests of mine the server refused: (vehicle, seat, who holds it, blob::SEAT_*).
+    pub refused_seats: Vec<(u16, i8, u16, u8)>,
     asm: blob::Asm,
     my_nodes: HashMap<(u16, u8), (u16, Vec<u8>)>,
     last_hello: Option<u64>,
@@ -58,6 +68,11 @@ impl Client {
             mine: BTreeMap::new(),
             events: Vec::new(),
             blobs: Vec::new(),
+            vehicles: false,
+            driving: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            seats: BTreeMap::new(),
+            refused_seats: Vec::new(),
             asm: blob::Asm::default(),
             my_nodes: HashMap::new(),
             last_hello: None,
@@ -125,12 +140,64 @@ impl Client {
             }
             Item::Event { net, t, event, data } => self.events.push((net, t, event, data)),
             Item::Blob { kind, more, data } => {
-                if let Some(b) = self.asm.push(kind, more, &data) {
-                    self.blobs.push(b);
+                if let Some((kind, body)) = self.asm.push(kind, more, &data) {
+                    self.on_vehicle_blob(kind, &body);
+                    self.blobs.push((kind, body));
                 }
             }
             Item::Claim { .. } => {}
         }
+    }
+
+    /// HELLO_VEHICLES, KIND_OWNER and KIND_SEAT from the server.
+    fn on_vehicle_blob(&mut self, kind: u8, body: &[u8]) {
+        match kind {
+            blob::KIND_HELLO_VEHICLES => self.vehicles = true,
+            blob::KIND_OWNER => {
+                let Some((net, owner, epoch, _)) = blob::read_owner(body) else { return };
+                self.owners.insert(net, (owner, epoch));
+                if Some(owner) == self.id {
+                    // Mine to drive now: the server stops sending its poses (it is no longer someone else's).
+                    self.driving.insert(net, epoch);
+                    self.remotes.remove(&net);
+                } else {
+                    self.driving.remove(&net);
+                    if let Some((&local, _)) = self.mine.iter().find(|(_, &n)| n == net) {
+                        self.mine.remove(&local);
+                    }
+                }
+            }
+            blob::KIND_SEAT => {
+                let Some((net, seat, player, result)) = blob::read_seat(body) else { return };
+                if result != blob::SEAT_OK {
+                    self.refused_seats.push((net, seat, player, result));
+                } else if player == 0 {
+                    self.seats.remove(&(net, seat));
+                } else {
+                    self.seats.insert((net, seat), player);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Say we take vehicles the server hands us (HELLO_VEHICLES).
+    pub fn hello_vehicles(&mut self) {
+        self.send_blob(blob::KIND_HELLO_VEHICLES, &[]);
+    }
+
+    /// Ask for a seat of a vehicle (-1 the driver's), or leave it.
+    pub fn request_seat(&mut self, net: u16, seat: i8, take: bool) {
+        self.send_blob(blob::KIND_SEAT_REQUEST, &blob::seat_request(net, seat, take));
+    }
+
+    /// A pose of a vehicle the server handed me, with its epoch; of one of my own (claimed) vehicles, with
+    /// the epoch the server last said (0 at first).
+    pub fn send_vehicle_move(&mut self, net: u16, pose: Pose, now: u64) {
+        let (Some(_), Some(t)) = (self.id, self.server_now(now)) else { return };
+        let epoch = self.driving.get(&net).copied().or(self.owners.get(&net).map(|o| o.1)).unwrap_or(0);
+        self.move_seq = self.move_seq.wrapping_add(1);
+        self.out.push(Msg::move_with_epoch(net, self.move_seq, t, &pose, epoch));
     }
 
     /// The shared clock now, once known.

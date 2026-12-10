@@ -18,9 +18,9 @@ use std::net::SocketAddr;
 
 use vimp_proto::blob;
 use vimp_proto::{
-    newer16, read_info_request, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE, DEFAULT_TICK_HZ,
-    ENTITY_PLAYER, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY, RANGE_HYSTERESIS, VA_MUTED, VERSION,
-    VF_PROXIMITY,
+    newer16, read_info_request, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
+    DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
+    NODE_VEHICLE, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -39,6 +39,17 @@ pub const MAX_VOICE_RANGE: f32 = 100.0;
 pub const MAX_VOICE_PER_S: u32 = 75;
 /// Voice: how often a speaker is told what became of its frames (VOICE_ACK), in milliseconds.
 pub const VOICE_ACK_MS: u64 = 250;
+/// Vehicles (blob::KIND_OWNER): a player handed a vehicle that sends no pose of it within this long loses it to
+/// the next nearest player who can take it, or to the server (which keeps it still).
+pub const HANDOVER_MS: u64 = 2_000;
+/// The farthest (metres) a vehicle is handed to a player when its driver gets out or its owner leaves.
+pub const OWNER_REACH: f32 = 150.0;
+/// The farthest (metres) a player may be from a vehicle to be given one of its seats.
+pub const SEAT_REACH: f32 = 12.0;
+/// A seat given on request is held this long for the player's VEHICLE node to say they sit there.
+pub const SEAT_HOLD_MS: u64 = 10_000;
+/// A vehicle the server keeps (its owner left, no one near could take it) goes after this long.
+pub const KEPT_MS: u64 = 300_000;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -117,6 +128,9 @@ struct Player {
     voice_ack_at: u64,
     /// What goes after `license:` in its identifiers, if its HELLO had an install's key.
     license: Option<String>,
+    /// It said it takes vehicles handed over and asks for seats (HELLO_VEHICLES): it is sent KIND_OWNER and
+    /// KIND_SEAT, and vehicles may be handed to it. An older client keeps its vehicles and is handed none.
+    vehicles: bool,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -147,11 +161,53 @@ pub struct ClientResource {
 }
 
 struct Entity {
+    /// The player whose game drives it; 0: the server keeps it (a vehicle no one could take), still.
     owner: u16,
     kind: u8,
     pose: Option<(u32, Pose)>,
     seq: u32,
+    /// A MOVE from the owner came since it got the entity: `seq` is its own count.
+    seq_known: bool,
     nodes: BTreeMap<u8, (u16, Vec<u8>)>,
+    /// Vehicles: one more at every hand-over. A MOVE that carries another epoch is from an earlier owner.
+    epoch: u16,
+    /// Handed over then, and no pose yet from the new owner (HANDOVER_MS).
+    handed_at: Option<u64>,
+    /// Players it was handed to who sent no pose of it: passed over until someone reports it.
+    skipped: Vec<u16>,
+    /// Who sits where: seat (-1 the driver) -> (player, since when, said by its VEHICLE node rather than only
+    /// asked for).
+    seats: BTreeMap<i8, (u16, u64, bool)>,
+    /// The server keeps it since then (owner 0).
+    kept_since: Option<u64>,
+}
+
+impl Entity {
+    fn new(owner: u16, kind: u8, nodes: BTreeMap<u8, (u16, Vec<u8>)>) -> Entity {
+        Entity {
+            owner,
+            kind,
+            pose: None,
+            seq: 0,
+            seq_known: false,
+            nodes,
+            epoch: 0,
+            handed_at: None,
+            skipped: Vec::new(),
+            seats: BTreeMap::new(),
+            kept_since: None,
+        }
+    }
+}
+
+fn owner_reason(r: u8) -> &'static str {
+    match r {
+        blob::OWNER_DRIVER => "its new driver",
+        blob::OWNER_NEAREST => "its driver got out: the nearest",
+        blob::OWNER_LEFT => "its owner left",
+        blob::OWNER_SILENT => "the last one sent no pose of it",
+        _ => "as it is",
+    }
 }
 
 pub struct Core {
@@ -329,21 +385,33 @@ impl Core {
             }
             (Msg::Ping { t }, _) => self.send(from, &Msg::Pong { t, server_ms: now }),
             (Msg::Move { net, seq, t, pose }, Some(id)) => {
+                let epoch = Msg::move_epoch(b);
                 let Some(e) = self.entities.get_mut(&net) else { return };
                 if e.owner != id {
                     return;
                 }
-                // Late or repeated datagrams are older than what we hold.
-                if e.pose.is_some() && seq.wrapping_sub(e.seq) as i32 <= 0 {
+                // From an earlier time this player had it (an older client sends no epoch: its MOVE stands).
+                if epoch.is_some_and(|ep| ep != e.epoch) {
                     return;
                 }
-                if e.pose.is_none() && net == id {
+                // Late or repeated datagrams are older than what we hold.
+                if e.seq_known && seq.wrapping_sub(e.seq) as i32 <= 0 {
+                    return;
+                }
+                let first = e.pose.is_none() && net == id;
+                let reported = e.handed_at.take().is_some();
+                e.seq = seq;
+                e.seq_known = true;
+                e.pose = Some((t, pose));
+                if reported {
+                    e.skipped.clear();
+                    let name = self.players[&id].name.clone();
+                    self.log.push(format!("vehicle {net}: {name} (id {id}) reports it"));
+                }
+                if first {
                     let name = self.players[&id].name.clone();
                     self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
                 }
-                let e = self.entities.get_mut(&net).unwrap();
-                e.seq = seq;
-                e.pose = Some((t, pose));
             }
             (Msg::Rel { seq, item }, Some(id)) => {
                 let items = self.players.get_mut(&id).unwrap().rx.on_rel(seq, item);
@@ -440,7 +508,7 @@ impl Core {
         let mut nodes = BTreeMap::new();
         // The name, as a node of the player's entity: whoever sees it gets it with the rest.
         nodes.insert(NODE_IDENTITY, (1, name.as_bytes().to_vec()));
-        self.entities.insert(id, Entity { owner: id, kind: ENTITY_PLAYER, pose: None, seq: 0, nodes });
+        self.entities.insert(id, Entity::new(id, ENTITY_PLAYER, nodes));
         self.players.insert(
             id,
             Player {
@@ -458,8 +526,9 @@ impl Core {
                 voice_listens: HashSet::new(),
                 voice_window: (0, 0),
                 voice_muted: false,
-            voice_ack_at: 0,
+                voice_ack_at: 0,
                 license: key.map(|k| ident::license(&k)),
+                vehicles: false,
             },
         );
         self.say(&format!("{name} joined"));
@@ -489,6 +558,10 @@ impl Core {
                     return;
                 }
                 e.nodes.insert(node, (version, data.clone()));
+                let player_vehicle = node == NODE_VEHICLE && net == id && e.kind == ENTITY_PLAYER;
+                if player_vehicle {
+                    self.on_vehicle_node(id, &data);
+                }
                 self.to_seers(net, Item::Node { net, node, version, data });
             }
             Item::Event { net, t, event, data } => {
@@ -502,7 +575,7 @@ impl Core {
                     return;
                 }
                 let net = self.free_id();
-                self.entities.insert(net, Entity { owner: id, kind, pose: None, seq: 0, nodes: BTreeMap::new() });
+                self.entities.insert(net, Entity::new(id, kind, BTreeMap::new()));
                 self.players.get_mut(&id).unwrap().tx.push(Item::Entity { net, owner: id, kind, local });
             }
             Item::Gone { net } => {
@@ -531,6 +604,20 @@ impl Core {
                         self.chat_to(id, 0, "", &hi);
                     }
                     blob::KIND_CHAT => self.on_chat(id, &body),
+                    blob::KIND_HELLO_VEHICLES if !p.vehicles => {
+                        p.vehicles = true;
+                        self.blob_to(id, blob::KIND_HELLO_VEHICLES, &[]);
+                        // What it sees now, as it is (it learns of the others as they come into range).
+                        let seen: Vec<u16> = self.players[&id].sees.iter().copied().collect();
+                        for net in seen {
+                            self.vehicle_state_to(id, net);
+                        }
+                    }
+                    blob::KIND_SEAT_REQUEST if p.vehicles => {
+                        if let Some((net, seat, take)) = blob::read_seat_request(&body) {
+                            self.on_seat_request(id, net, seat, take);
+                        }
+                    }
                     blob::KIND_STATE => {
                         if let Some((bag, key, value)) = blob::read_state(&body) {
                             self.script_in.push(ScriptIn::State { from: id, bag, key, value });
@@ -605,8 +692,287 @@ impl Core {
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
         self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
         self.script_in.push(ScriptIn::Dropped { id, reason: why.to_string() });
+        // Its seats go free.
+        let mut freed = Vec::new();
+        for (&net, e) in self.entities.iter_mut() {
+            let seats: Vec<i8> = e.seats.iter().filter(|(_, s)| s.0 == id).map(|(&s, _)| s).collect();
+            for s in seats {
+                e.seats.remove(&s);
+                freed.push((net, s));
+            }
+        }
+        for (net, s) in freed {
+            self.seat_news(net, s, 0);
+        }
+        // Its vehicles go to the nearest player who can take them, else the server keeps them where they are,
+        // as long as someone could take them later (with only older clients in, they go, as they always did).
+        let anyone = self.players.values().any(|p| p.vehicles);
         let owned: Vec<u16> = self.entities.iter().filter(|(_, e)| e.owner == id).map(|(&n, _)| n).collect();
         for net in owned {
+            let e = &self.entities[&net];
+            match e.pose {
+                Some((_, pose)) if e.kind == ENTITY_VEHICLE && anyone => {
+                    let to = self.nearest_capable(pose.pos, &[]).unwrap_or(0);
+                    self.hand_over(net, to, blob::OWNER_LEFT);
+                }
+                _ => self.remove_entity(net),
+            }
+        }
+    }
+
+    // ---- vehicles: who drives them, who sits where ----------------------------------------------------------
+
+    fn capable(&self, id: u16) -> bool {
+        self.players.get(&id).is_some_and(|p| p.vehicles)
+    }
+
+    /// The vehicle's owner (0: the server) and its epoch, for the tests and the console.
+    pub fn vehicle_owner(&self, net: u16) -> Option<(u16, u16)> {
+        self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE).map(|e| (e.owner, e.epoch))
+    }
+
+    /// Who sits in a vehicle's seat (asked for or said by their VEHICLE node).
+    pub fn seat_holder(&self, net: u16, seat: i8) -> Option<u16> {
+        self.entities.get(&net).and_then(|e| e.seats.get(&seat)).map(|s| s.0)
+    }
+
+    /// The nearest player within OWNER_REACH of `pos` who takes vehicles, but those in `skip`.
+    fn nearest_capable(&self, pos: [f32; 3], skip: &[u16]) -> Option<u16> {
+        let mut best: Option<(f32, u16)> = None;
+        for (&id, p) in &self.players {
+            if !p.vehicles || skip.contains(&id) {
+                continue;
+            }
+            let Some(at) = self.player_pos(id) else { continue };
+            let d = (at[0] - pos[0]).powi(2) + (at[1] - pos[1]).powi(2) + (at[2] - pos[2]).powi(2);
+            if d <= OWNER_REACH * OWNER_REACH && best.is_none_or(|b| d < b.0) {
+                best = Some((d, id));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    fn who(&self, id: u16) -> String {
+        match self.players.get(&id) {
+            _ if id == 0 => "the server".into(),
+            Some(p) => format!("{} (id {id})", p.name),
+            None => format!("id {id} (gone)"),
+        }
+    }
+
+    /// Vehicle `net` is `to`'s now (0: the server keeps it, still): its epoch goes up, and every player who
+    /// takes vehicles and sees it, its old owner and its new one are told (KIND_OWNER). The new owner stops
+    /// being sent its poses; the old one starts to (it comes into its range as anyone else's vehicle).
+    fn hand_over(&mut self, net: u16, to: u16, reason: u8) {
+        let now = self.now;
+        let Some(e) = self.entities.get_mut(&net) else { return };
+        let from = e.owner;
+        e.owner = to;
+        e.epoch = e.epoch.wrapping_add(1);
+        e.seq_known = false;
+        e.handed_at = (to != 0).then_some(now);
+        e.kept_since = (to == 0).then_some(now);
+        let epoch = e.epoch;
+        if let Some(p) = self.players.get_mut(&to) {
+            p.sees.remove(&net);
+        }
+        let line = format!("vehicle {net}: {} -> {} (epoch {epoch}: {})", self.who(from), self.who(to), owner_reason(reason));
+        self.log.push(line);
+        let body = blob::owner(net, to, epoch, reason);
+        let tell: Vec<u16> = self
+            .players
+            .iter()
+            .filter(|(&i, p)| p.vehicles && (p.sees.contains(&net) || i == to || i == from))
+            .map(|(&i, _)| i)
+            .collect();
+        for i in tell {
+            self.blob_to(i, blob::KIND_OWNER, &body);
+        }
+    }
+
+    /// A vehicle's owner and seats, to one player that takes vehicles (it came into its range).
+    fn vehicle_state_to(&mut self, id: u16, net: u16) {
+        let Some(e) = self.entities.get(&net) else { return };
+        if e.kind != ENTITY_VEHICLE {
+            return;
+        }
+        let mut bodies = vec![(blob::KIND_OWNER, blob::owner(net, e.owner, e.epoch, 0))];
+        for (&s, &(p, _, _)) in &e.seats {
+            bodies.push((blob::KIND_SEAT, blob::seat(net, s, p, blob::SEAT_OK)));
+        }
+        for (k, b) in bodies {
+            self.blob_to(id, k, &b);
+        }
+    }
+
+    /// Who sits in a seat now (0: free), to every player that takes vehicles and sees the vehicle or owns it,
+    /// and to the one in the seat.
+    fn seat_news(&mut self, net: u16, seat: i8, player: u16) {
+        let owner = self.entities.get(&net).map_or(0, |e| e.owner);
+        let body = blob::seat(net, seat, player, blob::SEAT_OK);
+        let tell: Vec<u16> = self
+            .players
+            .iter()
+            .filter(|(&i, p)| p.vehicles && (p.sees.contains(&net) || i == owner || i == player))
+            .map(|(&i, _)| i)
+            .collect();
+        for i in tell {
+            self.blob_to(i, blob::KIND_SEAT, &body);
+        }
+    }
+
+    /// A player's VEHICLE node: the seats it held elsewhere go free, the one it names is its, and a driver who
+    /// takes vehicles becomes the owner (an older client keeps its own vehicle).
+    fn on_vehicle_node(&mut self, id: u16, data: &[u8]) {
+        let Some((vnet, seat)) = read_vehicle(data) else { return };
+        let now = self.now;
+        let mut news = Vec::new();
+        let mut left_driving = Vec::new();
+        for (&net, e) in self.entities.iter_mut() {
+            let old: Vec<i8> = e.seats.iter().filter(|(&s, h)| h.0 == id && !(net == vnet && s == seat)).map(|(&s, _)| s).collect();
+            for s in old {
+                e.seats.remove(&s);
+                news.push((net, s, 0));
+                if s == -1 {
+                    left_driving.push(net);
+                }
+            }
+        }
+        if vnet != 0 {
+            if let Some(e) = self.entities.get_mut(&vnet).filter(|e| e.kind == ENTITY_VEHICLE) {
+                let had = e.seats.insert(seat, (id, now, true));
+                if had.map(|h| h.0) != Some(id) {
+                    news.push((vnet, seat, id));
+                }
+            }
+        }
+        for (net, s, p) in news {
+            self.seat_news(net, s, p);
+        }
+        if vnet != 0 && seat == -1 {
+            self.driver_takes(vnet, id);
+        }
+        for net in left_driving {
+            self.driver_left(net);
+        }
+    }
+
+    /// `id` sits at the wheel of `net`: it drives it now, if it takes vehicles and the owner is not an older
+    /// client (which keeps its own).
+    fn driver_takes(&mut self, net: u16, id: u16) {
+        let Some(e) = self.entities.get(&net) else { return };
+        if e.kind != ENTITY_VEHICLE || e.owner == id || !self.capable(id) {
+            return;
+        }
+        if self.players.contains_key(&e.owner) && !self.capable(e.owner) {
+            return;
+        }
+        self.hand_over(net, id, blob::OWNER_DRIVER);
+    }
+
+    /// No one at the wheel of `net` any more: the nearest player who takes vehicles drives it (simulates and
+    /// reports it); with no one within reach it stays with its owner.
+    fn driver_left(&mut self, net: u16) {
+        let Some(e) = self.entities.get(&net) else { return };
+        if e.kind != ENTITY_VEHICLE || e.seats.contains_key(&-1) {
+            return;
+        }
+        if e.owner != 0 && !self.capable(e.owner) {
+            return;
+        }
+        let (owner, Some((_, pose))) = (e.owner, e.pose) else { return };
+        if let Some(to) = self.nearest_capable(pose.pos, &[]) {
+            if to != owner {
+                self.hand_over(net, to, blob::OWNER_NEAREST);
+            }
+        }
+    }
+
+    /// A player asks for (or leaves) a seat: refused if the vehicle is unknown, the player is beyond
+    /// SEAT_REACH of it, or someone else holds the seat; else it is theirs (told to all who see the vehicle),
+    /// and the driver's seat of a vehicle with no driver makes them its owner.
+    fn on_seat_request(&mut self, id: u16, net: u16, seat: i8, take: bool) {
+        let now = self.now;
+        let refuse = |core: &mut Core, result: u8, holder: u16| {
+            let name = core.who(id);
+            let why = match result {
+                blob::SEAT_TAKEN => "taken",
+                blob::SEAT_TOO_FAR => "too far",
+                _ => "no such vehicle",
+            };
+            core.log.push(format!("vehicle {net}: seat {seat} refused to {name}: {why}"));
+            core.blob_to(id, blob::KIND_SEAT, &blob::seat(net, seat, holder, result));
+        };
+        let Some(e) = self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE) else {
+            return refuse(self, blob::SEAT_NO_VEHICLE, 0);
+        };
+        if !take {
+            if e.seats.get(&seat).is_some_and(|s| s.0 == id) {
+                self.entities.get_mut(&net).unwrap().seats.remove(&seat);
+                self.seat_news(net, seat, 0);
+                if seat == -1 {
+                    self.driver_left(net);
+                }
+            }
+            return;
+        }
+        let Some((_, vp)) = e.pose else { return refuse(self, blob::SEAT_NO_VEHICLE, 0) };
+        let near = self.player_pos(id).is_some_and(|me| {
+            (me[0] - vp.pos[0]).powi(2) + (me[1] - vp.pos[1]).powi(2) + (me[2] - vp.pos[2]).powi(2) <= SEAT_REACH * SEAT_REACH
+        });
+        if !near {
+            return refuse(self, blob::SEAT_TOO_FAR, 0);
+        }
+        if let Some(&(h, since, said)) = e.seats.get(&seat) {
+            if h != id && self.players.contains_key(&h) && (said || now.saturating_sub(since) < SEAT_HOLD_MS) {
+                return refuse(self, blob::SEAT_TAKEN, h);
+            }
+        }
+        self.entities.get_mut(&net).unwrap().seats.insert(seat, (id, now, false));
+        self.seat_news(net, seat, id);
+        if seat == -1 {
+            self.driver_takes(net, id);
+        }
+    }
+
+    /// Each tick: hand-overs no one answered, seats asked for and never sat in, vehicles kept too long.
+    fn vehicles_step(&mut self, now: u64) {
+        let late: Vec<u16> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.owner != 0 && e.handed_at.is_some_and(|t| now.saturating_sub(t) > HANDOVER_MS))
+            .map(|(&n, _)| n)
+            .collect();
+        for net in late {
+            let e = self.entities.get_mut(&net).unwrap();
+            let failed = e.owner;
+            e.skipped.push(failed);
+            let (skip, pos) = (e.skipped.clone(), e.pose.map(|p| p.1.pos));
+            let to = pos.and_then(|p| self.nearest_capable(p, &skip)).unwrap_or(0);
+            let name = self.who(failed);
+            self.log.push(format!("vehicle {net}: {name} sent no pose of it in {HANDOVER_MS} ms"));
+            self.hand_over(net, to, blob::OWNER_SILENT);
+        }
+        let mut stale = Vec::new();
+        for (&net, e) in self.entities.iter_mut() {
+            let gone: Vec<i8> =
+                e.seats.iter().filter(|(_, h)| !h.2 && now.saturating_sub(h.1) > SEAT_HOLD_MS).map(|(&s, _)| s).collect();
+            for s in gone {
+                e.seats.remove(&s);
+                stale.push((net, s));
+            }
+        }
+        for (net, s) in stale {
+            self.seat_news(net, s, 0);
+        }
+        let old: Vec<u16> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.owner == 0 && e.kept_since.is_some_and(|t| now.saturating_sub(t) > KEPT_MS))
+            .map(|(&n, _)| n)
+            .collect();
+        for net in old {
+            self.log.push(format!("vehicle {net}: kept {} s with no one taking it: removed", KEPT_MS / 1000));
             self.remove_entity(net);
         }
     }
@@ -620,6 +986,7 @@ impl Core {
         for id in gone {
             self.drop_player(id, "timed out");
         }
+        self.vehicles_step(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);
         let ids: Vec<u16> = self.players.keys().copied().collect();
@@ -645,6 +1012,17 @@ impl Core {
                     p.tx.push(Item::Entity { net, owner: e.owner, kind: e.kind, local: 0 });
                     for (&node, (version, data)) in &e.nodes {
                         p.tx.push(Item::Node { net, node, version: *version, data: data.clone() });
+                    }
+                    if p.vehicles && e.kind == ENTITY_VEHICLE {
+                        let mut bodies = vec![(blob::KIND_OWNER, blob::owner(net, e.owner, e.epoch, 0))];
+                        for (&s, &(h, _, _)) in &e.seats {
+                            bodies.push((blob::KIND_SEAT, blob::seat(net, s, h, blob::SEAT_OK)));
+                        }
+                        for (k, b) in bodies {
+                            for it in blob::split(k, &b) {
+                                p.tx.push(it);
+                            }
+                        }
                     }
                 }
             }
