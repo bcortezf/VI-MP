@@ -4,8 +4,7 @@
 //
 // It stands in for ViceHook's overlay: rectangles, Segoe UI text and images, painted with GDI+ in the same
 // order. Scenes: 0 everything (every part with sample players), 1 joining, 2 no answer, 4 the settings menu,
-// 5 voice (we talk, two others talk), 6 the menu's voice rows, 7 voice problems (no reply, silent microphone),
-// 8 the scripts' interaction prompts (AddInteractionPrompt, DrawText3D).
+// 5 voice (we talk, two others talk), 6 the menu's voice rows, 7 voice problems (no reply, silent microphone).
 #include <windows.h>
 
 #include <algorithm>
@@ -151,13 +150,6 @@ int wmain(int argc, wchar_t** argv) {
                 v.warn = "THE MICROPHONE HEARS NOTHING";
             }
             voiceHud(v);
-        } else if (scene == 8) {
-            // The one that takes the key, a second near one, a far one (a dot), and 3D text.
-            prompt({"F", "Examine", 960 * sx, 600 * sy, 1});
-            prompt({"E", "Wave", 1330 * sx, 380 * sy, 0.55f});
-            prompt({"G", "Open", 560 * sx, 470 * sy, 0.8f, true});
-            prompt({"", "Garage 3 · 12 m", 1500 * sx, 700 * sy, 1});
-            badge({1, "Leonida Roleplay", "Alex", "", 38});
         } else if (scene == 6) {
             badge({1, "Leonida Roleplay", "Alex", "", 38});
             VoiceView idle;

@@ -3,8 +3,6 @@
 //   vimp-server --bind 127.0.0.1:7799 --cfg <server.cfg>
 //   scripts_test [127.0.0.1:7799] [seconds 12]
 //
-//   scripts_test --prompts   (no server: the interaction prompts API, checked here; exit code 0 when it holds)
-//
 // One client: joins, says HELLO_SCRIPTS, gets the resources and runs their client scripts here,
 // with natives answered by stubs (zeros; PlayerPedId a ped, GetEntityCoords a fixed place).
 // Prints what the scripts log. Exit code 0 when resources started and no script error happened.
@@ -132,116 +130,9 @@ void receive() {
     }
 }
 
-// ---- --prompts: AddInteractionPrompt and friends, without a server ---------------------------------------
-std::vector<std::string> g_lines;
-
-std::vector<uint8_t> blobStr(const std::string& s) {
-    std::vector<uint8_t> b{static_cast<uint8_t>(s.size() & 0xFF), static_cast<uint8_t>(s.size() >> 8)};
-    b.insert(b.end(), s.begin(), s.end());
-    return b;
-}
-
-void startLocal(const std::string& res, const std::string& file, const std::string& src) {
-    std::vector<uint8_t> f = blobStr(res), p = blobStr(file);
-    f.insert(f.end(), p.begin(), p.end());
-    f.insert(f.end(), src.begin(), src.end());
-    scripts::onBlob(3, f);  // FILE
-    std::vector<uint8_t> s = blobStr(res);
-    s.insert(s.end(), p.begin(), p.end());
-    scripts::onBlob(4, s);  // START
-}
-
-int count(const std::string& needle) {
-    int n = 0;
-    for (auto& l : g_lines) n += l.find(needle) != std::string::npos;
-    return n;
-}
-
-int promptTests() {
-    scripts::Env env;
-    env.log = [](const char* line) { printf("%s\n", line); g_lines.push_back(line); };
-    env.myServerId = []() { return 1; };
-    env.myName = []() { return std::string("scripts_test"); };
-    env.remotes = []() { return std::vector<scripts::Env::Remote>{}; };
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    scripts::init(env, tmp);
-    const char* src = R"(
-        local a = AddInteractionPrompt({ coords = vector3(1.0, 2.0, 3.0), key = 'F', text = 'Examine',
-            onPress = function(id) print('onPress ' .. id) end })
-        local b = AddInteractionPrompt({ entity = PlayerPedId(), offset = vector3(0.0, 0.0, 1.0), key = 'e', text = 'Wave',
-            distance = 3.0, range = 20.0 })
-        local p = AddInteractionPrompt({ player = 1, offset = { 0, 0, 2 }, text = 'Me' })
-        SetInteractionPromptText(b, 'Wave back')
-        local c = AddInteractionPrompt({ coords = { x = 0, y = 0, z = 0 }, text = 'Gone' })
-        RemoveInteractionPrompt(c)
-        print('bad key', pcall(AddInteractionPrompt, { coords = vector3(0, 0, 0), key = 'NOPE' }))
-        print('no place', pcall(AddInteractionPrompt, { text = 'x' }))
-        AddEventHandler('vimp:promptPressed', function(id) print('event ' .. id) end)
-        print('ids ' .. a .. ' ' .. b .. ' ' .. p)
-        CreateThread(function()
-            while true do
-                DrawText3D(5.0, 6.0, 7.0, 'hello')
-                DrawPrompt3D(vector3(8.0, 9.0, 10.0), 'G', 'Grab')
-                if IsInteractionPromptJustPressed(a) then print('just ' .. a) end
-                Wait(0)
-            end
-        end)
-    )";
-    int fails = 0;
-    auto check = [&](bool ok, const char* what) {
-        printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
-        fails += !ok;
-    };
-    startLocal("ptest", "c.lua", src);
-    scripts::tick();
-    std::vector<scripts::Prompt> ps = scripts::prompts();
-    check(count("ids 1 2 3") == 1, "AddInteractionPrompt returns ids");
-    check(count("bad key false") == 1 && count("unknown key NOPE") == 1, "an unknown key is an error");
-    check(count("no place false") == 1, "a prompt needs coords, entity or player");
-    check(ps.size() == 5, "three prompts and two things drawn this frame");
-    auto find = [&](int id) -> const scripts::Prompt* {
-        for (auto& p : ps) if (p.id == id) return &p;
-        return nullptr;
-    };
-    const scripts::Prompt* a = find(1);
-    const scripts::Prompt* b = find(2);
-    const scripts::Prompt* me = find(3);
-    check(a && a->pos.x == 1 && a->pos.y == 2 && a->pos.z == 3 && a->key == "F" && a->vk == 'F' && a->text == "Examine" &&
-              a->distance == 2.0f && a->range == 10.0f, "a prompt at a place, with the defaults");
-    check(b && std::fabs(b->pos.z - 8.0f) < 0.01f && b->pos.x == -2349.1f && b->text == "Wave back" && b->vk == 'E' &&
-              b->distance == 3.0f && b->range == 20.0f, "a prompt on an entity, its offset and new text");
-    check(me && std::fabs(me->pos.z - 9.0f) < 0.01f, "a prompt on a player (ourselves), offset as a table");
-    int text3d = 0, prompt3d = 0;
-    for (auto& p : ps) {
-        if (p.id == 0 && p.key.empty() && p.text == "hello" && p.pos.z == 7) ++text3d;
-        if (p.id == 0 && p.key == "G" && p.text == "Grab" && p.pos.x == 8) ++prompt3d;
-    }
-    check(text3d == 1 && prompt3d == 1, "DrawText3D and DrawPrompt3D, vector or numbers");
-    scripts::tick();
-    check(scripts::prompts().size() == 5, "what is drawn every frame does not pile up");
-    scripts::promptPressed(1);
-    scripts::promptPressed(99);  // no such prompt: ignored
-    for (int i = 0; i < 4; ++i) scripts::tick();
-    check(count("onPress 1") == 1, "a press runs onPress once");
-    check(count("event 1") == 1, "a press raises vimp:promptPressed once");
-    check(count("just 1") == 1, "IsInteractionPromptJustPressed is true for one tick");
-    scripts::onBlob(5, std::vector<uint8_t>{'p', 't', 'e', 's', 't'});  // STOP
-    check(scripts::prompts().empty(), "stopping the resource takes its prompts away");
-    startLocal("ptest", "c.lua", src);
-    scripts::tick();
-    check(scripts::prompts().size() == 5, "started again, it has its prompts again");
-    startLocal("ptest", "c.lua", "print('second version')");
-    scripts::tick();
-    check(scripts::prompts().empty(), "a restart (START over a running resource) drops the old version's prompts");
-    printf("prompts: %d failed\n", fails);
-    return fails ? 1 : 0;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 1 && strcmp(argv[1], "--prompts") == 0) return promptTests();
     std::string addr = argc > 1 ? argv[1] : "127.0.0.1:7799";
     int seconds = argc > 2 ? atoi(argv[2]) : 12;
     WSADATA wsa;

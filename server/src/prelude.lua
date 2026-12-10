@@ -465,43 +465,6 @@ if not IS_SERVER then
 	function NetworkIsSessionStarted() return true end
 	function NetworkIsInSpectatorMode() return false end
 	function GetRenderingCam() return -1 end
-
-	-- Interaction prompts (docs/RESOURCES.md): VI:MP's overlay draws them as the game draws its own
-	-- ("F  EXAMINE"); the game's UI_PROMPT natives draw nothing.
-	--   local id = AddInteractionPrompt({ coords = vector3(...) | entity = handle | player = serverId,
-	--     offset = vector3(...), key = 'F', text = 'Examine', distance = 2.0, range = 10.0, onPress = function(id) end })
-	-- Within `range` it shows as a dot, within `distance` as the key and the text, and the key works (the one
-	-- nearest the middle of the screen, if several are near). A press runs onPress, raises the local event
-	-- vimp:promptPressed (id) and makes IsInteractionPromptJustPressed(id) true for one tick.
-	local onPress = {}
-	function AddInteractionPrompt(o)
-		local id = host.prompt_add(o)
-		if o.onPress then onPress[id] = o.onPress end
-		return id
-	end
-	function RemoveInteractionPrompt(id)
-		onPress[id] = nil
-		host.prompt_remove(id)
-	end
-	function SetInteractionPromptText(id, text) host.prompt_text(id, tostring(text)) end
-	function IsInteractionPromptJustPressed(id) return host.prompt_pressed(id) end
-	function __vimp_prompt(id)
-		local f = onPress[id]
-		if f then CreateThread(function() f(id) end) end
-	end
-	-- Every frame, as FiveM scripts do: (x, y, z, ...) or (vector3, ...).
-	local function xyz(x, y, z, ...)
-		if type(x) ~= 'number' then return x.x, x.y, x.z, y, z, ... end
-		return x, y, z, ...
-	end
-	function DrawText3D(...)
-		local x, y, z, text = xyz(...)
-		host.draw3d(x, y, z, '', tostring(text or ''))
-	end
-	function DrawPrompt3D(...)
-		local x, y, z, key, text = xyz(...)
-		host.draw3d(x, y, z, tostring(key or ''), tostring(text or ''))
-	end
 	-- Holding INPUT_PUSH_TO_TALK (249) from a script talks (pma-voice's radio does it every frame).
 	function SetControlNormal(_, control, value)
 		if control == 249 and (value or 0) > 0 and host.voice_ptt then host.voice_ptt() end

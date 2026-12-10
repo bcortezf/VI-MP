@@ -180,12 +180,7 @@ VI:MP) and 104 do not exist under that name. The full list is in FIVEM-NATIVES.m
 
 - On-screen text and drawing (`DrawText`, `SetTextFont`, `BeginTextCommand...`, `DrawMarker`, `DrawLine`): GTA VI
   does not have GTA V's. There are `DRAW_RECT_RT` and `DRAW_SPRITE` (DRAW group). The realistic route is for VI:MP
-  to draw with its own overlay and offer these functions on top. 3D markers need projecting to the screen. A first
-  part is done: `DrawText3D` and `DrawPrompt3D` (drawn every frame), and interaction prompts with the game's look
-  (`AddInteractionPrompt`, `RemoveInteractionPrompt`, `SetInteractionPromptText`, `IsInteractionPromptJustPressed`,
-  the local event `vimp:promptPressed`), because GTA VI's `UI_PROMPT_*` natives draw nothing. See
-  `docs/RESOURCES.md`, "Interaction prompts". These are VI:MP's own: FiveM has no such API, and its resources draw
-  3D text with GTA V's text natives, which still need the rest of this point.
+  to draw with its own overlay and offer these functions on top. 3D markers need projecting to the screen.
 - Blips: GTA VI has `BLIP_ADD_FOR_COORDS`, `BLIP_ADD_FOR_ENTITY`, `BLIP_ADD_FOR_RADIUS`, `SET_BLIP_SPRITE`,
   `SET_BLIP_SCALE`. `AddBlipForCoord` and friends can be offered on top. Icon and colour numbers will not be GTA
   V's.
@@ -418,8 +413,6 @@ serve server lists and bots. Real txAdmin is evaluated once JavaScript and NUI e
 - `server/src/ident.rs`, `proto` and `client/vimp.cpp`: a per-install `license:` identifier. The key goes at the end
   of HELLO, so an older server or client keeps working.
 - `third_party/cfxlua` and `third_party/mlua-sys`: the server's and the client's Lua is CfxLua, with native vectors.
-- `client/scripts.cpp`, `client/ui.h`, `client/ui_kit.h`: interaction prompts and 3D text, drawn by VI:MP's overlay
-  (`docs/RESOURCES.md`).
 - `server/src/http.rs`: `/info.json`, `/players.json` and `/dynamic.json` in FXServer's format, on the TCP port
   with the same number as the game's UDP port. It only publishes variables set with `sets`; those from `set` are
   left out, because they may hold secrets. It does not reveal player addresses.

@@ -1249,165 +1249,6 @@ int h_kvp_set(lua_State* L) {
     return 0;
 }
 
-// ---- interaction prompts and 3D text (AddInteractionPrompt, DrawPrompt3D, DrawText3D) -------------------
-// The game's UI_PROMPT natives register prompts but draw nothing, so VI:MP draws them in its overlay (ui.h).
-// A prompt is anchored to a place, an entity or a player; ui.h projects it, draws the nearest to the middle of
-// the screen as the one that takes the key, and calls promptPressed.
-struct PromptRec {
-    std::string res;
-    int kind = 0;             // 0 a place, 1 an entity, 2 a player (server id)
-    Vector3 at{};             // the place, or the offset from the entity or player
-    Entity ent{};
-    int player = 0;
-    std::string key, text;
-    int vk = 0;
-    float distance = 2.0f, range = 10.0f;
-    bool pressed = false;     // pressed since the last tick: IsInteractionPromptJustPressed
-};
-std::map<int, PromptRec> g_prompts;
-int g_nextPrompt = 1;
-std::vector<std::pair<std::string, Prompt>> g_frameDraws;  // (resource, what it drew this tick)
-std::vector<int> g_pressQueue;
-
-// A vector3 (CfxLua's), or a table {x, y, z} / {x = , y = , z = }.
-bool readVec(lua_State* L, int idx, Vector3& out) {
-    float nv[4];
-    if (nativeVec(L, idx, nv) >= 3) { out.x = nv[0]; out.y = nv[1]; out.z = nv[2]; return true; }
-    if (lua_type(L, idx) != LUA_TTABLE) return false;
-    float c[3];
-    for (int k = 0; k < 3; ++k) {
-        if (lua_getfield(L, idx, k == 0 ? "x" : (k == 1 ? "y" : "z")) != LUA_TNUMBER) {
-            lua_pop(L, 1);
-            lua_rawgeti(L, idx, k + 1);
-        }
-        if (!lua_isnumber(L, -1)) { lua_pop(L, 1); return false; }
-        c[k] = static_cast<float>(lua_tonumber(L, -1));
-        lua_pop(L, 1);
-    }
-    out.x = c[0]; out.y = c[1]; out.z = c[2];
-    return true;
-}
-
-// GET_ENTITY_COORDS; false for no entity (or one that is gone: the game answers zeros).
-bool entityPos(const Entity& e, Vector3& out) {
-    static const NativeDef* gec = findNative("GetEntityCoords");
-    if (!e.valid() || !gec) return false;
-    nativeInit(gec->id);
-    nativePush64(e.a);
-    nativePush64(e.b);
-    nativePush64(0);
-    memcpy(&out, nativeCall(), sizeof out);
-    return out.x != 0 || out.y != 0 || out.z != 0;
-}
-
-bool playerPos(int id, Vector3& out) {
-    if (g_env.myServerId && id == g_env.myServerId()) {
-        static const NativeDef* me = findNative("PlayerPedId");
-        if (!me) return false;
-        nativeInit(me->id);
-        Entity e;
-        memcpy(&e, nativeCall(), sizeof e);
-        return entityPos(e, out);
-    }
-    if (g_env.remotes)
-        for (auto& r : g_env.remotes())
-            if (r.id == id) return entityPos(r.ped, out);
-    return false;
-}
-
-// AddInteractionPrompt({ coords | entity | player, offset, key, text, distance, range }) -> id
-int h_prompt_add(lua_State* L) {
-    luaL_checktype(L, 1, LUA_TTABLE);
-    PromptRec p;
-    p.res = vmOf(L)->name;
-    if (lua_getfield(L, 1, "coords"); !lua_isnil(L, -1)) {
-        if (!readVec(L, lua_gettop(L), p.at)) return luaL_error(L, "AddInteractionPrompt: coords is not a vector3");
-        p.kind = 0;
-    } else if (lua_getfield(L, 1, "entity"); !lua_isnil(L, -1)) {
-        p.kind = 1;
-        p.ent = entityOf(lua_tointeger(L, -1));
-        if (!p.ent.valid()) return luaL_error(L, "AddInteractionPrompt: no such entity");
-    } else if (lua_getfield(L, 1, "player"); !lua_isnil(L, -1)) {
-        p.kind = 2;
-        p.player = static_cast<int>(lua_tointeger(L, -1));
-    } else {
-        return luaL_error(L, "AddInteractionPrompt: give coords, entity or player");
-    }
-    lua_settop(L, 1);
-    if (p.kind != 0 && lua_getfield(L, 1, "offset") != LUA_TNIL) readVec(L, 2, p.at);
-    lua_settop(L, 1);
-    lua_getfield(L, 1, "key");
-    p.key = lua_isstring(L, -1) ? lua_tostring(L, -1) : "F";
-    lua_getfield(L, 1, "text");
-    p.text = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
-    lua_getfield(L, 1, "distance");
-    if (lua_isnumber(L, -1)) p.distance = static_cast<float>(lua_tonumber(L, -1));
-    lua_getfield(L, 1, "range");
-    if (lua_isnumber(L, -1)) p.range = static_cast<float>(lua_tonumber(L, -1));
-    p.range = std::max(p.range, p.distance);
-    p.vk = vkOf(p.key);
-    if (!p.vk) return luaL_error(L, "AddInteractionPrompt: unknown key %s", p.key.c_str());
-    int id = g_nextPrompt++;
-    g_prompts[id] = p;
-    lua_pushinteger(L, id);
-    return 1;
-}
-
-// A prompt of the calling resource (another's is not its to change).
-PromptRec* ownPrompt(lua_State* L, int idx) {
-    auto f = g_prompts.find(static_cast<int>(luaL_checkinteger(L, idx)));
-    return f != g_prompts.end() && f->second.res == vmOf(L)->name ? &f->second : nullptr;
-}
-
-int h_prompt_remove(lua_State* L) {
-    if (ownPrompt(L, 1)) g_prompts.erase(static_cast<int>(lua_tointeger(L, 1)));
-    return 0;
-}
-
-int h_prompt_text(lua_State* L) {
-    if (PromptRec* p = ownPrompt(L, 1)) p->text = luaL_checkstring(L, 2);
-    return 0;
-}
-
-int h_prompt_pressed(lua_State* L) {
-    PromptRec* p = ownPrompt(L, 1);
-    lua_pushboolean(L, p && p->pressed);
-    return 1;
-}
-
-// DrawPrompt3D / DrawText3D: (x, y, z, key, text), for this tick only.
-int h_draw3d(lua_State* L) {
-    Prompt d;
-    d.pos.x = static_cast<float>(luaL_checknumber(L, 1));
-    d.pos.y = static_cast<float>(luaL_checknumber(L, 2));
-    d.pos.z = static_cast<float>(luaL_checknumber(L, 3));
-    d.key = luaL_optstring(L, 4, "");
-    d.text = luaL_optstring(L, 5, "");
-    if (g_frameDraws.size() < 256) g_frameDraws.push_back({vmOf(L)->name, d});
-    return 0;
-}
-
-// Presses ui.h reported, at the start of a tick: the flag, onPress (in the prompt's resource) and the event.
-void runPromptPresses() {
-    for (auto& [id, p] : g_prompts) p.pressed = false;
-    std::vector<int> q;
-    q.swap(g_pressQueue);
-    for (int id : q) {
-        auto f = g_prompts.find(id);
-        if (f == g_prompts.end()) continue;
-        f->second.pressed = true;
-        std::string res = f->second.res;
-        if (Vm* vm = findVm(res))
-            callIn(vm, "__vimp_prompt", [&](lua_State* L) {
-                lua_pushinteger(L, id);
-                return 1;
-            });
-        std::string args("\x91");
-        putInt(args, id);
-        dispatch("vimp:promptPressed", args, 0, false, res.c_str());
-    }
-}
-
 // `load` without binary chunks: a server must not hand players bytecode.
 int l_load_text(lua_State* L) {
     int n = lua_gettop(L);
@@ -1486,8 +1327,6 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         {"resources", h_resources}, {"joaat", h_joaat}, {"my_server_id", h_my_server_id},
         {"voice", h_voice}, {"voice_ptt", h_voice_ptt}, {"voice_talking", h_voice_talking},
         {"key_mapping", h_key_mapping}, {"raw_keymap", h_raw_keymap}, {"kvp_get", h_kvp_get}, {"kvp_set", h_kvp_set},
-        {"prompt_add", h_prompt_add}, {"prompt_remove", h_prompt_remove}, {"prompt_text", h_prompt_text},
-        {"prompt_pressed", h_prompt_pressed}, {"draw3d", h_draw3d},
     };
     lua_newtable(L);
     for (auto& f : fns) {
@@ -1572,9 +1411,6 @@ void stopResource(const std::string& name) {
     g_vms.erase(it);
     for (auto c = g_commands.begin(); c != g_commands.end();) c = c->second == name ? g_commands.erase(c) : std::next(c);
     g_keys.erase(std::remove_if(g_keys.begin(), g_keys.end(), [&](const KeyMap& k) { return k.res == name; }), g_keys.end());
-    for (auto p = g_prompts.begin(); p != g_prompts.end();) p = p->second.res == name ? g_prompts.erase(p) : std::next(p);
-    g_frameDraws.erase(std::remove_if(g_frameDraws.begin(), g_frameDraws.end(), [&](const auto& d) { return d.first == name; }),
-                       g_frameDraws.end());
     logLine("scripts: stopped " + name);
 }
 
@@ -1635,10 +1471,7 @@ void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
 }
 
 void tick() {
-    // What DrawPrompt3D and DrawText3D drew last tick has been shown; this tick draws again.
-    g_frameDraws.clear();
     if (g_vms.empty()) return;
-    runPromptPresses();
     bool focused = gameFocused();
     for (size_t i = 0; i < g_keys.size(); ++i) {
         KeyMap k = g_keys[i];
@@ -1677,35 +1510,6 @@ void reset() {
 }
 
 size_t running() { return g_vms.size(); }
-
-std::vector<Prompt> prompts() {
-    std::vector<Prompt> out;
-    for (auto& [id, p] : g_prompts) {
-        Prompt o;
-        o.id = id;
-        bool ok = true;
-        if (p.kind == 0) o.pos = p.at;
-        else {
-            ok = p.kind == 1 ? entityPos(p.ent, o.pos) : playerPos(p.player, o.pos);
-            o.pos.x += p.at.x;
-            o.pos.y += p.at.y;
-            o.pos.z += p.at.z;
-        }
-        if (!ok) continue;
-        o.key = p.key;
-        o.text = p.text;
-        o.vk = p.vk;
-        o.distance = p.distance;
-        o.range = p.range;
-        out.push_back(o);
-    }
-    for (auto& d : g_frameDraws) out.push_back(d.second);
-    return out;
-}
-
-void promptPressed(int id) {
-    if (g_prompts.count(id) && g_pressQueue.size() < 16) g_pressQueue.push_back(id);
-}
 std::string lastError() { return g_lastError; }
 
 }  // namespace scripts
