@@ -419,7 +419,7 @@ fn host_cfg_from(msg: &str, base: HostCfg) -> (HostCfg, Vec<String>) {
 // ---- settings and profiles ------------------------------------------------------------------------
 
 /// The keys of config.ini the Settings screen edits. The graphics ones are passed to `vimp play`.
-const SETTINGS: [&str; 9] = ["name", "larp", "game", "resolution", "upscaler", "quality", "fg", "controls", "auto_update"];
+const SETTINGS: [&str; 10] = ["name", "larp", "game", "resolution", "upscaler", "quality", "fg", "controls", "auto_update", "update_channel"];
 const PLAY_OPTIONS: [(&str, &str); 5] =
     [("resolution", "--resolution"), ("upscaler", "--upscaler"), ("quality", "--quality"), ("fg", "--fg"), ("controls", "--controls")];
 
@@ -521,6 +521,9 @@ fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
         // auto is the default: no key.
         "auto_update" if v == "auto" => Ok(None),
         "auto_update" => one_of(&["notify", "off"]),
+        // stable is the default: no key.
+        "update_channel" if v == "stable" => Ok(None),
+        "update_channel" => one_of(&["beta"]),
         _ => Err(format!("unknown setting {key}")),
     }
 }
@@ -770,6 +773,7 @@ impl Host {
             }
             "settings" => {
                 let mut ctx = Ctx::load();
+                let channel_was = update::channel(ctx.get("update_channel"));
                 let mut bad = Vec::new();
                 for k in SETTINGS {
                     let Some(v) = field(msg, k) else { continue };
@@ -811,6 +815,11 @@ impl Host {
                     Err(e) => self.notice("bad", &e),
                     Ok(()) if bad.is_empty() => self.notice("ok", "Settings saved."),
                     Ok(()) => self.notice("bad", &format!("Saved the rest. {}", bad.join(". "))),
+                }
+                // Another channel: look again there (stable and beta can have different latest releases).
+                if update::channel(Ctx::load().get("update_channel")) != channel_was {
+                    let me = self.clone();
+                    std::thread::spawn(move || me.check_update(true));
                 }
                 let _ = self.refresh.send(());
             }
@@ -855,7 +864,8 @@ impl Host {
         }
     }
 
-    /// The page's `update`: { status, current, latest, page, notes, progress, error, mode }. status: checking,
+    /// The page's `update`: { status, current, latest, beta, page, notes, progress, error, mode, channel }.
+    /// beta: the release found is a pre-release. status: checking,
     /// current, available, downloading, installing, restarting, error, off (auto_update=off) or dev (a build
     /// from the repo, which does not update itself).
     fn set_update(&self, status: &str, extra: &[(&str, String)]) {
@@ -863,9 +873,10 @@ impl Host {
             format!("\"status\":{}", jstr(status)),
             format!("\"current\":{}", jstr(&update::current())),
             format!("\"mode\":{}", jstr(update::mode(Ctx::load().get("auto_update")))),
+            format!("\"channel\":{}", jstr(update::channel(Ctx::load().get("update_channel")))),
         ];
         if let Some(r) = self.release.lock().unwrap().as_ref() {
-            f.push(format!("\"latest\":{},\"page\":{}", jstr(r.tag.trim_start_matches('v')), jstr(&r.page)));
+            f.push(format!("\"latest\":{},\"page\":{},\"beta\":{}", jstr(r.tag.trim_start_matches('v')), jstr(&r.page), r.prerelease));
             let notes: String = r.notes.chars().take(1200).collect();
             f.push(format!("\"notes\":{}", jstr(&notes)));
         }
@@ -894,7 +905,7 @@ impl Host {
         }
         self.set_update("checking", &[]);
         let cur = update::current();
-        match update::latest() {
+        match update::latest(update::channel(Ctx::load().get("update_channel"))) {
             Err(e) => {
                 self.set_update("error", &[("error", jstr(&e))]);
                 if manual {
@@ -1442,6 +1453,9 @@ mod tests {
         assert_eq!(check_setting("auto_update", "auto"), Ok(None));
         assert_eq!(check_setting("auto_update", "off"), Ok(Some("off".into())));
         assert!(check_setting("auto_update", "sometimes").is_err());
+        assert_eq!(check_setting("update_channel", "stable"), Ok(None));
+        assert_eq!(check_setting("update_channel", "beta"), Ok(Some("beta".into())));
+        assert!(check_setting("update_channel", "nightly").is_err());
     }
 
     #[test]
