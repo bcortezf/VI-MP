@@ -484,9 +484,10 @@ struct MyVehicle {
     uint64_t lastNear = 0;
     float prev[3] = {0, 0, 0};
     uint64_t prevT = 0;
+    uint16_t epoch = 0;   // the server's count of hand-overs (KIND_OWNER): our MOVEs of it carry it
+    bool handed = false;  // the server handed it to us (it was someone else's copy)
 };
 std::map<uint16_t, MyVehicle> g_myVehicles;  // by our own number for it (the CLAIM's local)
-uint16_t g_nextLocal = 1;
 // The mirror's copy of our vehicle `local`.
 uint16_t mirrorVehNet(uint16_t local) { return static_cast<uint16_t>(0xFF00 | (local & 0xFF)); }
 
@@ -623,6 +624,205 @@ void sendBlob(uint8_t kind, const std::vector<uint8_t>& body) {
 namespace ui { void onChat(const std::vector<uint8_t>& body); }
 
 
+// ---- vehicles the server hands over, and seats it checks (proto/src/blob.rs KIND_OWNER, KIND_SEAT) ------------
+// With a server that answers HELLO_VEHICLES, the server decides whose game drives each vehicle: whoever sits at the
+// wheel, else the nearest player. When it hands one to us, the copy we drew from the network becomes ours to simulate
+// and report (its MOVEs carry the epoch); when it hands one of ours to someone else, our car becomes a copy moved by
+// the network. Before getting into a vehicle of the network we ask for the seat; a refusal stops us getting in.
+bool g_srvVehicles = false;  // the server answered HELLO_VEHICLES
+struct VehInfo {
+    uint16_t owner = 0, epoch = 0;   // owner 0: the server keeps it, still
+    std::map<int8_t, uint16_t> seats;  // seat -> player
+};
+std::map<uint16_t, VehInfo> g_vehInfo;
+struct SeatAsk {
+    uint16_t net = 0;
+    int8_t seat = 0;
+    uint64_t at = 0;
+    bool refused = false;      // to act on in the next frame (we need our ped)
+    uint64_t refusedAt = 0;
+} g_seatAsk;
+uint16_t g_nextLocal = 1;
+
+const char* ownerReason(uint8_t r) {
+    switch (r) {
+    case 1: return "its new driver";
+    case 2: return "its driver got out: the nearest";
+    case 3: return "its owner left";
+    case 4: return "the last one sent no pose of it";
+    default: return "as it is";
+    }
+}
+
+std::string vehInfoText(uint16_t net) {
+    auto f = g_vehInfo.find(net);
+    if (f == g_vehInfo.end()) return g_srvVehicles ? "owner ?" : "owner fixed (older server)";
+    std::string t = "owner " + (f->second.owner ? "#" + std::to_string(f->second.owner) : std::string("server")) +
+                    " epoch " + std::to_string(f->second.epoch);
+    for (auto& [seat, p] : f->second.seats) t += " | seat " + std::to_string(seat) + ": #" + std::to_string(p);
+    return t;
+}
+
+void setState(uint16_t id, Remote& rm, const std::string& st, uint64_t now);
+Vehicle vehicleFor(uint16_t net);
+
+// The server says who drives vehicle `net` now.
+void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint64_t now) {
+    VehInfo& vi = g_vehInfo[net];
+    bool changed = vi.owner != owner || vi.epoch != epoch;
+    vi.owner = owner;
+    vi.epoch = epoch;
+    if (changed || reason)
+        logf("owner: vehicle %u -> %s (epoch %u: %s)", net, owner ? ("#" + std::to_string(owner)).c_str() : "the server", epoch,
+             ownerReason(reason));
+    MyVehicle* mine = nullptr;
+    uint16_t mineLocal = 0;
+    for (auto& [l, mv] : g_myVehicles)
+        if (mv.net == net) mine = &mv, mineLocal = l;
+    if (owner == static_cast<uint16_t>(g_myId)) {
+        if (mine) {  // ours already (we made it, or had it): the new epoch only
+            mine->epoch = epoch;
+            return;
+        }
+        auto f = g_remotes.find(net);
+        if (f == g_remotes.end() || f->second.kind != ENTITY_VEHICLE || !f->second.spawned ||
+            !ENTITY::DOES_ENTITY_EXIST(f->second.ped)) {
+            logf("owner: vehicle %u is ours now but we have no copy of it: we send nothing and the server passes it on", net);
+            return;
+        }
+        // Our copy is the vehicle now: simulated here, reported by us.
+        Remote& rm = f->second;
+        uint16_t local = g_nextLocal;
+        g_nextLocal = static_cast<uint16_t>(g_nextLocal % 250 + 1);
+        MyVehicle& mv = g_myVehicles[local];
+        mv.veh = rm.ped;
+        mv.net = net;
+        mv.model = rm.spawnedModel ? rm.spawnedModel : rm.model;
+        mv.modelSent = true;  // the server has its model from its maker
+        mv.lastNear = now;
+        mv.epoch = epoch;
+        mv.handed = true;
+        ENTITY::SET_ENTITY_INVINCIBLE(mv.veh, FALSE);
+        ENTITY::SET_ENTITY_COLLISION(mv.veh, TRUE, TRUE, FALSE);
+        g_remotes.erase(f);  // its copy stays: it is ours now
+        logf("owner: vehicle %u: our copy is ours to drive now (our vehicle %u)", net, local);
+        return;
+    }
+    if (mine) {
+        // Ours goes to someone else: our car becomes a copy moved by the network (their poses come in snapshots).
+        Remote& rm = g_remotes[net];
+        rm.kind = ENTITY_VEHICLE;
+        rm.owner = owner;
+        rm.ped = mine->veh;
+        rm.spawned = true;
+        rm.model = rm.spawnedModel = mine->model;
+        rm.haveInfo = true;
+        rm.left = false;
+        rm.firstSeen = rm.lastSeen = now;
+        rm.carPlaced = true;  // it is where it is: steered from here, not put back at once
+        rm.carPrevT = 0;
+        setState(net, rm, "made (was ours, now #" + std::to_string(owner) + "'s)", now);
+        logf("owner: our vehicle %u (entity %u) is driven by %s now: we draw it from the network", mineLocal, net,
+             owner ? ("#" + std::to_string(owner)).c_str() : "no one (the server keeps it still)");
+        g_myVehicles.erase(mineLocal);
+    }
+}
+
+// The server says who sits in a seat, or refuses one we asked for.
+void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t now) {
+    if (result != 0) {
+        const char* why = result == 1 ? "taken" : result == 2 ? "too far from it" : "no such vehicle";
+        logf("seat: seat %d of vehicle %u refused: %s%s", seat, net, why,
+             player ? (" (by #" + std::to_string(player) + ")").c_str() : "");
+        if (net == g_seatAsk.net && seat == g_seatAsk.seat) {
+            g_seatAsk.refused = true;
+            g_seatAsk.refusedAt = now;
+        }
+        char b[96];
+        snprintf(b, sizeof b, "that seat is %s", why);
+        kit::chatLine("seat", b, kit::kSun);
+        return;
+    }
+    VehInfo& vi = g_vehInfo[net];
+    if (player) vi.seats[seat] = player;
+    else vi.seats.erase(seat);
+    logf("seat: vehicle %u seat %d: %s", net, seat, player ? ("#" + std::to_string(player)).c_str() : "free");
+}
+
+uint16_t rd16(const std::vector<uint8_t>& b, size_t at) { return static_cast<uint16_t>(b[at] | b[at + 1] << 8); }
+
+// KIND_HELLO_VEHICLES (10), KIND_OWNER (11), KIND_SEAT (13); false: not one of these.
+bool vehicleBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now) {
+    if (kind == 10) {
+        if (!g_srvVehicles) logf("owner: the server hands vehicles over and checks seats");
+        g_srvVehicles = true;
+        return true;
+    }
+    if (kind == 11) {
+        if (b.size() >= 7) onOwner(rd16(b, 0), rd16(b, 2), rd16(b, 4), b[6], now);
+        return true;
+    }
+    if (kind == 13) {
+        if (b.size() >= 6) onSeat(rd16(b, 0), static_cast<int8_t>(b[2]), rd16(b, 3), b[5], now);
+        return true;
+    }
+    return false;
+}
+
+bool guardedEntering(Ped me, Vehicle& v, int& seat) {
+    __try {
+        v = vh::invoke<Entity>(0x27C85A0306D96E51ull, me, FALSE);  // GET_VEHICLE_PED_IS_ENTERING
+        seat = vh::invoke<int>(0x29BE432D90B37A53ull, me);        // GET_SEAT_PED_IS_TRYING_TO_ENTER
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Every frame: getting into a network vehicle (someone's copy, or one of ours with an id), ask for the seat; a
+// refusal stops us getting in (or gets us out, if we sat down before the answer came).
+void seatStep(Ped me, uint64_t now) {
+    if (!g_srvVehicles || g_myId < 0 || !me.valid()) return;
+    static bool broken = false;
+    if (broken) return;
+    Vehicle v;
+    int seat = -3;
+    if (!guardedEntering(me, v, seat)) {
+        logf("seat: GET_VEHICLE_PED_IS_ENTERING failed; seats are not asked for");
+        broken = true;
+        return;
+    }
+    if (g_seatAsk.refused) {
+        g_seatAsk.refused = false;
+        Vehicle asked = vehicleFor(g_seatAsk.net);
+        if (asked.valid() && PED::IS_PED_IN_VEHICLE(me, asked, FALSE, FALSE, FALSE)) {
+            TASK::TASK_LEAVE_VEHICLE(me, asked, 0, Entity{}, 0, 0);
+            logf("seat: refused after we sat down: getting out of vehicle %u", g_seatAsk.net);
+        } else {
+            TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+            logf("seat: refused: we stop getting into vehicle %u", g_seatAsk.net);
+        }
+        return;
+    }
+    if (!v.valid() || seat < -1 || seat > 14) return;
+    uint16_t net = 0;
+    for (auto& [n, rm] : g_remotes)
+        if (rm.kind == ENTITY_VEHICLE && rm.spawned && rm.ped == v && n < 0xFF00) net = n;
+    if (!net)
+        for (auto& [l, mv] : g_myVehicles)
+            if (mv.veh == v) net = mv.net;
+    if (!net) return;  // not a network vehicle: it becomes ours when we are in it (a CLAIM)
+    // Refused a moment ago: getting in again is stopped again, without asking again for 3 s.
+    if (net == g_seatAsk.net && seat == g_seatAsk.seat && g_seatAsk.refusedAt && now - g_seatAsk.refusedAt < 3000) {
+        TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+        return;
+    }
+    if (net == g_seatAsk.net && seat == g_seatAsk.seat && now - g_seatAsk.at < 5000) return;
+    g_seatAsk = SeatAsk{net, static_cast<int8_t>(seat), now, false, 0};
+    std::vector<uint8_t> body{static_cast<uint8_t>(net & 0xFF), static_cast<uint8_t>(net >> 8),
+                              static_cast<uint8_t>(static_cast<int8_t>(seat)), 1};
+    sendBlob(12, body);  // KIND_SEAT_REQUEST
+    logf("seat: asking for seat %d of vehicle %u (%s)", seat, net, vehInfoText(net).c_str());
+}
+
 void onItem(const Item& it, uint64_t now) {
     switch (it.kind) {
     case ITEM_ENTITY: {
@@ -685,6 +885,8 @@ void onItem(const Item& it, uint64_t now) {
             body.swap(g_blob);
             g_blobKind = 0;
             if (it.blobKind == 8) ui::onChat(body);  // KIND_CHAT
+            else if (vehicleBlob(it.blobKind, body, now)) {
+            }
             else scripts::onBlob(it.blobKind, body);
         }
         break;
@@ -843,6 +1045,9 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_blobKind = 0;
             if (g_cfg.scripts) sendBlob(1, {});  // KIND_HELLO_SCRIPTS
             sendBlob(9, {});                     // KIND_HELLO_CHAT: send us chat lines
+            g_srvVehicles = false;               // until this server answers:
+            g_vehInfo.clear();
+            sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -2328,9 +2533,10 @@ std::string entityLine(uint16_t id, Remote& rm, const Vector3& mine, uint64_t no
     if (rm.spawned && ENTITY::DOES_ENTITY_EXIST(rm.ped)) agl = ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(rm.ped, FALSE);
     long long age = rm.lastData ? static_cast<long long>(now - rm.lastData) : -1;
     if (rm.kind == ENTITY_VEHICLE)
-        snprintf(b, sizeof b, "#%u car of #%u, model %llX: %s | %.0f m | off %.1f m | %s | data %lld ms ago", id, rm.owner,
+        snprintf(b, sizeof b, "#%u car of #%u, model %llX: %s | %.0f m | off %.1f m | %s | data %lld ms ago | %s", id, rm.owner,
                  (unsigned long long)rm.model, rm.state.c_str(), dist, rm.lastErr,
-                 agl > -50 ? (std::to_string(static_cast<int>(agl * 100)) + " cm above ground").c_str() : "-", age);
+                 agl > -50 ? (std::to_string(static_cast<int>(agl * 100)) + " cm above ground").c_str() : "-", age,
+                 vehInfoText(id).c_str());
     else
         snprintf(b, sizeof b, "#%u %s: %s%s | %.0f m | off %.1f m | data %lld ms ago", id, rm.name.c_str(), rm.state.c_str(),
                  rm.vehNet ? (" | in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "", dist,
@@ -2343,10 +2549,10 @@ std::string announceLine(Ped me) {
     Vehicle v = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
     for (auto& [local, mv] : g_myVehicles)
         if (mv.veh == v) {
-            char b[160];
-            snprintf(b, sizeof b, "me #%d: in my car %s, model %llX", g_myId,
+            char b[320];
+            snprintf(b, sizeof b, "me #%d: in my car %s, model %llX%s | %s", g_myId,
                      mv.net ? ("#" + std::to_string(mv.net) + " (announced)").c_str() : "(no id from the server yet)",
-                     (unsigned long long)mv.model);
+                     (unsigned long long)mv.model, mv.handed ? ", handed to us" : "", mv.net ? vehInfoText(mv.net).c_str() : "-");
             return b;
         }
     return "me #" + std::to_string(g_myId) + ": in a car not announced (not ours yet)";
@@ -2359,6 +2565,10 @@ void entsStep(Ped me, uint64_t now) {
         g_entsAsk = 0;
         g_entsShown = !g_entsShown;
         std::vector<std::string> lines{announceLine(me)};
+        for (auto& [local, mv] : g_myVehicles)
+            if (mv.net)
+                lines.push_back("my car #" + std::to_string(mv.net) + (mv.handed ? " (handed to us)" : "") + ": " +
+                                vehInfoText(mv.net) + (g_srvVehicles ? "" : " | this server keeps owners fixed"));
         for (auto& [id, rm] : g_remotes)
             if (id != kMirrorId) lines.push_back(entityLine(id, rm, mine, now));
         if (lines.size() == 1) lines.push_back("no remote players or cars");
@@ -2668,6 +2878,7 @@ void sendStage2(Ped me, uint64_t now) {
             w.put<uint32_t>(++g_seq);
             w.put<uint32_t>(g_clock.serverNow(now));
             w.pose(vp);
+            if (g_srvVehicles) w.put<uint16_t>(mv.epoch);  // an older server does not read past the pose
             sendMsg(w);
         }
         if (g_cfg.mirror) feedMirrorVehicle(local, mv.model, vp, now);
@@ -3747,6 +3958,7 @@ void tickBody() {
         drawDebug(me, now);
     }
     entsStep(me, now);
+    seatStep(me, now);
     markStep(me);
     diagFrame(me, now);
 

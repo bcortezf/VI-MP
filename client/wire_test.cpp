@@ -51,6 +51,24 @@ struct Client {
     std::set<uint16_t> gone;
     uint32_t seq = 0;
     uint16_t car = 0;  // the network id of our claimed car (A)
+    // Vehicles the server hands over (blob kinds 10 HELLO_VEHICLES, 11 OWNER, 13 SEAT): only with a server that
+    // answers; an older one ignores our HELLO_VEHICLES and the rest of the test runs as before.
+    bool vehicles = false;
+    std::map<uint16_t, std::pair<uint16_t, uint16_t>> owners;  // net -> (owner, epoch)
+    std::map<std::pair<uint16_t, int>, uint16_t> seats;         // (net, seat) -> player
+    std::vector<std::pair<int, int>> refused;                    // (seat, result)
+
+    void blob(uint8_t kind, const std::vector<uint8_t>& b) {
+        Item it;
+        it.kind = ITEM_BLOB;
+        it.blobKind = kind;
+        it.data = b;
+        tx.push(it);
+    }
+    uint16_t epochOf(uint16_t net) const {
+        auto f = owners.find(net);
+        return f == owners.end() ? 0 : f->second.second;
+    }
 
     void send(const Writer& w) {
         if (lose()) return;
@@ -85,6 +103,21 @@ struct Client {
         case ITEM_EVENT: {
             auto f = remotes.find(it.net);
             if (f != remotes.end()) f->second.events.push_back({it.t, static_cast<uint8_t>(it.data.empty() ? 0 : it.data[0])});
+            break;
+        }
+        case ITEM_BLOB: {  // the vehicle blobs are one piece each
+            const auto& d = it.data;
+            auto u16 = [&](size_t at) { return static_cast<uint16_t>(d[at] | d[at + 1] << 8); };
+            if (it.blobKind == 10) vehicles = true;
+            if (it.blobKind == 11 && d.size() >= 7) {
+                owners[u16(0)] = {u16(2), u16(4)};
+                if (u16(2) == id) remotes.erase(u16(0));  // ours to drive now: no longer someone else's
+            }
+            if (it.blobKind == 13 && d.size() >= 6) {
+                if (d[5]) refused.push_back({static_cast<int8_t>(d[2]), d[5]});
+                else if (u16(3)) seats[{u16(0), static_cast<int8_t>(d[2])}] = u16(3);
+                else seats.erase({u16(0), static_cast<int8_t>(d[2])});
+            }
             break;
         }
         }
@@ -181,6 +214,7 @@ struct Client {
         w.put<uint32_t>(++seq);
         w.put<uint32_t>(clock.serverNow(now));
         w.pose(p);
+        if (net >= 0 && vehicles) w.put<uint16_t>(epochOf(static_cast<uint16_t>(net)));
         send(w);
     }
 };
@@ -240,6 +274,33 @@ int main(int argc, char** argv) {
             a.tx.push(claim);
             modelSet = true;
         }
+        static bool helloV[2] = {false, false};
+        if (a.id >= 0 && !helloV[0]) { a.blob(10, {}); helloV[0] = true; }
+        if (b.id >= 0 && !helloV[1]) { b.blob(10, {}); helloV[1] = true; }
+        // Vehicles handed over (only with a server that answered): at 5 s B asks for the wheel of A's car (A drives:
+        // refused) and for seat 0 (given); at 8 s A gets out and B gets up and asks for the wheel (given: B drives it).
+        auto seatAsk = [](Client& c, uint16_t net, int seat, uint8_t take) {
+            c.blob(12, {static_cast<uint8_t>(net & 0xFF), static_cast<uint8_t>(net >> 8), static_cast<uint8_t>(static_cast<int8_t>(seat)), take});
+        };
+        static int stage = 0;
+        uint64_t el = now - start;
+        if (b.vehicles && a.car && stage == 0 && el > 5000) {
+            seatAsk(b, a.car, -1, 1);
+            seatAsk(b, a.car, 0, 1);
+            stage = 1;
+        }
+        if (b.vehicles && a.car && stage == 1 && el > 8000) {
+            Item out;  // A gets out
+            out.kind = ITEM_NODE;
+            out.net = static_cast<uint16_t>(a.id);
+            out.node = NODE_VEHICLE;
+            out.version = 3;
+            out.data = {0, 0, 0};
+            a.tx.push(out);
+            seatAsk(b, a.car, 0, 0);  // B leaves seat 0 and asks for the wheel
+            seatAsk(b, a.car, -1, 1);
+            stage = 2;
+        }
         static bool inCar = false;
         if (a.car && !inCar) {  // A drives its car: the VEHICLE node says so
             Item it;
@@ -260,11 +321,17 @@ int main(int argc, char** argv) {
             p.vel[0] = 1.0f;
             p.flags = 1;
             a.move(p, now);
-            if (a.car) {
+            bool bDrives = a.car && b.owners.count(a.car) && b.owners[a.car].first == b.id;
+            if (a.car && !bDrives) {
                 Pose c = p;
                 c.rot[0] = 2.5f;
                 c.rot[1] = -1.25f;
                 a.move(c, now, a.car);
+            }
+            if (bDrives) {  // B's game simulates it now: it reports it, with the epoch the server gave
+                Pose c = p;
+                c.pos[0] += 100.0f;
+                b.move(c, now, a.car);
             }
             Pose q = p;
             q.pos[0] += 5.0f;
@@ -289,6 +356,21 @@ int main(int argc, char** argv) {
     }
 
     printf("results:\n");
+    if (b.vehicles) {
+        uint16_t car = a.car;
+        check(a.vehicles, "both are told the server hands vehicles over");
+        bool takenRefused = false;
+        for (auto& r : b.refused) takenRefused |= r.first == -1 && r.second == 1;
+        check(takenRefused, "B is refused the wheel while A drives");
+        check(b.owners.count(car) && b.owners[car].first == b.id && b.owners[car].second == 1, "B drives A's car after A got out (epoch 1)");
+        check(a.owners.count(car) && a.owners[car].first == b.id, "A is told B drives it");
+        check(a.seats.count({car, -1}) && a.seats[{car, -1}] == b.id, "A is told B sits at the wheel");
+        auto c = a.remotes.find(car);
+        check(c != a.remotes.end() && !c->second.samples.empty() && c->second.samples.back().second.pos[0] > -2023.0f + 50.0f,
+              "A sees the poses B sends of it");
+    } else {
+        printf("  (the server does not hand vehicles over: those checks skipped)\n");
+    }
     check(a.id >= 0 && b.id >= 0, "both welcomed");
     auto f = b.remotes.find(static_cast<uint16_t>(a.id));
     check(f != b.remotes.end(), "B knows A");
@@ -298,12 +380,15 @@ int main(int argc, char** argv) {
         check(r.model == model, "B has A's model");
         check(r.samples.size() > 20, "B gets A's poses");
         check(a.car != 0, "A got a network id for its car");
-        auto c = b.remotes.find(a.car);
-        check(c != b.remotes.end() && c->second.kind == ENTITY_VEHICLE && c->second.owner == a.id, "B knows A's car, A's");
-        check(c != b.remotes.end() && !c->second.samples.empty() && c->second.samples.back().second.rot[0] == 2.5f &&
-                  c->second.samples.back().second.rot[1] == -1.25f,
-              "the car's pitch and roll arrive");
-        check(r.vehNet == a.car && r.seat == -1, "B knows A drives it");
+        // With a server that hands vehicles over, B drives A's car by the end (checked below).
+        if (!b.vehicles) {
+            auto c = b.remotes.find(a.car);
+            check(c != b.remotes.end() && c->second.kind == ENTITY_VEHICLE && c->second.owner == a.id, "B knows A's car, A's");
+            check(c != b.remotes.end() && !c->second.samples.empty() && c->second.samples.back().second.rot[0] == 2.5f &&
+                      c->second.samples.back().second.rot[1] == -1.25f,
+                  "the car's pitch and roll arrive");
+            check(r.vehNet == a.car && r.seat == -1, "B knows A drives it");
+        }
         bool ordered = r.events.size() == 10;
         for (size_t i = 0; ordered && i < r.events.size(); ++i) ordered = r.events[i].second == i + 1;
         check(ordered, "B got the 10 jumps once each, in order");
