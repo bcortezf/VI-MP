@@ -14,6 +14,36 @@ as pma-voice can also drive it through the Mumble natives, without changes.
 | `voice_vad` | `0.02` | Loudness that opens the microphone in `open` mode (RMS, 0..1) |
 | `voice_range` | `15` | Metres you are heard at, until a resource sets its own distance |
 | `voice_volume`, `mic_gain` | `1` | Volume of others' voices, and of your own microphone |
+| `voice_input_device` | empty | The microphone: a Windows endpoint id. Empty follows Windows' default |
+| `voice_output_device` | empty | The speakers or headphones, the same way |
+| `voice_hud` | `1` | `0` hides the voice chip and the talking players, bottom right |
+
+### Seeing that you are heard
+
+Bottom right, a chip shows your push-to-talk key while you are quiet. While you talk it says **TALKING**, with your
+microphone's level, and under it what the server says became of your voice (`VOICE_ACK`, four times a second):
+
+| Line | Meaning |
+|---|---|
+| HEARD BY 2 PLAYERS | Your voice reaches the server, and it passes it on to that many players |
+| NOBODY IN RANGE HEARS YOU | It reaches the server, but nobody is in range (or in your channel) |
+| THE SERVER MUTED YOU | A server script muted you (`MumbleSetPlayerMuted`) |
+| NO REPLY FROM THE SERVER | This server answered before, and now does not: your voice may not arrive |
+| SENDING TO THE SERVER | A server too old to answer |
+
+THE MICROPHONE HEARS NOTHING shows when you talk and the microphone gives silence. Above the chip are the players
+talking now; their name tags get moving bars and an aqua edge, and so does their row in the player list (F3).
+
+### Settings (F2, and the launcher)
+
+The F2 menu's *Microphone and speakers* rows:
+- choose the microphone and the speakers from Windows' list (read again each time the menu opens);
+- show the microphone's level live (the tick is where `open` mode starts talking);
+- *Hear yourself*: your microphone in your headphones, only for you, off when the menu closes;
+- *Test the speakers*: two short notes where the voices play.
+
+The launcher's Settings has the same: both lists, a level meter with *Hear yourself*, and a test sound. It writes
+the same keys to `larp\mods\vimp.ini`, and a running game switches devices within a second.
 
 The debug panel (F11) has a `voice:` line:
 - whether you are talking;
@@ -69,4 +99,8 @@ The client prelude (`server/src/prelude.lua`) keeps what scripts set through Fiv
   - with 20 % of the datagrams lost.
 - `voice_test --talk 127.0.0.1:7799 60` is a player that talks two alternating notes to everyone and reports what it
   hears. Use it to test the game against a talking player.
+- `voice_test` also checks, without a server, that *Hear yourself* plays the microphone back and that the test chime
+  plays and stops; and, with one, that the speaker is told how many players its voice reached.
+- `voice_test` with `voice_test_tone=1` and `dev=1` in the game's `vimp.ini`: the game talks a test tone 3 s of every
+  5 instead of the microphone, to see the indicator without speaking.
 - `scripts_test` prints what pma-voice set: channel, listened channels, target and range.

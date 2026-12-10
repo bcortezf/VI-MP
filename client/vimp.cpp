@@ -76,6 +76,9 @@ struct Settings {
     float voiceRange = 15.f;                 // voice_range: metres we are heard at, until a script says
     float voiceVolume = 1.f, micGain = 1.f;  // voice_volume, mic_gain
     float vadLevel = 0.02f;                  // voice_vad: the loudness that opens the microphone (RMS 0..1)
+    std::string voiceIn, voiceOut;           // voice_input_device, voice_output_device: Windows endpoint ids ("": default)
+    bool voiceHud = true;                    // voice_hud=0: no voice chip and talkers, bottom right
+    bool voiceTestTone = false;              // voice_test_tone=1 (dev): a tone instead of the microphone, talking 3 s of 5
     bool scripts = true;                     // scripts=0: do not run the server's resources (no HELLO_SCRIPTS)
     bool observe = false;                    // observe=1: measure remote players as the mirror is measured, and go near them
     bool mirror = false;                     // mirror=1: a copy of us, behind us in time, to measure the sync
@@ -229,6 +232,10 @@ void loadSettings() {
     g_cfg.voiceVolume = static_cast<float>(atof(iniString("voice_volume", "1").c_str()));
     g_cfg.micGain = static_cast<float>(atof(iniString("mic_gain", "1").c_str()));
     g_cfg.vadLevel = static_cast<float>(atof(iniString("voice_vad", "0.02").c_str()));
+    g_cfg.voiceIn = iniString("voice_input_device", "");
+    g_cfg.voiceOut = iniString("voice_output_device", "");
+    g_cfg.voiceHud = iniString("voice_hud", "1") != "0";
+    g_cfg.voiceTestTone = iniString("voice_test_tone", "0") == "1";
     g_cfg.autotest = iniString("autotest", "0") == "1";
     g_cfg.observe = iniString("observe", "0") == "1";
     g_cfg.ragdoll = iniString("ragdoll", "0") == "1";
@@ -291,6 +298,7 @@ void loadSettings() {
         drop(g_cfg.autotest, "autotest=1");
         drop(g_cfg.observe, "observe=1");
         drop(g_cfg.vista, "vista=1");
+        drop(g_cfg.voiceTestTone, "voice_test_tone=1");
         if (g_cfg.topCam > 0) { off += " top_cam"; g_cfg.topCam = 0; }
         if (g_cfg.jumpMode == -1) { off += " jump_mode=test"; g_cfg.jumpMode = 5; }
         if (!off.empty()) logf("dev tools off: ignoring%s (set dev=1 to use them)", off.c_str());
@@ -634,6 +642,8 @@ void voiceStart() {
     g_voice.vadLevel = g_cfg.vadLevel;
     g_voice.volume = g_cfg.voiceVolume;
     g_voice.micGain = g_cfg.micGain;
+    g_voice.fakeMic = g_cfg.voiceTestTone;
+    g_voice.setDevices(g_cfg.voiceIn, g_cfg.voiceOut);
     voice::talkingFn = [](int id) {
         uint64_t now = nowMs();
         if (id == g_myId) return g_voice.selfTalking(now);
@@ -652,6 +662,7 @@ void voiceFrame(Ped me, uint64_t now, bool focused) {
     voice::Scripted& sc = voice::scripted();
     bool keyDown = focused && g_cfg.voice && (GetAsyncKeyState(g_cfg.voiceKey) & 0x8000);
     if (keyDown || (g_cfg.voice && now < sc.pttUntil)) g_voice.transmitFor(now, keyDown ? 120 : 60);
+    if (g_cfg.voiceTestTone && g_cfg.voice && now % 5000 < 3000) g_voice.transmitFor(now, 60);  // tests: talk 3 s of 5
     // The settings menu changes these while playing; voice=0 there mutes both ways.
     g_voice.muted = (sc.active && sc.muted) || !g_cfg.voice;
     g_voice.openMic = g_cfg.voiceOpen;
@@ -728,6 +739,13 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         float range = v.get<float>();
         std::vector<uint8_t> data = v.bytes();
         if (v.ok) g_voice.onFrom(from, seq, range, data.data(), data.size(), now);
+        return;
+    }
+    if (b[2] == voice::kVoiceAck) {
+        Reader v{b + 3, n - 3};
+        uint16_t seq = v.get<uint16_t>(), heardBy = v.get<uint16_t>();
+        uint8_t flags = v.get<uint8_t>();
+        if (v.ok) g_voice.onAck(seq, heardBy, flags, now);
         return;
     }
     Reader r{b + 3, n - 3};
@@ -1859,6 +1877,7 @@ void drawDebug(Ped me, uint64_t now) {
 
 #include "ui.h"
 #include "settings.h"
+#include "voice_ui.h"
 
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
@@ -3052,6 +3071,8 @@ void tick() {
 
     // Name tags, the player list and the connection badge (ui.h).
     ui::draw(me, me.valid(), now);
+    // Voice, bottom right: are we talking, does the server pass it on, who else talks (voice_ui.h).
+    voiceui::draw(now);
     // The settings menu (menu_key, F2) on top, and vimp.ini changes while playing (settings.h).
     settings::frame(now);
 }

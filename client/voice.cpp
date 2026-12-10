@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include <mmsystem.h>
+#include <mmdeviceapi.h>
 
 #include "voice.h"
 
@@ -15,6 +16,7 @@
 #include <thread>
 
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace voice {
 
@@ -68,6 +70,30 @@ void Core::setRoute(const Route& r) {
     route_ = r;
 }
 
+void Core::onAck(uint16_t seq, uint16_t heardBy, uint8_t flags, uint64_t now) {
+    std::lock_guard<std::mutex> lk(ackMu_);
+    ack_.at = now;
+    ack_.seq = seq;
+    ack_.heardBy = heardBy;
+    ack_.muted = (flags & kAckMuted) != 0;
+}
+
+Core::Ack Core::ack() {
+    std::lock_guard<std::mutex> lk(ackMu_);
+    return ack_;
+}
+
+void Core::setDevices(const std::string& input, const std::string& output) {
+    std::lock_guard<std::mutex> lk(devMu);
+    inId_ = input;
+    outId_ = output;
+}
+
+std::pair<std::string, std::string> Core::deviceIds() {
+    std::lock_guard<std::mutex> lk(devMu);
+    return {inId_, outId_};
+}
+
 namespace {
 void put16(std::vector<uint8_t>& b, uint16_t v) {
     b.push_back(static_cast<uint8_t>(v));
@@ -91,6 +117,15 @@ void Core::capture(const int16_t* pcm, uint64_t now) {
     }
     float rms = static_cast<float>(std::sqrt(sum / kFrame) / 32768.0);
     micLevel = rms;
+    if (monitor.load()) {
+        // Hear yourself: played back by mix, at most 80 ms behind.
+        std::lock_guard<std::mutex> lk(monMu_);
+        mon_.insert(mon_.end(), frame, frame + kFrame);
+        if (mon_.size() > 4 * kFrame) mon_.erase(mon_.begin(), mon_.end() - 4 * kFrame);
+    } else {
+        std::lock_guard<std::mutex> lk(monMu_);
+        mon_.clear();
+    }
     if (openMic.load() && rms >= vadLevel.load()) vadUntil_ = now + 300;  // keep talking 300 ms after
 
     bool tx = now < txUntil_.load() || now < vadUntil_.load();
@@ -233,10 +268,141 @@ void Core::mix(int16_t* stereo, uint64_t now) {
         }
     }
     float v = volume.load() * 32767.f;
+    for (int i = 0; i < kFrame * 2; ++i) acc[i] *= v;
+
+    // The tests, whatever the voice volume: our own microphone, and the chime.
+    if (monitor.load()) {
+        std::lock_guard<std::mutex> lk(monMu_);
+        if (mon_.size() >= static_cast<size_t>(kFrame)) {
+            for (int i = 0; i < kFrame; ++i) {
+                acc[2 * i] += mon_[i];
+                acc[2 * i + 1] += mon_[i];
+            }
+            mon_.erase(mon_.begin(), mon_.begin() + kFrame);
+        }
+    }
+    int t0 = tone_.load();
+    if (t0 >= 0) {
+        // Two notes (E5 then A5), 300 ms each with a soft start and end: "the speakers work".
+        constexpr int kNote = kRate * 3 / 10, kGap = kRate / 20, kEnd = 2 * kNote + kGap;
+        for (int i = 0; i < kFrame; ++i) {
+            int t = t0 + i;
+            if (t >= kEnd) break;
+            bool second = t >= kNote + kGap;
+            if (!second && t >= kNote) continue;
+            int at = second ? t - kNote - kGap : t;
+            float f = second ? 880.f : 659.25f;
+            float env = std::min(1.f, at / 480.f) * std::min(1.f, (kNote - at) / 2400.f);
+            float x = 0.3f * env * std::sin(6.2831853f * f * at / kRate) * 32767.f;
+            acc[2 * i] += x;
+            acc[2 * i + 1] += x;
+        }
+        tone_ = t0 + kFrame >= kEnd ? -1 : t0 + kFrame;
+    }
     for (int i = 0; i < kFrame * 2; ++i) {
-        float x = acc[i] * v;
+        float x = acc[i];
         stereo[i] = static_cast<int16_t>(x > 32767.f ? 32767.f : (x < -32768.f ? -32768.f : x));
     }
+}
+
+// ---- the devices Windows has ---------------------------------------------------------------------
+namespace {
+
+std::string utf8(const wchar_t* w) {
+    if (!w) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// PKEY_Device_FriendlyName ("Headset Microphone (Arctis 7)").
+const PROPERTYKEY kFriendlyName = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+
+std::vector<Device> enumerate(bool microphones) {
+    std::vector<Device> out;
+    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                   reinterpret_cast<void**>(&en)))) {
+        EDataFlow flow = microphones ? eCapture : eRender;
+        auto describe = [](IMMDevice* d) {
+            Device dv;
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(d->GetId(&id))) {
+                dv.id = utf8(id);
+                CoTaskMemFree(id);
+            }
+            IPropertyStore* ps = nullptr;
+            if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps))) {
+                PROPVARIANT v;
+                PropVariantInit(&v);
+                if (SUCCEEDED(ps->GetValue(kFriendlyName, &v)) && v.vt == VT_LPWSTR) dv.name = utf8(v.pwszVal);
+                PropVariantClear(&v);
+                ps->Release();
+            }
+            if (dv.name.empty()) dv.name = dv.id;
+            return dv;
+        };
+        std::string def;
+        IMMDevice* d = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(flow, eConsole, &d))) {
+            def = describe(d).id;
+            d->Release();
+        }
+        IMMDeviceCollection* all = nullptr;
+        if (SUCCEEDED(en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &all))) {
+            UINT n = 0;
+            all->GetCount(&n);
+            for (UINT i = 0; i < n; ++i) {
+                if (FAILED(all->Item(i, &d))) continue;
+                Device dv = describe(d);
+                d->Release();
+                dv.isDefault = dv.id == def;
+                if (dv.isDefault) out.insert(out.begin(), dv);
+                else out.push_back(dv);
+            }
+            all->Release();
+        }
+        en->Release();
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return out;
+}
+
+// The waveIn (or waveOut) number of an endpoint id; WAVE_MAPPER (Windows' default) when it is not there.
+constexpr UINT kQueryIdSize = 0x0800 + 18, kQueryId = 0x0800 + 17;  // DRV_QUERYFUNCTIONINSTANCEID(SIZE), mmddk.h
+UINT waveNumber(bool in, const std::string& id) {
+    if (id.empty()) return WAVE_MAPPER;
+    UINT n = in ? waveInGetNumDevs() : waveOutGetNumDevs();
+    for (UINT i = 0; i < n; ++i) {
+        ULONG size = 0;
+        MMRESULT r = in ? waveInMessage(reinterpret_cast<HWAVEIN>(static_cast<UINT_PTR>(i)), kQueryIdSize, reinterpret_cast<DWORD_PTR>(&size), 0)
+                        : waveOutMessage(reinterpret_cast<HWAVEOUT>(static_cast<UINT_PTR>(i)), kQueryIdSize, reinterpret_cast<DWORD_PTR>(&size), 0);
+        if (r != MMSYSERR_NOERROR || size < 2 || size > 4096) continue;
+        std::wstring w(size / sizeof(wchar_t) + 1, L'\0');
+        r = in ? waveInMessage(reinterpret_cast<HWAVEIN>(static_cast<UINT_PTR>(i)), kQueryId, reinterpret_cast<DWORD_PTR>(w.data()), size)
+               : waveOutMessage(reinterpret_cast<HWAVEOUT>(static_cast<UINT_PTR>(i)), kQueryId, reinterpret_cast<DWORD_PTR>(w.data()), size);
+        if (r == MMSYSERR_NOERROR && utf8(w.c_str()) == id) return i;
+    }
+    return WAVE_MAPPER;
+}
+
+// The name of the device an id stands for ("" : the default one).
+std::string nameOf(bool microphones, const std::string& id) {
+    for (auto& d : enumerate(microphones))
+        if (id.empty() ? d.isDefault : d.id == id) return d.name;
+    return {};
+}
+
+}  // namespace
+
+std::vector<Device> devices(bool microphones) {
+    // On a thread of its own: COM as we want it, whatever the calling thread has.
+    std::vector<Device> out;
+    std::thread t([&] { out = enumerate(microphones); });
+    t.join();
+    return out;
 }
 
 // ---- devices ------------------------------------------------------------------------------------
@@ -244,6 +410,8 @@ namespace {
 
 std::thread g_thread;
 std::atomic<bool> g_run{false};
+Core* g_core = nullptr;
+void (*g_log)(const char*) = nullptr;
 
 void deviceLoop(Core* core, void (*log)(const char*)) {
     HANDLE inEv = CreateEventA(nullptr, FALSE, FALSE, nullptr);
@@ -268,7 +436,22 @@ void deviceLoop(Core* core, void (*log)(const char*)) {
     static int16_t outBuf[kOut][kFrame * 2];
     WAVEHDR inHdr[kIn]{}, outHdr[kOut]{};
 
-    if (waveOutOpen(&wo, WAVE_MAPPER, &out, reinterpret_cast<DWORD_PTR>(outEv), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+    char line[512];
+    auto [inId, outId] = core->deviceIds();
+    UINT inNum = waveNumber(true, inId), outNum = waveNumber(false, outId);
+    if (!inId.empty() && inNum == WAVE_MAPPER) {
+        snprintf(line, sizeof line, "voice: microphone %s is not connected: using Windows' default", inId.c_str());
+        log(line);
+        inId.clear();
+    }
+    if (!outId.empty() && outNum == WAVE_MAPPER) {
+        snprintf(line, sizeof line, "voice: speakers %s are not connected: using Windows' default", outId.c_str());
+        log(line);
+        outId.clear();
+    }
+    bool fake = core->fakeMic.load();
+
+    if (waveOutOpen(&wo, outNum, &out, reinterpret_cast<DWORD_PTR>(outEv), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
         log("voice: no speakers (waveOutOpen failed): voice is off");
         wo = nullptr;
     } else {
@@ -280,7 +463,9 @@ void deviceLoop(Core* core, void (*log)(const char*)) {
             waveOutWrite(wo, &outHdr[i], sizeof(WAVEHDR));
         }
     }
-    if (waveInOpen(&wi, WAVE_MAPPER, &in, reinterpret_cast<DWORD_PTR>(inEv), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+    if (fake) {
+        log("voice: test tone instead of the microphone (voice_test_tone)");
+    } else if (waveInOpen(&wi, inNum, &in, reinterpret_cast<DWORD_PTR>(inEv), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
         log("voice: no microphone (waveInOpen failed): you can hear, not talk");
         wi = nullptr;
     } else {
@@ -292,7 +477,20 @@ void deviceLoop(Core* core, void (*log)(const char*)) {
         }
         waveInStart(wi);
     }
-    if (wo || wi) log("voice: devices open (48 kHz, 20 ms frames)");
+    {
+        std::string mic = wi ? nameOf(true, inId) : (fake ? "test tone" : ""), spk = wo ? nameOf(false, outId) : "";
+        {
+            std::lock_guard<std::mutex> lk(core->devMu);
+            core->micName = mic;
+            core->speakerName = spk;
+        }
+        core->micState = (wi || fake) ? 1 : -1;
+        core->speakerState = wo ? 1 : -1;
+        snprintf(line, sizeof line, "voice: devices open (48 kHz, 20 ms frames): microphone \"%s\"%s, speakers \"%s\"%s", mic.c_str(),
+                 inId.empty() ? " (default)" : "", spk.c_str(), outId.empty() ? " (default)" : "");
+        if (wo || wi || fake) log(line);
+    }
+    uint32_t fakeT = 0;
 
     HANDLE evs[2] = {inEv, outEv};
     while (g_run.load()) {
@@ -308,6 +506,18 @@ void deviceLoop(Core* core, void (*log)(const char*)) {
         if (wo)
             for (auto& h : outHdr)
                 if (h.dwFlags & WHDR_DONE) {
+                    if (fake) {
+                        // A voice-like test signal, one frame per frame played: a low hum that comes and goes
+                        // three times a second, alternating two pitches every 0.4 s.
+                        int16_t f[kFrame];
+                        for (int i = 0; i < kFrame; ++i, ++fakeT) {
+                            float t = static_cast<float>(fakeT) / kRate;
+                            float pitch = (fakeT / (kRate * 2 / 5)) % 2 ? 330.f : 220.f;
+                            float env = std::fabs(std::sin(3.14159265f * 3.f * t));
+                            f[i] = static_cast<int16_t>(9000.f * env * std::sin(6.2831853f * pitch * t));
+                        }
+                        core->capture(f, now);
+                    }
                     core->mix(reinterpret_cast<int16_t*>(h.lpData), now);
                     h.dwFlags &= ~WHDR_DONE;
                     waveOutWrite(wo, &h, sizeof(WAVEHDR));
@@ -332,6 +542,8 @@ void deviceLoop(Core* core, void (*log)(const char*)) {
 
 bool startDevices(Core& core, void (*log)(const char*)) {
     if (g_run.exchange(true)) return true;
+    g_core = &core;
+    g_log = log;
     g_thread = std::thread(deviceLoop, &core, log);
     return true;
 }
@@ -339,6 +551,12 @@ bool startDevices(Core& core, void (*log)(const char*)) {
 void stopDevices() {
     if (!g_run.exchange(false)) return;
     if (g_thread.joinable()) g_thread.join();
+}
+
+void restartDevices() {
+    if (!g_core) return;
+    stopDevices();
+    startDevices(*g_core, g_log);
 }
 
 }  // namespace voice

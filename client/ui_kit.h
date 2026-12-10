@@ -422,7 +422,19 @@ struct TagView {
     float dist = 0;
     float sx = 0, sy = 0;
     float k = 1, fade = 1;       // size (near 1, far 0.75) and opacity
+    bool talking = false;        // their voice is coming in: an aqua edge and moving bars
 };
+
+// Three bars that move while someone talks, `h` tall with their middle at cy, from x. Returns the width.
+inline float voiceBars(float x, float cy, float h, uint32_t rgb, float a, uint32_t seed) {
+    float bw = std::max(2.0f, std::round(h * 0.2f)), gap = std::max(1.0f, std::round(h * 0.13f));
+    for (int i = 0; i < 3; ++i) {
+        float ph = static_cast<float>((g_now + seed * 97 + i * 211) % 700) / 700.0f * 6.2831853f;
+        float bh = std::round(h * (0.35f + 0.65f * std::fabs(std::sin(ph + i))));
+        rect(x + i * (bw + gap), std::round(cy - bh / 2), bw, bh, rgb, a);
+    }
+    return 3 * bw + 2 * gap;
+}
 
 inline void tag(const TagView& v) {
     float k = v.k, a = v.fade;
@@ -442,7 +454,12 @@ inline void tag(const TagView& v) {
     float x = std::round(v.sx - pw / 2), y = std::round(v.sy - total);
 
     plate(x + edge * 0.5f, y, pw - edge * 0.5f, ph, kNight0, kPlateA * a);
-    slant(x - lean(ph) * 0.5f, y, edge + lean(ph), ph, v.accent, a);
+    slant(x - lean(ph) * 0.5f, y, edge + lean(ph), ph, v.talking ? kAqua : v.accent, a);
+    if (v.talking) {
+        // Bars before the plate, as a speaker would show them.
+        float bh = std::round(ph * 0.62f), bw = 3 * std::max(2.0f, std::round(bh * 0.2f)) + 2 * std::max(1.0f, std::round(bh * 0.13f));
+        voiceBars(x - lean(ph) * 0.5f - u(8) * k - bw, y + ph / 2, bh, kAqua, a, static_cast<uint32_t>(v.name.size()));
+    }
     text(v.name, x + edge + padX, y + (ph - nameSize * 1.2f) / 2, nameSize, BOLD, v.down ? kDanger : kSand, a, 0, true);
     float yy = y + ph;
     if (barH > 0) {
@@ -469,6 +486,7 @@ struct RowView {
     uint32_t colour = kOk;       // the dot; the state takes it too unless it is the plain one
     bool down = false, me = false;
     float health = -1, dist = -1;
+    bool talking = false;        // moving bars instead of the dot
 };
 
 inline void playerList(const std::vector<RowView>& rows, size_t more, const std::string& title, const std::string& summary,
@@ -498,7 +516,8 @@ inline void playerList(const std::vector<RowView>& rows, size_t more, const std:
         const RowView& r = rows[i];
         if (i % 2 == 1) rect(x, ry, w, rowH, 0xFFFFFF, 0.04f);
         float cy = ry + rowH / 2;
-        dot(x + pad + u(4), cy, u(8), r.colour);
+        if (r.talking) voiceBars(x + pad - u(1), cy, u(14), kAqua, 1, static_cast<uint32_t>(i));
+        else dot(x + pad + u(4), cy, u(8), r.colour);
         float colDist = u(58), colBar = u(62), g = u(10);
         float rx = x + w - pad;
         if (r.dist >= 0) text(metres(r.dist), rx, cy - u(17) * 0.62f, u(17), SEMI, kMist, 1, 2, false, 20);
@@ -679,6 +698,102 @@ inline void chat(bool typing, const std::string& entry) {
     }
 }
 
+// A level meter, segments lit from the left: green, then amber, then red; `mark` is a tick (-1: none).
+inline void meterBar(float x, float y, float w, float h, float level, float mark = -1, float a = 1) {
+    int n = std::max(6, static_cast<int>(w / std::max(1.0f, u(9))));
+    float gap = std::max(1.0f, u(2)), sw = (w - gap * (n - 1)) / n;
+    int lit = static_cast<int>(std::round(std::clamp(level, 0.0f, 1.0f) * n));
+    for (int i = 0; i < n; ++i) {
+        float f = static_cast<float>(i) / n;
+        uint32_t c = f < 0.65f ? kOk : (f < 0.85f ? kWarn : kDanger);
+        float sx = x + i * (sw + gap);
+        if (i < lit) rect(sx, y, sw, h, c, a);
+        else rect(sx, y, sw, h, 0xFFFFFF, 0.14f * a);
+    }
+    if (mark >= 0) rect(std::round(x + w * std::clamp(mark, 0.0f, 1.0f)) - u(1), y - u(4), u(2), h + u(8), kSand, a);
+}
+
+// The microphone's loudness (RMS 0..1) as a meter's 0..1: -54 dB (nothing) to -6 dB (shouting).
+inline float micMeter(float rms) {
+    if (rms <= 0.0f) return 0;
+    return std::clamp((20.0f * std::log10(rms) + 54.0f) / 48.0f, 0.0f, 1.0f);
+}
+
+// A small microphone: its body centred on (cx, cy), `s` tall.
+inline void micIcon(float cx, float cy, float s, uint32_t rgb, float a = 1) {
+    float bw = std::round(s * 0.36f), bh = std::round(s * 0.56f), t = std::max(1.0f, std::round(s * 0.09f));
+    float top = std::round(cy - s / 2);
+    rect(std::round(cx - bw / 2), top, bw, bh, rgb, a);
+    float cw = std::round(s * 0.62f), cl = std::round(cx - cw / 2), cTop = top + std::round(bh * 0.55f), cBot = top + std::round(s * 0.74f);
+    rect(cl, cTop, t, cBot - cTop, rgb, a);
+    rect(cl + cw - t, cTop, t, cBot - cTop, rgb, a);
+    rect(cl, cBot - t, cw, t, rgb, a);
+    rect(std::round(cx - t / 2), cBot, t, std::round(s * 0.16f), rgb, a);
+    rect(std::round(cx - bw / 2), top + std::round(s * 0.9f), bw, t, rgb, a);
+}
+
+// Voice chat, bottom right: whether we talk and whether the server passes our voice on, and above it who
+// else is talking.
+struct VoiceView {
+    int mic = 1;                     // 1 open, -1 no microphone, 0 not yet
+    bool talking = false;            // our voice is going out now
+    float level = 0;                 // our microphone, RMS 0..1
+    std::string idle;                // what the chip says while we are quiet ("PUSH N TO TALK")
+    std::string status;              // under it, while talking ("HEARD BY 2")
+    uint32_t statusColour = kOk;
+    std::string warn;                // a problem, in amber ("THE MICROPHONE HEARS NOTHING")
+    std::vector<std::string> talkers;  // the others talking now
+};
+
+inline void voiceHud(const VoiceView& v) {
+    float right = W - u(24), bottom = H - u(24);
+    // Ourselves.
+    bool problem = v.mic < 0;
+    float h = v.talking ? u(58) : u(36), edge = u(6);
+    float y = bottom - h;
+    std::string head = problem ? "NO MICROPHONE" : (v.talking ? "TALKING" : v.idle);
+    uint32_t c = problem ? kDanger : (v.talking ? kAqua : kMist);
+    float headSize = v.talking ? u(22) : u(16);
+    float wHead = measure(head, headSize, v.talking ? XBOLD : BOLD, v.talking ? 60 : 100);
+    float meterW = u(120);
+    float wStatus = v.talking && !v.status.empty() ? measure(v.status, u(14), BOLD, 100) : 0;
+    float wWarn = !v.warn.empty() ? measure(v.warn, u(14), BOLD, 100) : 0;
+    float inner = v.talking ? std::max(wHead + u(14) + meterW, std::max(wStatus, wWarn)) : std::max(wHead, wWarn);
+    float w = edge + u(12) + u(22) + u(10) + inner + u(16);
+    if (!v.warn.empty()) h += u(20), y -= u(20);
+    float x = right - w;
+    rect(x, y, w, h, kNight0, v.talking || problem ? 0.86f : 0.6f);
+    slant(x - lean(h) * 0.5f, y, edge + lean(h), h, c, v.talking || problem ? 1 : 0.7f);
+    float ix = x + edge + u(12);
+    float rowY = y + (v.talking ? u(19) : h / 2);
+    if (!v.warn.empty() && !v.talking) rowY = y + u(18);
+    micIcon(ix + u(11), rowY, u(22), c, problem ? 1 : (v.talking ? 1 : 0.8f));
+    float tx = ix + u(32);
+    text(head, tx, rowY - headSize * 0.62f, headSize, v.talking ? XBOLD : BOLD, v.talking ? kSand : c, 1, 0, false, v.talking ? 60 : 100);
+    if (v.talking) {
+        meterBar(tx + wHead + u(14), rowY - u(6), meterW, u(12), micMeter(v.level));
+        if (!v.status.empty()) text(v.status, tx, y + u(34), u(14), BOLD, v.statusColour, 1, 0, false, 100);
+    }
+    if (!v.warn.empty()) text(v.warn, tx, y + h - u(22), u(14), BOLD, kWarn, 1, 0, false, 100);
+
+    // The others, newest at the bottom, just above.
+    float ry = y - u(8);
+    size_t n = std::min<size_t>(v.talkers.size(), 6);
+    for (size_t i = 0; i < n; ++i) {
+        const std::string& name = v.talkers[i];
+        float rh = u(30), size = u(19);
+        float wn = measure(name, size, BOLD, 15);
+        float rw = edge + u(10) + u(20) + u(8) + wn + u(14);
+        ry -= rh;
+        float rx = right - rw;
+        rect(rx, ry, rw, rh, kNight0, 0.78f);
+        slant(rx - lean(rh) * 0.5f, ry, edge + lean(rh), rh, kAqua, 1);
+        voiceBars(rx + edge + u(10), ry + rh / 2, u(16), kAqua, 1, static_cast<uint32_t>(i * 7 + name.size()));
+        text(name, rx + edge + u(38), ry + (rh - size * 1.2f) / 2, size, BOLD, kSand, 1, 0, false, 15);
+        ry -= u(4);
+    }
+}
+
 // The settings menu, in the middle of the screen: groups of rows, each a label and its value; the chosen
 // row has a flamingo edge and arrows around its value. Every string here is one of a few, so `text` is fine.
 struct MenuRow {
@@ -686,6 +801,9 @@ struct MenuRow {
     std::string label, value, hint;
     int toggle = -1;             // -1: a choice; 0 off, 1 on: drawn as a switch
     float level = -1;            // 0..1: a bar under the value (sizes, volumes)
+    float meter = -1;            // 0..1: a live meter instead of the value (the microphone)
+    float mark = -1;             // 0..1: a tick on the meter (where the open microphone starts talking)
+    bool button = false;         // the value is a button ("Play"): Enter presses it
 };
 struct MenuView {
     std::string title = "SETTINGS", keyName, status;
@@ -733,7 +851,13 @@ inline void menu(const MenuView& v) {
         }
         text(r.label, x + pad + u(8), cy - u(21) * 0.62f, u(21), SEMI, on ? kSand : 0xD9D2E9, 1, 0, false);
         float vx = x + w - pad - u(8);
-        if (r.toggle >= 0) {
+        if (r.meter >= 0) {
+            meterBar(vx - u(240), cy - u(7), u(240), u(14), r.meter, r.mark);
+        } else if (r.button) {
+            float bw = measure(r.value, u(16), BOLD, 80) + u(28);
+            slant(vx - bw, cy - u(14), bw, u(28), on ? kFlamingo : kMist2, on ? 1 : 0.7f);
+            text(upper(r.value), vx - bw / 2, cy - u(16) * 0.62f, u(16), BOLD, kSand, 1, 1, false, 80);
+        } else if (r.toggle >= 0) {
             // A switch: a track with the knob at the left (off) or right (on), and the word before it.
             float tw = u(44), th = u(20), tx0 = vx - tw;
             rect(tx0, cy - th / 2, tw, th, r.toggle ? kOk : kMist2, r.toggle ? 0.9f : 0.6f);
