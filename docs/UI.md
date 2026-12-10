@@ -45,7 +45,7 @@ without a native that is not tested yet.
 | `ui_scale` | 1 | everything bigger or smaller (0.5 to 3) |
 | `tags` | 1 | 0: no tags |
 | `chat` | 1 | 0: no chat lines are shown and T does nothing |
-| `chat_key` | T | the key that opens the chat: a letter, a digit or F1 to F24 |
+| `chat_key` | Enter | the key that opens the chat: Enter (the main one or the keypad's), a letter, a digit or F1 to F24 |
 | `menu_key` | F2 | the key that opens the settings menu: a letter, a digit or F1 to F24 |
 | `debug` | 0 | the debug panel (`debug_key`, F11, shows and hides it) |
 | `dev` | 0 | 1: the test bench (`mirror`, `probe`, `record`, `autotest`, `observe`, `vista`, `top_cam`, `jump_mode=test`); without it those keys are ignored |

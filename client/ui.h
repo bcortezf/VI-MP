@@ -303,13 +303,16 @@ void playerList(const std::vector<Row>& rows, bool meValid) {
 }
 
 // ---- text chat ------------------------------------------------------------------------------------------
-// T opens the entry line, Enter sends, Esc closes. While it is open the game gets no keyboard. Lines go to
+// Enter opens the entry line (T was next to the game's phone key; chat_key= picks another), Enter sends, Esc
+// closes. While it is open, and until the key that closed it is let go, the game gets no keyboard. Lines go to
 // the server as a KIND_CHAT blob; what comes back (ours too) is shown by onChat. See docs/PROTOCOL.md.
 constexpr size_t kMaxChatChars = 150;  // the server cuts longer lines (proto blob::MAX_CHAT_CHARS)
 bool g_typing = false;
 std::string g_entry;                   // UTF-8
 wchar_t g_dead = 0;                    // a dead key (´ ¨ ` ^ ~) waiting for its letter
-int g_chatKey = 'T';                   // chat_key=T (a letter or F1-F24)
+int g_chatKey = VK_RETURN;             // chat_key=Enter (Enter, a letter, a digit or F1-F24)
+DWORD g_chatClosingKey = 0;            // the key that sent or closed it, still held: the game must not get it
+int g_chatHoldFrames = 0;              // and a few frames after it is let go
 bool g_chatOn = true;                  // chat=0: no chat at all (the settings menu turns it on and off)
 bool g_menuOpen = false;               // the settings menu (settings.h) has the keyboard
 
@@ -402,22 +405,31 @@ void onKey(DWORD key, WORD, BYTE scan, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
         }
         return;
     }
-    if (!g_chatOn || isUp || g_menuOpen) return;
+    if (isUp) {
+        if (g_chatClosingKey && key == g_chatClosingKey) { g_chatClosingKey = 0; g_chatHoldFrames = 6; }
+        return;
+    }
+    if (!g_chatOn || g_menuOpen) return;
     if (!g_typing) {
-        // Only once in the world and joined, and only on a fresh press (not the key repeating).
-        if (static_cast<int>(key) == g_chatKey && !wasDown && g_myId >= 0) {
+        // Only once in the world and joined, and only on a fresh press (not the key repeating), and not the
+        // Enter that just sent a line (still held).
+        if (static_cast<int>(key) == g_chatKey && !wasDown && g_myId >= 0 && !g_chatClosingKey) {
             g_typing = true;
             g_entry.clear();
             g_dead = 0;
+            blockGameInput(VH_BLOCK_KEYBOARD);  // from this frame on, not the next draw
         }
         return;
     }
     if (key == VK_RETURN) {
-        if (!g_entry.empty()) sendChat(g_entry);
-        g_typing = false;
+        if (!wasDown) {  // a held Enter repeating would send the line and open the chat again
+            if (!g_entry.empty()) sendChat(g_entry);
+            g_typing = false;
+            g_chatClosingKey = VK_RETURN;
+        }
         return;
     }
-    if (key == VK_ESCAPE) { g_typing = false; return; }
+    if (key == VK_ESCAPE) { g_typing = false; g_chatClosingKey = VK_ESCAPE; return; }
     if (key == VK_BACK) { popChar(g_entry); g_dead = 0; return; }
     bool dead = false;
     std::wstring w = keyChars(key, scan, dead);
@@ -432,8 +444,11 @@ void onKey(DWORD key, WORD, BYTE scan, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
 
 void chatLoad() {
     g_chatOn = iniString("chat", "1") != "0";
-    std::string k = iniString("chat_key", "T");
-    if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) g_chatKey = std::toupper(static_cast<unsigned char>(k[0]));
+    std::string k = iniString("chat_key", "Enter");
+    std::string lower;
+    for (char c : k) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "enter" || lower == "return") g_chatKey = VK_RETURN;
+    else if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) g_chatKey = std::toupper(static_cast<unsigned char>(k[0]));
     else if (k.size() > 1 && (k[0] == 'F' || k[0] == 'f') && std::atoi(k.c_str() + 1) >= 1 && std::atoi(k.c_str() + 1) <= 24)
         g_chatKey = VK_F1 + std::atoi(k.c_str() + 1) - 1;
     keyboardHandlerRegister(onKey);  // always: the settings menu may turn the chat on later
@@ -535,6 +550,15 @@ int draw(Ped me, bool meValid, uint64_t now) {
         // Closed when we leave the server or the world; the game gets no keys while it is open.
         if (g_myId < 0 || !meValid) g_typing = false;
         else blockGameInput(VH_BLOCK_KEYBOARD);
+    } else if (g_chatClosingKey || g_chatHoldFrames > 0) {
+        // The Enter that sent (or the Esc that closed) is still down, or just went up: the game must not see it.
+        blockGameInput(VH_BLOCK_KEYBOARD);
+        // Missed the release (the window lost focus): let go once the key is up.
+        if (g_chatClosingKey && !(GetAsyncKeyState(static_cast<int>(g_chatClosingKey)) & 0x8000) && !(GetKeyState(static_cast<int>(g_chatClosingKey)) & 0x8000)) {
+            g_chatClosingKey = 0;
+            g_chatHoldFrames = 6;
+        }
+        if (!g_chatClosingKey && g_chatHoldFrames > 0) --g_chatHoldFrames;
     }
     kit::chat(g_typing, g_entry);
     badge(now);
