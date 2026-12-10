@@ -121,8 +121,12 @@ struct Settings {
 } g_cfg;
 
 FILE* g_log = nullptr;
+const char* g_step = "";   // what tick() is doing now, for the "pause:" line
 // vimp.log, or VIMP_LOG / log= (several games of one folder each keep their own, e.g. vimp-Larp 2.log).
 std::string g_logName = "vimp.log";
+
+// The server's clock now (ms), shared by every game, to line two games' logs up; false before it is known.
+bool logServerTime(uint32_t& ms);
 
 void logf(const char* fmt, ...) {
     char line[1024];
@@ -134,7 +138,12 @@ void logf(const char* fmt, ...) {
     if (g_log) {
         SYSTEMTIME t;
         GetLocalTime(&t);
-        fprintf(g_log, "[%02d:%02d:%02d.%03d] %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, line);
+        uint32_t srv = 0;
+        if (logServerTime(srv))
+            fprintf(g_log, "[%02d:%02d:%02d.%03d s%u.%03u] %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, srv / 1000,
+                    srv % 1000, line);
+        else
+            fprintf(g_log, "[%02d:%02d:%02d.%03d] %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, line);
         fflush(g_log);
     }
 }
@@ -210,9 +219,15 @@ void loadSettings() {
     char pc[64] = "player";
     DWORD n = sizeof pc;
     GetComputerNameA(pc, &n);
-    g_logName = iniString("log", "vimp.log");
     g_cfg.server = iniString("server", g_cfg.server);
     g_cfg.name = iniString("name", pc);
+    // Each player's own log unless log= says otherwise: two games of one folder no longer share vimp.log.
+    {
+        std::string who;
+        for (char c : g_cfg.name)
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') who += c;
+        g_logName = iniString("log", who.empty() ? "vimp.log" : "vimp-" + who + ".log");
+    }
     g_cfg.password = iniString("password", "");
     // model = auto (our own ped's model, the default) or a key; fallback_model = what to show when a model can't be made.
     std::string model = iniString("model", "auto");
@@ -328,6 +343,11 @@ void loadSettings() {
     logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms", g_cfg.server.c_str(),
          g_cfg.name.c_str(), static_cast<unsigned long long>(g_cfg.model), follow::name(g_cfg.move),
          g_cfg.delayMs);
+    logf("build: vimp.asi commit %s, built %s %s; log %s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str());
+    logf("options: players_only %d, car_command %d, car_fallback 0x%llX, car_clear %.1f, car_snap %.1f, car_pull %.1f, "
+         "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
+         (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
+         g_cfg.carPull, g_cfg.aheadMs, g_cfg.leadMs, (int)g_cfg.voice, (int)g_cfg.debug, (int)g_cfg.dev);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -367,8 +387,13 @@ bool openSocket() {
     return true;
 }
 
+// Per second, for the "net:" line: datagrams and bytes each way.
+struct NetCount { uint32_t sent = 0, got = 0; uint64_t sentBytes = 0, gotBytes = 0; } g_net;
+
 void sendMsg(const Writer& w) {
     if (g_sock == INVALID_SOCKET) return;
+    ++g_net.sent;
+    g_net.sentBytes += w.b.size();
     sendto(g_sock, reinterpret_cast<const char*>(w.b.data()), static_cast<int>(w.b.size()), 0,
            reinterpret_cast<const sockaddr*>(&g_server), g_serverLen);
 }
@@ -435,6 +460,10 @@ struct Remote {
     std::string state = "announced";
     uint64_t stateSince = 0, lastData = 0;
     int spawnTries = 0;
+    int diagFrames = 0, starved = 0;      // frames measured this second, and those past its newest pose
+    double diagErrSum = 0, diagErrMax = 0;
+    float diagPrev[3] = {};               // where its ped or car was a second ago (the speed we show)
+    uint64_t diagLast = 0;
     uint64_t carSince = 0, carPrevT = 0;
     float carPrevZ = 0;
     bool carPlaced = false;
@@ -516,6 +545,11 @@ float g_prevPos[3] = {0, 0, 0};
 uint64_t g_prevPosT = 0;
 
 uint64_t nowMs() { return GetTickCount64(); }
+bool logServerTime(uint32_t& ms) {
+    if (!g_clock.have) return false;
+    ms = g_clock.serverNow(nowMs());
+    return true;
+}
 
 bool badModel(uint64_t m);
 void deletePed(Remote& rm);
@@ -875,6 +909,8 @@ void receiveAll(uint64_t now) {
     for (int i = 0; i < 256; ++i) {
         int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof buf, 0);
         if (n <= 0) break;
+        ++g_net.got;
+        g_net.gotBytes += static_cast<uint64_t>(n);
         onDatagram(buf, static_cast<size_t>(n), now);
     }
 }
@@ -1210,6 +1246,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     snprintf(st, sizeof st, "creating (try %d%s)", rm.spawnTries, fallback ? ", fallback" : "");
     setState(id, rm, st, now);
     Vehicle v;
+    g_step = "making a remote car's copy (spawnVehicle)";
     BOOL ok = spawnVehicle(model, vec(p.pos[0], p.pos[1], p.pos[2]), p.heading, &v);
     uint64_t after = nowMs();
     if (!ok || !v.valid()) {
@@ -1572,6 +1609,7 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
     // Their own model (Jason, Lucia, a skin...) unless it already failed this session; then ours.
     uint64_t model = (rm.model && !badModel(rm.model)) ? rm.model : g_cfg.model;
     Ped ped;
+    g_step = "making a remote player's ped (spawnPed)";
     BOOL ok = spawnPed(model, vec(p.pos[0], p.pos[1], p.pos[2]), p.heading, &ped);
     uint64_t after = nowMs();
     if (!ok || !ped.valid()) {
@@ -2339,10 +2377,95 @@ void entsStep(Ped me, uint64_t now) {
     }
 }
 
+// ---- the log, once a second: us, each remote, the network; and pauses of our own thread ---------------------
+// "me:" what we send (where, how fast, gait, car and seat); "ent N:" each remote player (cars: "car N:" in
+// driveVehicle): off its pose, height above our ground, the speed it was sent at and the one we show, its gait,
+// frames past its newest pose (the buffer ran dry), how old its newest data is; "net:" datagrams each way, the
+// reliable lane, ping and clock. Quiet ones (still, near, nothing missing) every 10 s instead.
+uint64_t g_diagLast = 0, g_meLast = 0;
+float g_mePrev[3] = {};
+uint32_t g_resentSeen = 0;
+
+void diagFrame(Ped me, uint64_t now) {
+    for (auto& [id, rm] : g_remotes) {
+        if (id == kMirrorId || !rm.spawned || rm.samples.empty()) continue;
+        ++rm.diagFrames;
+        rm.diagErrSum += rm.lastErr;
+        if (rm.lastErr > rm.diagErrMax) rm.diagErrMax = rm.lastErr;
+        if (tdiff(renderTime(rm, now), rm.samples.back().first) > 0) ++rm.starved;
+    }
+    if (now - g_diagLast < 1000) return;
+    float dt = g_diagLast ? (now - g_diagLast) / 1000.f : 1.f;
+    g_diagLast = now;
+    bool tenth = now - g_meLast >= 10000;
+    if (me.valid()) {
+        Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+        float vx = (at.x - g_mePrev[0]) / dt, vy = (at.y - g_mePrev[1]) / dt, sp = std::sqrt(vx * vx + vy * vy);
+        bool inCar = PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
+        if (sp > 0.3f || inCar || tenth)
+            logf("me: at %.1f %.1f %.1f, %.1f m/s, %s | %s", at.x, at.y, at.z, sp > 200 ? 0.f : sp, flagText(g_lastLocalFlags).c_str(),
+                 announceLine(me).c_str());
+        g_mePrev[0] = at.x, g_mePrev[1] = at.y, g_mePrev[2] = at.z;
+    }
+    for (auto& [id, rm] : g_remotes) {
+        if (id == kMirrorId || rm.kind == ENTITY_VEHICLE) continue;
+        Pose p;
+        bool have = poseAt(rm, renderTime(rm, now), p);
+        float shown = -1, agl = -1;
+        if (rm.spawned && ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
+            Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+            if (rm.diagLast) shown = std::sqrt((c.x - rm.diagPrev[0]) * (c.x - rm.diagPrev[0]) + (c.y - rm.diagPrev[1]) * (c.y - rm.diagPrev[1])) / dt;
+            rm.diagPrev[0] = c.x, rm.diagPrev[1] = c.y, rm.diagPrev[2] = c.z;
+            rm.diagLast = now;
+            agl = ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(rm.ped, FALSE);
+        }
+        float sent = have ? std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]) : 0;
+        bool busy = sent > 0.3f || rm.diagErrMax > 0.5 || rm.starved || !rm.spawned || rm.vehNet;
+        if (busy || tenth)
+            logf("ent %u (%s): %s | off %.2f m (max %.2f), %.2f m above our ground | sent %.1f m/s %s, shown %.1f m/s | "
+                 "%d of %d frames past its newest pose | newest data %lld ms old%s",
+                 id, rm.name.c_str(), rm.state.c_str(), rm.diagFrames ? rm.diagErrSum / rm.diagFrames : 0.0, rm.diagErrMax, agl, sent,
+                 have ? flagText(p.flags).c_str() : "-", shown > 200 ? 0.f : shown, rm.starved, rm.diagFrames,
+                 rm.lastData ? (long long)(now - rm.lastData) : -1LL,
+                 rm.vehNet ? (", in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "");
+        rm.diagFrames = rm.starved = 0;
+        rm.diagErrSum = rm.diagErrMax = 0;
+    }
+    if (g_myId >= 0) {
+        uint32_t resent = g_relSend.resent - g_resentSeen;
+        g_resentSeen = g_relSend.resent;
+        if (g_net.got || g_net.sent)
+            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again | ping %d ms | clock %s %lld ms",
+                 g_net.sent, (unsigned long long)g_net.sentBytes, g_net.got, (unsigned long long)g_net.gotBytes,
+                 g_relSend.pending.size(), resent, g_clock.rttMs, g_clock.have ? "offset" : "not synced",
+                 (long long)g_clock.offset);
+        g_net = {};
+    }
+    if (tenth) g_meLast = now;
+}
+
+// "mark <text>" in the chat: a line in the log with the time and where we are, for "the car floats" said at the
+// moment it is seen.
+std::string g_markAsk;
+bool markCommand(const std::string& line) {
+    if (line.rfind("mark", 0) != 0 && line.rfind("/mark", 0) != 0) return false;
+    size_t at = line[0] == '/' ? 5 : 4;
+    if (line.size() > at && line[at] != ' ') return false;
+    g_markAsk = line.size() > at + 1 ? line.substr(at + 1) : "(no text)";
+    return true;
+}
+void markStep(Ped me) {
+    if (g_markAsk.empty()) return;
+    Vector3 at = me.valid() ? ENTITY::GET_ENTITY_COORDS(me, FALSE) : vec(0, 0, 0);
+    logf("MARK: %s | at %.1f %.1f %.1f | %zu remotes", g_markAsk.c_str(), at.x, at.y, at.z, g_remotes.size());
+    kit::chatLine("mark", "noted in " + g_logName + ": " + g_markAsk, kit::kSun);
+    g_markAsk.clear();
+}
+
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
-    if (entsCommand(line)) return;
+    if (entsCommand(line) || markCommand(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
     logf("chat: sent %zu bytes", line.size());
 }
@@ -3442,7 +3565,17 @@ void observeStep(Ped me, uint64_t now) {
 #include "freeroam.h"
 #include "population.h"
 
+void tickBody();
+// A pass of ours over 500 ms: the game stood still for it (a copy being made waits up to 300 ticks).
 void tick() {
+    uint64_t t0 = nowMs();
+    g_step = "";
+    tickBody();
+    uint64_t took = nowMs() - t0;
+    if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
+}
+
+void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
     receiveAll(now);
@@ -3606,6 +3739,8 @@ void tick() {
         drawDebug(me, now);
     }
     entsStep(me, now);
+    markStep(me);
+    diagFrame(me, now);
 
     // Name tags, the player list and the connection badge (ui.h).
     ui::draw(me, me.valid(), now);

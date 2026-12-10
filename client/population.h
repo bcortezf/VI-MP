@@ -26,25 +26,52 @@ struct State {
     int clears = 0;
     bool afterLogged = false;
     int posAt = -1;       // where an entity keeps its position (-1: not looked for, -2: not found)
+    int beforePeds = 0, beforeVehs = 0;  // within 150 m just before a clear, for "cleared: N fewer"
+    bool oneSecLogged = true;
     bool roadsOff = false;
 } g;
 
-// Our ped's position inside its entity: the first offset holding three floats within 0.3 m of our coordinates.
+// Our ped's position inside its entity: three floats within 0.5 m of our coordinates, either in the entity itself
+// (up to +0x1000) or one pointer away (a pointer in its first 0x200 bytes, then up to +0x200 into what it points
+// at: a transform kept apart). Found once; "population: an entity's position is at ..." in the log.
+int g_posPtr = -1;  // -1: in the entity itself; else the pointer's offset and posAt is into what it points at
+
+bool posNear(uintptr_t a, const Vector3& at) {
+    float x = 0, y = 0, z = 0;
+    if (!readF32(a, x) || !readF32(a + 4, y) || !readF32(a + 8, z)) return false;
+    return std::fabs(x - at.x) < 0.5f && std::fabs(y - at.y) < 0.5f && std::fabs(z - at.z) < 0.5f;
+}
+
 void findPos(Ped me) {
     uintptr_t e = resolveEntity(&me);
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     g.posAt = -2;
-    if (!e) return;
-    for (int o = 0x40; o < 0x400; o += 4) {
-        float x = 0, y = 0, z = 0;
-        if (!readF32(e + o, x) || !readF32(e + o + 4, y) || !readF32(e + o + 8, z)) break;
-        if (std::fabs(x - at.x) < 0.3f && std::fabs(y - at.y) < 0.3f && std::fabs(z - at.z) < 0.3f) {
-            g.posAt = o;
-            break;
-        }
+    if (!e) {
+        logf("population: our ped did not resolve to an entity; counting whole pools");
+        return;
     }
-    if (g.posAt >= 0) logf("population: an entity's position is at +0x%X (from our ped)", g.posAt);
-    else logf("population: our position not found in our entity; counting whole pools");
+    for (int o = 0; o < 0x1000 && g.posAt < 0; o += 4)
+        if (posNear(e + o, at)) g.posAt = o, g_posPtr = -1;
+    for (int a = 0; a < 0x200 && g.posAt < 0; a += 8) {
+        uint64_t q = 0;
+        if (!readU64(e + a, q) || !plausiblePtr(q)) continue;
+        for (int o = 0; o < 0x200; o += 4)
+            if (posNear(q + o, at)) { g.posAt = o, g_posPtr = a; break; }
+    }
+    if (g.posAt >= 0 && g_posPtr < 0) logf("population: an entity's position is at +0x%X (from our ped)", g.posAt);
+    else if (g.posAt >= 0) logf("population: an entity's position is at [+0x%X]+0x%X (from our ped)", g_posPtr, g.posAt);
+    else logf("population: our position (%.1f %.1f %.1f) not found in our entity at %p; counting whole pools", at.x, at.y, at.z,
+              reinterpret_cast<void*>(e));
+}
+
+bool entityPos(uintptr_t e, float& x, float& y, float& z) {
+    uintptr_t base = e;
+    if (g_posPtr >= 0) {
+        uint64_t q = 0;
+        if (!readU64(e + g_posPtr, q) || !plausiblePtr(q)) return false;
+        base = q;
+    }
+    return readF32(base + g.posAt, x) && readF32(base + g.posAt + 4, y) && readF32(base + g.posAt + 8, z);
 }
 
 int nearCount(int type, const Vector3& at, float radius, int& total) {
@@ -54,7 +81,7 @@ int nearCount(int type, const Vector3& at, float radius, int& total) {
     int n = 0;
     for (uintptr_t e : all) {
         float x = 0, y = 0, z = 0;
-        if (!readF32(e + g.posAt, x) || !readF32(e + g.posAt + 4, y) || !readF32(e + g.posAt + 8, z)) continue;
+        if (!entityPos(e, x, y, z)) continue;
         float dx = x - at.x, dy = y - at.y, dz = z - at.z;
         n += dx * dx + dy * dy + dz * dz <= radius * radius;
     }
@@ -66,6 +93,12 @@ void count(Ped me, const char* when) {
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     int pedsAll = 0, vehsAll = 0;
     int peds = nearCount(3, at, 150.f, pedsAll), vehs = nearCount(2, at, 150.f, vehsAll);
+    if (!std::strcmp(when, "1 s after clearing")) {
+        logf("population: the clear took away %d people and %d vehicles within 150 m (%d and %d left)", g.beforePeds - peds,
+             g.beforeVehs - vehs, peds, vehs);
+        return;
+    }
+    if (std::strstr(when, "before clearing")) g.beforePeds = peds, g.beforeVehs = vehs;
     logf("population: %d people, %d vehicles within 150 m (pools %d, %d) (%s)", peds, vehs, pedsAll, vehsAll, when);
 }
 
@@ -142,6 +175,11 @@ void step(Ped me, uint64_t now) {
         clearAround(me);
         g.lastClear = g.lastCount = now;
         g.afterLogged = false;
+        g.oneSecLogged = false;
+    }
+    if (!g.oneSecLogged && now - g.lastClear >= 1000) {
+        g.oneSecLogged = true;
+        count(me, "1 s after clearing");
     }
     if (!g.afterLogged && now - g.lastClear >= 10000) {
         g.afterLogged = true;
