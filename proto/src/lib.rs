@@ -62,6 +62,10 @@ pub const INFO_REPLY: u8 = 13;
 pub const VOICE: u8 = 7;
 pub const VOICE_STATE: u8 = 8;
 pub const VOICE_FROM: u8 = 14;
+/// Server to client: what became of the voice frames we sent (at most four a second while talking).
+pub const VOICE_ACK: u8 = 15;
+/// VOICE_ACK flag: a server script muted us, our frames go to no one.
+pub const VA_MUTED: u8 = 1;
 /// VOICE flag: also to every player within `range` metres of the speaker (the server's positions).
 pub const VF_PROXIMITY: u8 = 1;
 /// At most this many channels and players in one VOICE (and listened channels in a VOICE_STATE).
@@ -175,6 +179,8 @@ pub enum Msg {
     VoiceState { channel: i32, listens: Vec<i32> },
     /// Server to client: a frame of `from`'s voice, who talks at `range` metres.
     VoiceFrom { from: u16, seq: u16, range: f32, data: Vec<u8> },
+    /// Server to client: our frame `seq` arrived and went to `heard_by` players (`VA_*` flags).
+    VoiceAck { seq: u16, heard_by: u16, flags: u8 },
 }
 
 /// Is version `a` newer than `b` (16-bit, wrapping)?
@@ -452,6 +458,13 @@ impl Msg {
                 w.bytes(data);
                 w.0
             }
+            Msg::VoiceAck { seq, heard_by, flags } => {
+                let mut w = W::new(VOICE_ACK);
+                w.u16(*seq);
+                w.u16(*heard_by);
+                w.u8(*flags);
+                w.0
+            }
         }
     }
 
@@ -487,6 +500,7 @@ impl Msg {
             }
             VOICE_STATE => Msg::VoiceState { channel: r.u32()? as i32, listens: r.list(|r| Some(r.u32()? as i32))? },
             VOICE_FROM => Msg::VoiceFrom { from: r.u16()?, seq: r.u16()?, range: r.f32()?, data: r.bytes()? },
+            VOICE_ACK => Msg::VoiceAck { seq: r.u16()?, heard_by: r.u16()?, flags: r.u8()? },
             _ => return None,
         };
         Some(m)
@@ -845,6 +859,7 @@ mod tests {
             Msg::Voice { seq: 65535, flags: VF_PROXIMITY, range: 3.0, channels: vec![1, -1, 70000], players: vec![2, 9], data: vec![0xFC; 80] },
             Msg::VoiceState { channel: 5, listens: vec![5, 6] },
             Msg::VoiceFrom { from: 2, seq: 3, range: 6.0, data: vec![1, 2, 3] },
+            Msg::VoiceAck { seq: 7, heard_by: 3, flags: VA_MUTED },
         ];
         for m in all {
             assert_eq!(Msg::decode(&m.encode()), Some(m));

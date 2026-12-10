@@ -19,7 +19,8 @@ use std::net::SocketAddr;
 use vimp_proto::blob;
 use vimp_proto::{
     newer16, read_info_request, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE, DEFAULT_TICK_HZ,
-    ENTITY_PLAYER, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY, RANGE_HYSTERESIS, VERSION, VF_PROXIMITY,
+    ENTITY_PLAYER, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY, RANGE_HYSTERESIS, VA_MUTED, VERSION,
+    VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -36,6 +37,8 @@ pub const CHAT_WINDOW_MS: u64 = 5_000;
 pub const MAX_VOICE_RANGE: f32 = 100.0;
 /// Voice: frames a player may send in one second (50 is 20 ms frames; the rest is slack).
 pub const MAX_VOICE_PER_S: u32 = 75;
+/// Voice: how often a speaker is told what became of its frames (VOICE_ACK), in milliseconds.
+pub const VOICE_ACK_MS: u64 = 250;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -110,6 +113,8 @@ struct Player {
     voice_window: (u64, u32),
     /// Muted by a server script (MumbleSetPlayerMuted): their voice goes to no one.
     voice_muted: bool,
+    /// When this player was last told what became of its voice (VOICE_ACK).
+    voice_ack_at: u64,
     /// What goes after `license:` in its identifiers, if its HELLO had an install's key.
     license: Option<String>,
 }
@@ -370,7 +375,11 @@ impl Core {
             p.voice_window = (second, 0);
         }
         p.voice_window.1 += 1;
-        if p.voice_window.1 > MAX_VOICE_PER_S || p.voice_muted || data.is_empty() {
+        if p.voice_window.1 > MAX_VOICE_PER_S || data.is_empty() {
+            return;
+        }
+        if p.voice_muted {
+            self.voice_ack(id, now, seq, 0, VA_MUTED);
             return;
         }
         let range = range.clamp(0.0, MAX_VOICE_RANGE);
@@ -393,10 +402,24 @@ impl Core {
                 to.push(r.addr);
             }
         }
+        let heard_by = to.len().min(u16::MAX as usize) as u16;
         let m = Msg::VoiceFrom { from: id, seq, range, data }.encode();
         for addr in to {
             self.out.push((addr, m.clone()));
         }
+        self.voice_ack(id, now, seq, heard_by, 0);
+    }
+
+    /// Tells a speaker that its voice arrives and how many players it went to, four times a second
+    /// while it talks: its client shows it, so the speaker knows they are heard.
+    fn voice_ack(&mut self, id: u16, now: u64, seq: u16, heard_by: u16, flags: u8) {
+        let Some(p) = self.players.get_mut(&id) else { return };
+        if now.saturating_sub(p.voice_ack_at) < VOICE_ACK_MS && p.voice_ack_at != 0 {
+            return;
+        }
+        p.voice_ack_at = now;
+        let addr = p.addr;
+        self.out.push((addr, Msg::VoiceAck { seq, heard_by, flags }.encode()));
     }
 
     /// Server scripts mute a player's voice for everyone (MumbleSetPlayerMuted).
@@ -435,6 +458,7 @@ impl Core {
                 voice_listens: HashSet::new(),
                 voice_window: (0, 0),
                 voice_muted: false,
+            voice_ack_at: 0,
                 license: key.map(|k| ident::license(&k)),
             },
         );
