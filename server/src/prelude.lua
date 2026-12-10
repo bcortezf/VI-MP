@@ -68,13 +68,16 @@ for n = 2, 4 do
 		end,
 	}
 end
-function vector2(x, y) return mkvec(2, x, y) end
-function vector3(x, y, z)
-	if type(x) == 'table' then return mkvec(3, x[1], x[2], x[3]) end
-	return mkvec(3, x, y or x, z or x)
+-- CfxLua (third_party/cfxlua) has vectors as a type of its own, FiveM's: these are for a plain Lua.
+if not _VERSION:find('LuaGLM', 1, true) then
+	function vector2(x, y) return mkvec(2, x, y) end
+	function vector3(x, y, z)
+		if type(x) == 'table' then return mkvec(3, x[1], x[2], x[3]) end
+		return mkvec(3, x, y or x, z or x)
+	end
+	function vector4(x, y, z, w) return mkvec(4, x, y, z, w) end
+	vec = vector3
 end
-function vector4(x, y, z, w) return mkvec(4, x, y, z, w) end
-vec = vector3
 
 -- ---- the scheduler -----------------------------------------------------------------------------
 -- A thread: a coroutine, when it wakes, and the `source` it ran with.

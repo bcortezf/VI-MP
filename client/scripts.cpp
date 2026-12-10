@@ -19,10 +19,12 @@
 #include <memory>
 #include <set>
 
+#include <math.h>
 extern "C" {
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
+#include "lgrit_lib.h"  // CfxLua's vectors: lua_tovector, lua_pushvector
 }
 
 #include "main.h"
@@ -163,6 +165,23 @@ void putInt(std::string& o, int64_t i) {
     else { o.push_back('\xd3'); be(o, static_cast<uint64_t>(i), 8); }
 }
 
+// The numbers of the CfxLua vector at `idx` (a type of its own, FiveM's): how many, 2 to 4, or 5 for
+// a quaternion (x, y, z, w); 0 if it is not one.
+int nativeVec(lua_State* L, int idx, float c[4]) {
+    if (lua_type(L, idx) != LUA_TVECTOR) return 0;
+    lua_Float4 f{};
+    int n = 0;
+    switch (lua_tovector(L, idx, V_NOTABLE, &f)) {
+    case LUA_VVECTOR2: n = 2; break;
+    case LUA_VVECTOR3: n = 3; break;
+    case LUA_VVECTOR4: n = 4; break;
+    case LUA_VQUAT: n = 5; break;
+    default: return 0;
+    }
+    c[0] = static_cast<float>(f.x), c[1] = static_cast<float>(f.y), c[2] = static_cast<float>(f.z), c[3] = static_cast<float>(f.w);
+    return n;
+}
+
 // The vector size of the table at `idx` (its metatable's __vimp_vec), or 0.
 int vecSize(lua_State* L, int idx) {
     if (!lua_getmetatable(L, idx)) return 0;
@@ -219,6 +238,13 @@ void pack(lua_State* L, int idx, std::string& o, int depth) {
         lua_call(L, 1, 1);
         putExt(o, EXT_FUNCREF, lua_tostring(L, -1));
         lua_pop(L, 1);
+        break;
+    }
+    case LUA_TVECTOR: {
+        float c[4];
+        int n = nativeVec(L, idx, c);
+        if (!n) { o.push_back('\xc0'); break; }
+        putExt(o, static_cast<int8_t>(EXT_VEC2 + n - 2), std::string(reinterpret_cast<const char*>(c), 4 * (n > 4 ? 4 : n)));
         break;
     }
     case LUA_TTABLE: {
@@ -310,6 +336,14 @@ void unpackExt(lua_State* L, Rd& r, size_t n) {
         lua_getglobal(L, "__vimp_makeref");
         lua_pushlstring(L, d, n);
         lua_call(L, 1, 1);
+        return;
+    }
+    if (ty == EXT_VEC2 + 3) {  // a quaternion (FiveM's number for it): x, y, z, w
+        float q[4] = {};
+        if (n >= 16) memcpy(q, d, 16);
+        lua_Float4 f{};
+        f.x = q[0], f.y = q[1], f.z = q[2], f.w = q[3];
+        lua_pushvector(L, f, LUA_VQUAT);
         return;
     }
     if (ty >= EXT_VEC2 && ty <= EXT_VEC2 + 2) {
@@ -446,6 +480,22 @@ void jsonEnc(lua_State* L, int idx, std::string& o, int depth) {
         return;
     }
     case LUA_TSTRING: { size_t n; const char* s = lua_tolstring(L, idx, &n); jsonStr(o, s, n); return; }
+    case LUA_TVECTOR: {  // an object of its numbers, as FiveM's json writes it
+        float c[4];
+        int vn = nativeVec(L, idx, c);
+        if (!vn) { o += "null"; return; }
+        static const char* const names[4] = {"x", "y", "z", "w"};
+        o.push_back('{');
+        for (int k = 0; k < (vn > 4 ? 4 : vn); ++k) {
+            if (k) o.push_back(',');
+            o.push_back('"'), o += names[k], o += "\":";
+            lua_pushnumber(L, c[k]);
+            jsonEnc(L, -1, o, depth + 1);
+            lua_pop(L, 1);
+        }
+        o.push_back('}');
+        return;
+    }
     case LUA_TTABLE: {
         int vn = vecSize(L, idx);
         lua_Integer n = vn ? vn : seqLen(L, idx);
@@ -679,7 +729,11 @@ int callTyped(lua_State* L, const NativeDef* d, int first) {
         }
         case 'v': {
             // A vector3, or three numbers (how FiveM's GTA V natives took coordinates).
-            if (lua_type(L, i) == LUA_TTABLE) {
+            float nv[4];
+            if (nativeVec(L, i, nv) >= 3) {
+                ++i;
+                pushVec(nv[0], nv[1], nv[2]);
+            } else if (lua_type(L, i) == LUA_TTABLE) {
                 float c[3];
                 for (int k = 0; k < 3; ++k) {
                     lua_rawgeti(L, i, k + 1);
@@ -744,6 +798,12 @@ int l_invoke(lua_State* L) {
             else pushF(static_cast<float>(lua_tonumber(L, i)));
             break;
         case LUA_TSTRING: nativePush64(reinterpret_cast<uint64_t>(lua_tostring(L, i))); break;
+        case LUA_TVECTOR: {
+            float nv[4];
+            if (nativeVec(L, i, nv) >= 3) pushVec(nv[0], nv[1], nv[2]);
+            else nativePush64(0);
+            break;
+        }
         case LUA_TTABLE:
             if (vecSize(L, i) >= 3) {
                 float c[3];

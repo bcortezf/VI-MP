@@ -15,11 +15,19 @@ if(NOT EXISTS "${VICEHOOK_DIR}/sdk/inc/main.h")
 endif()
 find_library(VICEHOOK_LIB ViceHook PATHS "${VICEHOOK_DIR}/build/Release" "${VICEHOOK_DIR}/build" NO_DEFAULT_PATH REQUIRED)
 
-# Lua 5.4 (MIT, lua.org) for the resources' client scripts.
-file(GLOB LUA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/*.c")
-add_library(lua54 STATIC ${LUA_SOURCES})
-target_include_directories(lua54 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua")
-target_compile_options(lua54 PRIVATE /W0)
+# The resources' client scripts run on CfxLua (MIT): Lua 5.4 with FiveM's syntax and vectors, the
+# `luaglm-548` branch of citizenfx/lua, built with FiveM's options (as third_party/mlua-sys/build does
+# for the server). It is C++; cfxlua_c.cpp gives its API C linkage.
+set(CFXLUA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/cfxlua")
+add_library(lua54 STATIC "${CFXLUA_DIR}/cfxlua_c.cpp")
+target_include_directories(lua54 PUBLIC "${CFXLUA_DIR}")
+target_include_directories(lua54 PRIVATE "${CFXLUA_DIR}/libs/glm")
+target_compile_definitions(lua54 PUBLIC LUA_USE_LONGJMP LUA_COMPAT_MATHLIB LUA_SANDBOX LUA_C99_MATHLIB
+  GRIT_POWER_COMPOUND GRIT_POWER_INTABLE GRIT_POWER_TABINIT GRIT_POWER_SAFENAV GRIT_POWER_CCOMMENT GRIT_POWER_DEFER_OLD
+  GRIT_POWER_JOAAT GRIT_POWER_EACH GRIT_POWER_WOW GRIT_POWER_CHRONO GRIT_COMPAT_IPAIRS GRIT_POWER_BLOB)
+target_compile_definitions(lua54 PRIVATE MAKE_LIB GLM_ENABLE_EXPERIMENTAL GLM_FORCE_INLINE GLM_FORCE_Z_UP
+  GLM_FORCE_DEFAULT_ALIGNED_GENTYPES GLM_FORCE_SSE2)
+target_compile_options(lua54 PRIVATE /W0 /bigobj /EHsc)
 
 # The scripts' preludes are the server's (server/src/prelude.lua, then prelude_compat.lua), each
 # embedded as a string: kPreludeLua and kPreludeCompatLua.

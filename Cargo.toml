@@ -4,3 +4,7 @@ members = ["proto", "server", "bot", "cli"]
 
 [profile.release]
 opt-level = 3
+
+# The server's Lua is CfxLua (third_party/cfxlua): mlua-sys with its build and type numbers changed.
+[patch.crates-io]
+mlua-sys = { path = "third_party/mlua-sys" }

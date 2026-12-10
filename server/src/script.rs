@@ -754,7 +754,7 @@ mod tests {
         assert!(has("true"), "{p:#?}");
         assert!(has("JS scripts are not supported"), "{p:#?}");
         assert!(has("[a] joining 7 Ana"), "{p:#?}");
-        assert!(has("[a] net from 7: vector3(3.0, 4.0, 0.0) v 5.0"), "{p:#?}");
+        assert!(has("[a] net from 7: vec3(3.000000, 4.000000, 0.000000) v 5.0"), "{p:#?}");
         assert!(has("[a] cmd 0 world hello world"), "{p:#?}");
         assert!(!p.iter().any(|x| x.contains("local ran") && x.contains("source 7")), "{p:#?}");
         assert!(out.iter().any(|o| matches!(o, Out::ClientEvent { target: 7, name, .. } if name == "a:back")));
@@ -826,6 +826,15 @@ mod tests {
                     print('state', st.local_only, st.shared, st.direct, StateBagHasKey('player:7', 'shared'), GetStateBagValue('player:7', 'direct'),
                         table.concat(GetStateBagKeys('player:7'), ','))
                     print('same object', Player(Player(7)).state.shared)
+                    -- CfxLua: FiveM's syntax, and vectors under its names.
+                    local n = 1
+                    n += 2 /* a C comment */
+                    local cfg = { zone = { radius = 5 } }
+                    local zone, none in cfg
+                    local v = vec3(3.0, 4.0, 0.0)
+                    print('cfxlua', n, cfg?.zone?.radius, cfg?.other?.radius, zone.radius, none, `adder` == GetHashKey('adder'), #v, v.x + v.y, type(v))
+                    local back, q = table.unpack(msgpack.unpack(msgpack.pack({ v, quat(1.0, 0.0, 0.0, 0.0), vector2(1.0, 2.0) })))
+                    print('vectors', type(back), back == v, back.xy == vector2(3.0, 4.0), type(q), q.w, json.encode({ p = v }), type(GetEntityCoords(7)))
                     SetConvarReplicated('voice_x', 'yes')
                     SetConvar('other_thing', '1')
                     RegisterCommand('acl', function(src)
@@ -877,6 +886,8 @@ mod tests {
         assert!(has("[consumer] timer ran") && !has("timer must not run"), "{p:#?}");
         assert!(has("[consumer] state 1 2 3 true 3 direct,local_only,shared"), "{p:#?}");
         assert!(has("[consumer] same object 2"), "{p:#?}");
+        assert!(has("[consumer] cfxlua 3 5 nil 5 nil true 5.0 7.0 vector3"), "{p:#?}");
+        assert!(has(r#"[consumer] vectors vector3 true true quat 1.0 {"p":{"x":3,"y":4,"z":0}} vector3"#), "{p:#?}");
         assert!(has("[consumer] ids license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff 3 fivem true"), "{p:#?}");
         assert!(has("[consumer] ids nil vimp:Eva 1 fivem true"), "{p:#?}");
         assert!(has("[bridge] convar changed voice_x = yes") && !has("convar changed other_thing"), "{p:#?}");

@@ -3,3 +3,6 @@ build/
 runs/
 target-nuevo/
 third_party/opus/
+
+# The patched mlua-sys keeps its build script in a folder named build.
+!third_party/mlua-sys/build/

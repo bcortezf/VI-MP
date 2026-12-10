@@ -284,3 +284,16 @@ function ProfilerExitScope() end
 
 -- GetGameName() says 'fivem' so that scripts that check it run as they are; this tells VI:MP apart.
 function IsVimp() return true end
+
+-- ---- CfxLua ------------------------------------------------------------------------------------------
+-- The Lua is FiveM's (third_party/cfxlua): its syntax (+=, ?., `hash`, /* */, in-unpacking) and its
+-- vectors, a type of their own (type(v) == 'vector3', #v, v.xy). The server's host (mlua) does not
+-- know that type: it asks here for a vector's numbers. Count first; 5 is a quaternion (x, y, z, w).
+local vec_count = { vector2 = 2, vector3 = 3, vector4 = 4, quat = 5 }
+function __vimp_vecparts(v)
+	local n = vec_count[type(v)]
+	if not n then return 0 end
+	if n == 2 then return 2, v.x, v.y end
+	if n == 3 then return 3, v.x, v.y, v.z end
+	return n, v.x, v.y, v.z, v.w
+end

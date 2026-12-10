@@ -88,7 +88,7 @@ The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their fire
 MIT for this code (`LICENSE`). What it builds on (full notices in `THIRD_PARTY.md`):
 
 - ViceHook, MIT (Ethan Aldrich; `larp-support` branch by ACDevkit). Not included: build it yourself.
-- Lua 5.4, MIT (lua.org), in `client/third_party/lua`.
+- CfxLua (Lua 5.4 with FiveM's syntax, from citizenfx/lua) and GLM, MIT, in `third_party/cfxlua`.
 - Native names and ids: the GTA VI NativeDB of ScriptHook VI, CC BY 4.0, via ViceHook (`client/natives_fivem.inc`).
 - Barlow, Barlow Condensed and Mr Dafoe typefaces, SIL Open Font License 1.1 (`assets/fonts`).
 - Ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).

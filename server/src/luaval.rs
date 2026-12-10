@@ -21,6 +21,14 @@ fn seq_len(t: &Table) -> Option<usize> {
     (count == n).then_some(n)
 }
 
+/// The numbers of a CfxLua vector (a type mlua does not know: `Value::Other`), asked of the prelude
+/// (`__vimp_vecparts`): (2, 3 or 4, or 5 for a quaternion; x, y, z, w). None: not a vector.
+fn native_vec(lua: &Lua, v: &Value) -> Option<(usize, [f64; 4])> {
+    let f: mlua::Function = lua.globals().get("__vimp_vecparts").ok()?;
+    let (n, x, y, z, w): (usize, Option<f64>, Option<f64>, Option<f64>, Option<f64>) = f.call(v.clone()).ok()?;
+    (2..=5).contains(&n).then(|| (n, [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0), w.unwrap_or(0.0)]))
+}
+
 fn vec_size(t: &Table) -> Option<i64> {
     t.metatable()?.raw_get::<Option<i64>>("__vimp_vec").ok().flatten()
 }
@@ -141,6 +149,16 @@ pub fn pack_value(lua: &Lua, v: &Value, out: &mut Vec<u8>, depth: u32) -> Result
                 }
             }
         }
+        Value::Other(_) => match native_vec(lua, v) {
+            Some((n, c)) => {
+                let mut data = Vec::new();
+                for x in &c[..n.min(4)] {
+                    data.extend_from_slice(&(*x as f32).to_le_bytes());
+                }
+                put_ext(out, EXT_VEC2 + (n as i8 - 2), &data);
+            }
+            None => out.push(0xc0),
+        },
         // Coroutines, userdata: nothing a script can send.
         _ => out.push(0xc0),
     }
@@ -209,9 +227,14 @@ fn read_value(lua: &Lua, r: &mut Rd, depth: u32) -> Result<Value> {
             let make: mlua::Function = lua.globals().get("__vimp_makeref")?;
             return make.call(lua.create_string(data)?);
         }
-        if (EXT_VEC2..=EXT_VEC2 + 2).contains(&ty) {
+        if (EXT_VEC2..=EXT_VEC2 + 3).contains(&ty) {
             let n = (ty - EXT_VEC2 + 2) as usize;
             let f = |i: usize| data.get(i * 4..i * 4 + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).unwrap_or(0.0);
+            // 23 is a quaternion (FiveM's number for it): x, y, z, w on the wire, quat(w, x, y, z).
+            if n == 5 {
+                let ctor: mlua::Function = lua.globals().get("quat")?;
+                return ctor.call((f(3), f(0), f(1), f(2)));
+            }
             let ctor: mlua::Function = lua.globals().get(format!("vector{n}"))?;
             let args: Vec<f64> = (0..n).map(f).collect();
             return ctor.call(MultiValue::from_iter(args.into_iter().map(Value::Number)));
@@ -335,7 +358,7 @@ fn json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-pub fn json_encode(v: &Value, out: &mut String, depth: u32) -> Result<()> {
+pub fn json_encode(lua: &Lua, v: &Value, out: &mut String, depth: u32) -> Result<()> {
     if depth > 64 {
         return Err(mlua::Error::runtime("json: nested too deep"));
     }
@@ -352,6 +375,21 @@ pub fn json_encode(v: &Value, out: &mut String, depth: u32) -> Result<()> {
         }
         Value::Number(_) => out.push_str("null"),
         Value::String(s) => json_str(out, &s.to_string_lossy()),
+        // A CfxLua vector: an object of its numbers, as FiveM's json writes it.
+        Value::Other(_) => match native_vec(lua, v) {
+            Some((n, c)) => {
+                out.push('{');
+                for (i, k) in ["x", "y", "z", "w"].iter().enumerate().take(n.min(4)) {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!("\"{k}\":"));
+                    json_encode(lua, &Value::Number(c[i]), out, depth + 1)?;
+                }
+                out.push('}');
+            }
+            None => out.push_str("null"),
+        },
         Value::Table(t) => {
             if let Some(n) = vec_size(t) {
                 out.push('[');
@@ -360,7 +398,7 @@ pub fn json_encode(v: &Value, out: &mut String, depth: u32) -> Result<()> {
                         out.push(',');
                     }
                     let x: Value = t.raw_get(i)?;
-                    json_encode(&x, out, depth + 1)?;
+                    json_encode(lua, &x, out, depth + 1)?;
                 }
                 out.push(']');
             } else if let Some(n) = seq_len(t).filter(|&n| n > 0) {
@@ -370,7 +408,7 @@ pub fn json_encode(v: &Value, out: &mut String, depth: u32) -> Result<()> {
                         out.push(',');
                     }
                     let x: Value = t.raw_get(i)?;
-                    json_encode(&x, out, depth + 1)?;
+                    json_encode(lua, &x, out, depth + 1)?;
                 }
                 out.push(']');
             } else {
@@ -398,7 +436,7 @@ pub fn json_encode(v: &Value, out: &mut String, depth: u32) -> Result<()> {
                     };
                     json_str(out, &key);
                     out.push(':');
-                    json_encode(&x, out, depth + 1)?;
+                    json_encode(lua, &x, out, depth + 1)?;
                 }
                 out.push('}');
             }
@@ -560,9 +598,9 @@ pub fn install(lua: &Lua) -> Result<()> {
     let js = lua.create_table()?;
     js.set(
         "encode",
-        lua.create_function(|_, v: Value| {
+        lua.create_function(|lua, v: Value| {
             let mut out = String::new();
-            json_encode(&v, &mut out, 0)?;
+            json_encode(lua, &v, &mut out, 0)?;
             Ok(out)
         })?,
     )?;
