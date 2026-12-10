@@ -27,12 +27,24 @@ feature branches ──> develop ──(beta pre-release v0.2.3-beta.N)──> t
 ```
 
 1. Features go into `develop`.
-2. To hand testers a build: set `version` in `cli/Cargo.toml` to `0.2.3-beta.1` (the next stable number
-   with `-beta.N`; it is what the updater compares), build the release zip from `develop`, tag
-   `v0.2.3-beta.1` and publish it on GitHub as a **pre-release** with the zip attached.
+2. To hand testers a build: set `version` in `cli/Cargo.toml` (and `server`, `bot`) to `0.2.3-beta.1` (the
+   next stable number with `-beta.N`; it is what the updater compares), commit, then tag and push the tag:
+   `git tag v0.2.3-beta.1 && git push origin v0.2.3-beta.1`.
 3. Fixes for testers: `-beta.2`, `-beta.3`... the same way.
-4. When it is good: merge `develop` into `main`, set `version` to `0.2.3`, build, tag `v0.2.3` and publish a
-   normal release. Stable and Beta both get it.
+4. When it is good: merge `develop` into `main`, set `version` to `0.2.3`, commit, tag `v0.2.3` and push the tag.
+   Stable and Beta both get it.
+
+Pushing a `v*` tag runs `.github/workflows/release.yml` on GitHub: it builds everything on Windows
+(`vimp.exe`, `vimp-server.exe`, `vimp-bot.exe`, `vimp.asi`, and ViceHook from `ACDevkit/vicehook` at a
+pinned commit with `third_party/vicehook-patches` applied), runs the Rust tests, packs the zip with
+`tools/package-release.ps1` and publishes the release with the zip attached. A tag with a `-` suffix
+becomes a pre-release; one without becomes a normal release marked latest. The tag must match
+`version` in `cli/Cargo.toml`. Release notes come from `docs/releases/<tag>.md` if that file exists
+(write it before tagging), otherwise GitHub writes them from the commits; the SHA-256 list is added
+at the end. To change the ViceHook commit, edit `VICEHOOK_COMMIT` in the workflow.
+
+The same zip can be built by hand: `tools\build.cmd <ViceHook folder>`, then
+`tools\package-release.ps1 -Version 0.2.3 -ViceHook <ViceHook folder>` (the zip lands in `dist\`).
 
 ## What a release needs
 

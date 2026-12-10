@@ -1,0 +1,88 @@
+# Builds the release folder and zip from built binaries:
+#   tools\package-release.ps1 -Version 0.2.5 -ViceHook C:\vicehook [-Out dist]
+# Expects target\release\{vimp,vimp-server,vimp-bot}.exe, build\client\Release\vimp.asi, a ViceHook build
+# with the overlay patch (third_party\vicehook-patches) in <ViceHook>\build\Release\ViceHook.dll, and
+# libopus in third_party\opus. Writes <Out>\VI-MP-v<Version>-windows-x64\ and its .zip, and prints the
+# SHA-256 of the zip and of every file in it (also saved as <Out>\SHA256SUMS.txt).
+# The auto-updater (cli/src/update.rs) needs exactly this: one *-windows-x64.zip with vimp.exe inside one folder.
+param(
+  [Parameter(Mandatory)][string]$Version,
+  [Parameter(Mandatory)][string]$ViceHook,
+  [string]$Out = 'dist'
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+if (-not [IO.Path]::IsPathRooted($Out)) { $Out = Join-Path $root $Out }
+$name = "VI-MP-v$Version-windows-x64"
+$dir = Join-Path $Out $name
+$zip = "$dir.zip"
+if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+if (Test-Path $zip) { Remove-Item -Force $zip }
+New-Item -ItemType Directory -Force $dir, "$dir\licenses", "$dir\server\resources" | Out-Null
+
+function Copy-Need($from, $to) {
+  if (-not (Test-Path $from)) { throw "missing: $from" }
+  Copy-Item $from $to
+}
+
+# Programs
+Copy-Need "$root\target\release\vimp.exe" $dir
+Copy-Need "$root\target\release\vimp-server.exe" $dir
+Copy-Need "$root\target\release\vimp-bot.exe" $dir
+Copy-Need "$root\build\client\Release\vimp.asi" $dir
+Copy-Need "$ViceHook\build\Release\ViceHook.dll" $dir
+
+# Settings and docs (text files with Windows line endings, as people open them in Notepad)
+function Write-Crlf($from, $to, [hashtable]$replace = @{}) {
+  if (-not (Test-Path $from)) { throw "missing: $from" }
+  $text = [IO.File]::ReadAllText($from) -replace "`r`n", "`n"
+  foreach ($k in $replace.Keys) { $text = $text.Replace($k, $replace[$k]) }
+  [IO.File]::WriteAllText($to, ($text -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
+}
+Write-Crlf "$root\client\vimp.ini.example" "$dir\vimp.ini.example"
+Write-Crlf "$root\packaging\README-RELEASE.txt" "$dir\README-RELEASE.txt" @{ '@VERSION@' = $Version }
+Write-Crlf "$root\LICENSE" "$dir\LICENSE"
+Write-Crlf "$root\THIRD_PARTY.md" "$dir\THIRD_PARTY.md"
+
+# Licences of what is inside
+Write-Crlf "$ViceHook\LICENSE" "$dir\licenses\LICENSE-ViceHook.txt"
+Write-Crlf "$ViceHook\NOTICE.md" "$dir\licenses\NOTICE-ViceHook.md"
+$minhook = Get-ChildItem "$ViceHook\build\_deps" -Recurse -Filter LICENSE.txt -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -match 'minhook' } | Select-Object -First 1
+if (-not $minhook) { throw "MinHook's LICENSE.txt not found under $ViceHook\build\_deps" }
+Write-Crlf $minhook.FullName "$dir\licenses\LICENSE-MinHook.txt"
+Write-Crlf "$root\third_party\opus\COPYING" "$dir\licenses\LICENSE-opus.txt"
+foreach ($f in 'OFL-Barlow.txt', 'OFL-BarlowCondensed.txt', 'OFL-MrDafoe.txt') {
+  Write-Crlf "$root\assets\fonts\$f" "$dir\licenses\$f"
+}
+
+# Example server: server.cfg and the hello resource
+$cfg = [IO.File]::ReadAllText("$root\testdata\example\server.cfg") -replace "`r`n", "`n"
+$cfg = $cfg -replace '(?m)^# Example: .*$', '# Example: vimp-server --cfg server\server.cfg --bind 0.0.0.0:7788'
+[IO.File]::WriteAllText("$dir\server\server.cfg", ($cfg -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
+$hello = "$root\testdata\example\resources\hello"
+Get-ChildItem $hello -Recurse -File | ForEach-Object {
+  $rel = $_.FullName.Substring($hello.Length + 1)
+  $to = Join-Path "$dir\server\resources\hello" $rel
+  New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+  Write-Crlf $_.FullName $to
+}
+
+# Zip with the folder at its root (tar.exe makes standard zips with forward slashes)
+Push-Location $Out
+try { tar.exe -a -c -f "$name.zip" $name; if ($LASTEXITCODE) { throw "tar failed" } } finally { Pop-Location }
+
+# Checksums
+$lines = @()
+$lines += "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $name.zip"
+$lines += ''
+$lines += "Files in the zip ($name/):"
+$lines += ''
+Get-ChildItem $dir -Recurse -File | Sort-Object { $_.FullName.Substring($dir.Length + 1).Replace('\', '/') } -Culture ([Globalization.CultureInfo]::InvariantCulture) | ForEach-Object {
+  $rel = $_.FullName.Substring($dir.Length + 1).Replace('\', '/')
+  $lines += "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $rel"
+}
+$sums = Join-Path $Out 'SHA256SUMS.txt'
+[IO.File]::WriteAllLines($sums, $lines)
+$lines | ForEach-Object { Write-Host $_ }
+Write-Host "Release zip: $zip"
