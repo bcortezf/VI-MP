@@ -19,9 +19,10 @@
 //   Microphone and speakers (Settings): { cmd: 'audio_devices' } -> window.vimp.audio({ inputs, outputs: [{ id, name, default }] })
 //                    { cmd: 'mic_test', on, input, output, monitor, gain } -> window.vimp.level(0..1) 25 times a second (-1: failed)
 //                    { cmd: 'sound_test', output }   a two-note chime on those speakers
-//   Updates (GitHub releases): { cmd: 'update_check' } | { cmd: 'update_install' }
+//   Updates (GitHub releases): { cmd: 'update_check' } | { cmd: 'update_install' } | { cmd: 'update_restart' }
 //                    -> window.vimp.update({ status, current, latest, beta, page, notes, progress, error, mode, channel })
-//                    status: checking|current|available|downloading|installing|restarting|error|off|dev
+//                    status: checking|current|available|downloading|installing|restarting|updated|error|off|dev
+//                    (updated: the new files are in place but it could not restart by itself: Restart now)
 (() => {
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -370,6 +371,7 @@
     return {
       checking: `${cur} Checking GitHub...`, current: `${cur} It is the latest.`, available: `${cur} v${u.latest} is out.`,
       downloading: `Downloading v${u.latest}: ${pct(u.progress)}`, installing: `Installing v${u.latest}...`, restarting: 'Restarting...',
+      updated: `v${u.latest} is installed. Restart VI:MP to use it.`,
       error: `${cur} Could not check: ${u.error || 'no answer'}`, off: `${cur} Checking is off.`, dev: `${cur} A build from the repo: it does not update itself.`,
     }[u.status] || cur;
   }
@@ -377,6 +379,7 @@
     const u = st.update; if (!u) return '';
     const link = u.status === 'available' ? `<a class="upd new" id="upd-install">Update to v${esc(u.latest)}</a>`
       : u.status === 'downloading' ? `<a class="upd">Downloading ${pct(u.progress)}</a>`
+      : u.status === 'updated' ? `<a class="upd new" id="upd-restart">Restart now for v${esc(u.latest)}</a>`
       : u.status === 'installing' || u.status === 'restarting' ? `<a class="upd">${u.status === 'installing' ? 'Installing...' : 'Restarting...'}</a>`
       : u.status === 'checking' ? '<a class="upd">Checking...</a>' : u.status === 'dev' ? '<a class="upd">Dev build</a>' : '<a class="upd" id="upd-check">Check for updates</a>';
     return `<span>VI:MP <b>v${esc(u.current)}</b>${u.channel === 'beta' ? ' <em class="beta">Beta</em>' : ''} · ${link}</span>`;
@@ -384,6 +387,12 @@
   function drawUpdate() {
     const u = st.update || {}, bar = $('#updbar');
     const busy = ['downloading', 'installing', 'restarting'].includes(u.status);
+    if (u.status === 'updated') {
+      bar.hidden = false;
+      bar.innerHTML = `<div class="upd-head"><b>VI:MP v${esc(u.latest)}</b>${u.beta ? '<em class="beta">Beta</em>' : ''}<span>is installed</span></div>
+        <div class="upd-btns"><div class="connect" id="upd-restart2"><span>Restart now</span></div></div>`;
+      return;
+    }
     if (!(busy || (u.status === 'available' && !st.updHidden))) { bar.hidden = true; return; }
     // The release notes: their first lines, as text.
     const notes = String(u.notes || '').split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/^[#>*\-\s]+/, '').trim()).filter(Boolean).slice(0, 4);
@@ -465,6 +474,7 @@
       if (t.closest('[data-browse="res"]')) return send({ cmd: 'browse', what: 'resources' });
     }
     if (t.closest('#upd-check') || t.closest('#upd-check2')) { st.updHidden = false; return send({ cmd: 'update_check' }); }
+    if (t.closest('#upd-restart') || t.closest('#upd-restart2')) return send({ cmd: 'update_restart' });
     if (t.closest('#upd-install') || t.closest('#upd-install2')) { st.updHidden = false; return send({ cmd: 'update_install' }); }
     if (t.closest('#upd-later')) { st.updHidden = true; return drawUpdate(); }
     if (t.closest('#s-save')) return saveSettings();
