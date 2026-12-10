@@ -30,6 +30,7 @@
 #include "follow.h"
 #include "ui_kit.h"
 #include "scripts.h"
+#include "voice.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -67,6 +68,13 @@ struct Settings {
     bool autotestCar = false;                // autotest_car=1: the route gets in a parked car, drives and gets out
     bool autotestBump = false;               // autotest_bump=1: the route runs into the copy over and over
     bool ragdoll = false;                    // ragdoll=1: remote peds may ragdoll (a crash suspect: off)
+    // Voice chat (docs/VOICE.md).
+    bool voice = true;                       // voice=0: no microphone, no speakers, no voice
+    int voiceKey = 'N';                      // voice_key: push to talk (a letter, F1..F12, or a VK number)
+    bool voiceOpen = false;                  // voice_mode=open: talk whenever the microphone is loud enough
+    float voiceRange = 15.f;                 // voice_range: metres we are heard at, until a script says
+    float voiceVolume = 1.f, micGain = 1.f;  // voice_volume, mic_gain
+    float vadLevel = 0.02f;                  // voice_vad: the loudness that opens the microphone (RMS 0..1)
     bool scripts = true;                     // scripts=0: do not run the server's resources (no HELLO_SCRIPTS)
     bool observe = false;                    // observe=1: measure remote players as the mirror is measured, and go near them
     bool mirror = false;                     // mirror=1: a copy of us, behind us in time, to measure the sync
@@ -152,6 +160,21 @@ void loadSettings() {
     g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 15);  // 0-12, see kJumpWayCount
     g_cfg.debug = iniString("debug", "1") != "0";
     g_cfg.scripts = iniString("scripts", "1") != "0";
+    g_cfg.voice = iniString("voice", "1") != "0";
+    {
+        std::string k = iniString("voice_key", "N");
+        for (auto& c : k) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        if (k.size() == 1) g_cfg.voiceKey = static_cast<unsigned char>(k[0]);
+        else if (k.size() >= 2 && k[0] == 'F' && atoi(k.c_str() + 1) >= 1 && atoi(k.c_str() + 1) <= 12) g_cfg.voiceKey = VK_F1 + atoi(k.c_str() + 1) - 1;
+        else if (k == "CAPSLOCK") g_cfg.voiceKey = VK_CAPITAL;
+        else if (k == "LALT" || k == "ALT") g_cfg.voiceKey = VK_LMENU;
+        else if (atoi(k.c_str()) > 0) g_cfg.voiceKey = atoi(k.c_str());
+    }
+    g_cfg.voiceOpen = iniString("voice_mode", "ptt") == "open";
+    g_cfg.voiceRange = static_cast<float>(atof(iniString("voice_range", "15").c_str()));
+    g_cfg.voiceVolume = static_cast<float>(atof(iniString("voice_volume", "1").c_str()));
+    g_cfg.micGain = static_cast<float>(atof(iniString("mic_gain", "1").c_str()));
+    g_cfg.vadLevel = static_cast<float>(atof(iniString("voice_vad", "0.02").c_str()));
     g_cfg.autotest = iniString("autotest", "0") == "1";
     g_cfg.observe = iniString("observe", "0") == "1";
     g_cfg.ragdoll = iniString("ragdoll", "0") == "1";
@@ -523,9 +546,116 @@ void onItem(const Item& it, uint64_t now) {
 
 namespace freeroam { void onInfo(const uint8_t* b, size_t n); }
 
+// ---- voice chat ---------------------------------------------------------------------------------
+voice::Core g_voice;
+bool g_voiceOn = false;
+uint64_t g_voiceStateAt = 0;
+int32_t g_voiceChannelSent = 0;
+std::vector<int32_t> g_voiceListensSent;
+
+void voiceStart() {
+    if (!g_cfg.voice || g_voiceOn) return;
+    g_voice.send = [](const std::vector<uint8_t>& d) {
+        if (g_sock == INVALID_SOCKET || g_myId < 0) return;
+        sendto(g_sock, reinterpret_cast<const char*>(d.data()), static_cast<int>(d.size()), 0,
+               reinterpret_cast<const sockaddr*>(&g_server), g_serverLen);
+    };
+    g_voice.openMic = g_cfg.voiceOpen;
+    g_voice.vadLevel = g_cfg.vadLevel;
+    g_voice.volume = g_cfg.voiceVolume;
+    g_voice.micGain = g_cfg.micGain;
+    voice::talkingFn = [](int id) {
+        uint64_t now = nowMs();
+        if (id == g_myId) return g_voice.selfTalking(now);
+        return id >= 0 && g_voice.talking(static_cast<uint16_t>(id), now);
+    };
+    g_voiceOn = voice::startDevices(g_voice, [](const char* line) { logf("%s", line); });
+    logf("voice: %s, push to talk on key 0x%02X, heard at %.0f m", g_cfg.voiceOpen ? "open microphone" : "push to talk",
+         g_cfg.voiceKey, g_cfg.voiceRange);
+}
+
+float camYawRad();
+
+// Once a frame: talk or not, who our voice is for, what we listen to, and where each speaker is.
+void voiceFrame(Ped me, uint64_t now, bool focused) {
+    if (!g_voiceOn) return;
+    voice::Scripted& sc = voice::scripted();
+    bool keyDown = focused && (GetAsyncKeyState(g_cfg.voiceKey) & 0x8000);
+    if (keyDown || now < sc.pttUntil) g_voice.transmitFor(now, keyDown ? 120 : 60);
+    g_voice.muted = sc.active && sc.muted;
+
+    voice::Route r;
+    if (sc.active && sc.hasTarget) {
+        r.flags = 0;  // the script says who: channels (pma-voice puts nearby players in) and players
+        r.range = sc.proximity;
+        r.channels = sc.targetChannels;
+        r.players = sc.targetPlayers;
+    } else {
+        r.flags = voice::kProximity;
+        r.range = sc.active && sc.proximity > 0 ? sc.proximity : g_cfg.voiceRange;
+    }
+    g_voice.setRoute(r);
+
+    // Our channel and what we listen to: when it changes, and every second (the line may drop it).
+    if (g_myId >= 0 && (sc.channel != g_voiceChannelSent || sc.listens != g_voiceListensSent || now - g_voiceStateAt > 1000)) {
+        Writer w(voice::kVoiceState);
+        w.put<int32_t>(sc.channel);
+        size_t n = std::min(sc.listens.size(), voice::kMaxTargets);
+        w.put<uint8_t>(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; ++i) w.put<int32_t>(sc.listens[i]);
+        sendMsg(w);
+        g_voiceChannelSent = sc.channel;
+        g_voiceListensSent = sc.listens;
+        g_voiceStateAt = now;
+    }
+
+    static uint64_t lastLog = 0;
+    if (now - lastLog >= 10000) {
+        lastLog = now;
+        std::string who;
+        for (auto& [id, range] : g_voice.speakers()) who += " " + std::to_string(id) + (g_voice.talking(id, now) ? "(talking)" : "");
+        logf("voice: mic %.4f, sent %u, played %u, made up %u, %s, speakers:%s", g_voice.micLevel.load(), g_voice.framesSent.load(),
+             g_voice.framesPlayed.load(), g_voice.framesLost.load(), sc.active && sc.hasTarget ? "script route" : "proximity",
+             who.empty() ? " none" : who.c_str());
+    }
+
+    // Speakers: a script's volume (a radio or a call) plays flat; else by distance and side.
+    Vector3 mine = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    float yaw = camYawRad();
+    float right[2] = {std::cos(yaw), std::sin(yaw)};
+    for (auto& [id, range] : g_voice.speakers()) {
+        voice::Placement p;
+        p.radio = sc.radio.count(id) > 0;
+        auto ov = sc.overrides.find(id);
+        if (ov != sc.overrides.end()) {
+            p.gain = ov->second;
+        } else {
+            auto f = g_remotes.find(id);
+            if (f != g_remotes.end() && f->second.spawned) {
+                Vector3 at = ENTITY::GET_ENTITY_COORDS(f->second.ped, FALSE);
+                float d[3] = {at.x - mine.x, at.y - mine.y, at.z - mine.z};
+                float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                float rr = range > 1.f ? range : 1.f;
+                p.gain = std::max(0.25f, std::min(1.f, 1.f - 0.6f * dist / rr));
+                float h = std::sqrt(d[0] * d[0] + d[1] * d[1]);
+                if (h > 0.5f) p.pan = 0.8f * (d[0] * right[0] + d[1] * right[1]) / h;
+            }
+        }
+        g_voice.place(id, p);
+    }
+}
+
 void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     if (n < 3 || b[0] != 'V' || b[1] != 'M') return;
     if (b[2] == 13 /* INFO_REPLY */) return freeroam::onInfo(b, n);
+    if (b[2] == voice::kVoiceFrom) {
+        Reader v{b + 3, n - 3};
+        uint16_t from = v.get<uint16_t>(), seq = v.get<uint16_t>();
+        float range = v.get<float>();
+        std::vector<uint8_t> data = v.bytes();
+        if (v.ok) g_voice.onFrom(from, seq, range, data.data(), data.size(), now);
+        return;
+    }
     Reader r{b + 3, n - 3};
     switch (b[2]) {
     case WELCOME: {
@@ -1492,7 +1622,18 @@ std::vector<ProjCand> g_cands;
 int g_proj = -1, g_calFrames = 0;
 bool g_calDone = false;
 
+
 float comp(const Vector3& v, int i) { return i == 0 ? v.x : (i == 1 ? v.y : v.z); }
+
+// The camera's heading in radians, as the name tags read it (calibrated, else GTA V's reading).
+float camYawRad() {
+    Vector3 rot = CAM::GET_FINAL_RENDERED_CAM_ROT(2);
+    if (g_proj >= 0 && g_proj < static_cast<int>(g_cands.size())) {
+        const ProjCand& c = g_cands[g_proj];
+        return comp(rot, c.yawI) * (c.rad ? 1.0f : 0.01745329252f) * c.yawSign;
+    }
+    return rot.z;  // radians (what calibration found in Larp 1, as worldToScreen assumes)
+}
 
 bool projectWith(const ProjCand& c, Vector3 w, Vector3 cam, Vector3 rot, float fov, float& sx, float& sy) {
     const float k = c.rad ? 1.0f : 0.01745329252f;
@@ -1585,7 +1726,7 @@ void line(float& y, const char* text, uint32_t rgba = 0xFFFFFFE6u) {
 void drawDebug(Ped me, uint64_t now) {
     if (GetAsyncKeyState(g_cfg.debugKey) & 1) g_debugShown = !g_debugShown;
     if (!g_cfg.debug || !g_debugShown) return;
-    int rows = 9 + static_cast<int>(g_remotes.size()) * 2;
+    int rows = 10 + static_cast<int>(g_remotes.size()) * 2;
     drawRect(0.005f, 0.04f, 0.50f, 0.021f * rows + 0.01f, 0x000000A8u);
     float y = 0.045f;
     char b[320];
@@ -1604,6 +1745,20 @@ void drawDebug(Ped me, uint64_t now) {
     line(y, b);
     snprintf(b, sizeof b, "jumps:%s", jumpSummary().c_str());
     line(y, b);
+    {
+        std::string who;
+        for (auto& [id, range] : g_voice.speakers())
+            if (g_voice.talking(id, now)) {
+                auto f = g_remotes.find(id);
+                who += " " + (f != g_remotes.end() ? f->second.name : "#" + std::to_string(id));
+            }
+        const voice::Scripted& sc = voice::scripted();
+        snprintf(b, sizeof b, "voice: %s | mic %.3f | sent %u, played %u, made up %u | %s | talking:%s",
+                 !g_voiceOn ? "off" : (g_voice.selfTalking(now) ? "TALKING" : "quiet"), g_voice.micLevel.load(),
+                 g_voice.framesSent.load(), g_voice.framesPlayed.load(), g_voice.framesLost.load(),
+                 sc.active && sc.hasTarget ? "script route" : "proximity", who.empty() ? " -" : who.c_str());
+        line(y, b, g_voice.selfTalking(now) ? 0x80FF80FFu : 0xFFFFFFE6u);
+    }
     line(y, g_mirrorLine.c_str(), 0xA0FFA0FFu);
     for (auto& [id, rm] : g_remotes) {
         Pose p;
@@ -2664,6 +2819,7 @@ void tick() {
     receiveAll(now);
     freeroam::step(me, now);
     scripts::tick();
+    voiceFrame(me, now, gameInFront());
 
     // The server dropped us (a long stall: a ped being made waits up to 300 frames) or restarted: join again.
     if (g_myId >= 0 && g_lastFromServer && now - g_lastFromServer > 8000) {
@@ -2831,6 +2987,7 @@ void scriptMain() {
         };
         scripts::init(env, g_dir);
     }
+    voiceStart();
     logf("VI:MP client up (ViceHook 0x%06X, game build stamp %u)", getHookVersion(), getGameVersion());
     if (getGameVersion() != 1794606036u) logf("warning: this is not game build 1.0.2.1; natives may not match");
     if (!openSocket()) {

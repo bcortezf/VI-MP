@@ -410,9 +410,13 @@ if IS_SERVER then
 	function GetPlayerEndpoint(id) return host.player_endpoint(tonumber(id) or 0) end
 	function GetPlayerPing(id) return 0 end
 	function DropPlayer(id, reason) host.drop_player(tonumber(id) or 0, tostring(reason or '')) end
-	-- Voice (stage 4 makes these real): who is muted, for now kept here.
+	-- Voice: a muted player's voice reaches no one (docs/VOICE.md).
 	local muted = {}
-	function MumbleSetPlayerMuted(id, m) muted[tonumber(id) or 0] = m and true or nil end
+	function MumbleSetPlayerMuted(id, m)
+		id = tonumber(id) or 0
+		muted[id] = m and true or nil
+		host.voice_mute(id, m and true or false)
+	end
 	function MumbleIsPlayerMuted(id) return muted[tonumber(id) or 0] == true end
 end
 
@@ -458,7 +462,10 @@ if not IS_SERVER then
 	function NetworkIsSessionStarted() return true end
 	function NetworkIsInSpectatorMode() return false end
 	function GetRenderingCam() return -1 end
-	function SetControlNormal() end
+	-- Holding INPUT_PUSH_TO_TALK (249) from a script talks (pma-voice's radio does it every frame).
+	function SetControlNormal(_, control, value)
+		if control == 249 and (value or 0) > 0 and host.voice_ptt then host.voice_ptt() end
+	end
 	function DisableControlAction() end
 	function IsPlayerDead(p)
 		if isMe(p) then
@@ -468,17 +475,32 @@ if not IS_SERVER then
 		return false
 	end
 
-	-- Voice. Until VI:MP's own voice is in (stage 4) these keep what scripts set, and say we are
-	-- connected and in the channel we asked for; MumbleGetVoiceChannelFromServerId reads the others'
-	-- assignedChannel state (pma-voice's convention).
-	local voice = { proximity = 3.0, channel = 0, target = 0, targets = {}, listens = {}, overrides = {}, muted = false }
+	-- Voice (docs/VOICE.md). Scripts drive it as they drive FiveM's Mumble: the channel we are in,
+	-- the channels we listen to, the voice target we talk to (channels and players), the distance
+	-- we are heard at, and per-speaker volume and effects. What they set is kept here and handed
+	-- to vimp.asi's voice once a frame (host.voice), when it changed. Until a script sets a voice
+	-- target, vimp.asi talks to everyone near (its own proximity chat).
+	local voice = { proximity = 3.0, channel = 0, target = 0, targets = {}, listens = {}, overrides = {},
+		submixes = {}, muted = false }
 	__vimp_voice = voice
+	local voiceDirty = false  -- only a resource that uses voice hands it over
+	local function changed() voiceDirty = true end
+	CreateThread(function()
+		while true do
+			if voiceDirty and host.voice then
+				voiceDirty = false
+				host.voice(voice)
+			end
+			Wait(0)
+		end
+	end)
 	function MumbleIsConnected() return true end
 	function MumbleSetServerAddress() end
-	function MumbleSetVoiceTarget(t) voice.target = t end
-	function MumbleClearVoiceTarget(t) voice.targets[t] = nil end
+	function MumbleSetVoiceTarget(t) voice.target = t; changed() end
+	function MumbleClearVoiceTarget(t) voice.targets[t] = nil; changed() end
 	local function tgt(t)
 		voice.targets[t] = voice.targets[t] or { channels = {}, players = {} }
+		changed()
 		return voice.targets[t]
 	end
 	function MumbleClearVoiceTargetChannels(t) tgt(t).channels = {} end
@@ -488,29 +510,36 @@ if not IS_SERVER then
 	function MumbleAddVoiceTargetPlayerByServerId(t, id) tgt(t).players[id] = true end
 	function MumbleRemoveVoiceTargetPlayerByServerId(t, id) tgt(t).players[id] = nil end
 	MumbleAddVoiceTargetPlayer = function(t, p) MumbleAddVoiceTargetPlayerByServerId(t, GetPlayerServerId(p)) end
-	function MumbleSetVoiceChannel(ch) voice.channel = ch end
+	function MumbleSetVoiceChannel(ch) voice.channel = ch; changed() end
 	function MumbleGetVoiceChannelFromServerId(id)
 		if id == me() then return voice.channel end
 		return Player(id).state.assignedChannel or 0
 	end
-	function MumbleAddVoiceChannelListen(ch) voice.listens[ch] = true end
-	function MumbleRemoveVoiceChannelListen(ch) voice.listens[ch] = nil end
-	function MumbleSetTalkerProximity(d) voice.proximity = d end
+	function MumbleAddVoiceChannelListen(ch) voice.listens[ch] = true; changed() end
+	function MumbleRemoveVoiceChannelListen(ch) voice.listens[ch] = nil; changed() end
+	function MumbleSetTalkerProximity(d) voice.proximity = d; changed() end
 	function MumbleGetTalkerProximity() return voice.proximity end
 	NetworkSetTalkerProximity = MumbleSetTalkerProximity
 	NetworkGetTalkerProximity = MumbleGetTalkerProximity
 	function MumbleSetAudioInputDistance() end
 	function MumbleSetAudioOutputDistance() end
 	function MumbleSetAudioInputIntent() end
-	function MumbleIsPlayerTalking(p) return false end
+	-- Talking: our own voice going out, or a frame from that player in the last quarter second.
+	function MumbleIsPlayerTalking(p)
+		return host.voice_talking and host.voice_talking(GetPlayerServerId(p)) or false
+	end
 	NetworkIsPlayerTalking = MumbleIsPlayerTalking
-	function MumbleSetVolumeOverrideByServerId(id, v) voice.overrides[id] = v end
-	MumbleSetVolumeOverride = function(p, v) voice.overrides[GetPlayerServerId(p)] = v end
-	function MumbleSetSubmixForServerId() end
-	function MumbleSetActive(b) voice.muted = not b end
-	function NetworkSetVoiceActive(b) voice.muted = not b end
-	function NetworkSetVoiceChannel(ch) voice.channel = ch end
-	function NetworkClearVoiceChannel() voice.channel = 0 end
+	function MumbleSetVolumeOverrideByServerId(id, v) voice.overrides[id] = v; changed() end
+	MumbleSetVolumeOverride = function(p, v) MumbleSetVolumeOverrideByServerId(GetPlayerServerId(p), v) end
+	-- Any effect a script puts on a speaker plays as a radio (band-limited) voice.
+	function MumbleSetSubmixForServerId(id, submix)
+		voice.submixes[id] = (submix and submix ~= -1) and submix or nil
+		changed()
+	end
+	function MumbleSetActive(b) voice.muted = not b; changed() end
+	function NetworkSetVoiceActive(b) voice.muted = not b; changed() end
+	function NetworkSetVoiceChannel(ch) voice.channel = ch; changed() end
+	function NetworkClearVoiceChannel() voice.channel = 0; changed() end
 
 	-- FiveM's audio submixes (radio and phone effects): ids, no effect yet.
 	local nextSubmix = 0

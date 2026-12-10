@@ -136,6 +136,7 @@ fn handle_out(rt: &mut Runtime, core: &mut Core) {
             Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
             Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
             Out::Drop { id, reason } => core.drop_player(id, &format!("dropped: {reason}")),
+            Out::VoiceMuted { id, muted } => core.set_voice_muted(id, muted),
         }
     }
 }

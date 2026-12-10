@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include "scripts.h"
+#include "voice.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1082,6 +1083,77 @@ int h_resources(lua_State* L) {
 int h_joaat(lua_State* L) { lua_pushinteger(L, static_cast<int32_t>(joaat(luaL_checkstring(L, 1)))); return 1; }
 int h_my_server_id(lua_State* L) { lua_pushinteger(L, g_env.myServerId ? g_env.myServerId() : -1); return 1; }
 
+// ---- voice: what the prelude's Mumble functions keep, handed over (server/src/prelude.lua) ----
+// The keys of a set-like table field ({[k] = true}) as numbers.
+template <typename T> std::vector<T> keysOf(lua_State* L, int t, const char* field) {
+    std::vector<T> v;
+    lua_getfield(L, t, field);
+    if (lua_istable(L, -1)) {
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (lua_isnumber(L, -2) && lua_toboolean(L, -1)) v.push_back(static_cast<T>(lua_tointeger(L, -2)));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    return v;
+}
+
+int h_voice(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    voice::Scripted& s = voice::scripted();
+    s.active = true;
+    lua_getfield(L, 1, "channel");
+    s.channel = static_cast<int32_t>(lua_tointeger(L, -1));
+    lua_getfield(L, 1, "proximity");
+    s.proximity = static_cast<float>(lua_tonumber(L, -1));
+    lua_getfield(L, 1, "muted");
+    s.muted = lua_toboolean(L, -1) != 0;
+    lua_getfield(L, 1, "target");
+    lua_Integer target = lua_tointeger(L, -1);
+    lua_pop(L, 4);
+    s.listens = keysOf<int32_t>(L, 1, "listens");
+    s.hasTarget = false;
+    s.targetChannels.clear();
+    s.targetPlayers.clear();
+    if (target != 0) {
+        lua_getfield(L, 1, "targets");
+        if (lua_istable(L, -1)) {
+            lua_rawgeti(L, -1, target);
+            if (lua_istable(L, -1)) {
+                int t = lua_gettop(L);
+                s.hasTarget = true;
+                s.targetChannels = keysOf<int32_t>(L, t, "channels");
+                s.targetPlayers = keysOf<uint16_t>(L, t, "players");
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
+    s.overrides.clear();
+    lua_getfield(L, 1, "overrides");
+    if (lua_istable(L, -1)) {
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (lua_isnumber(L, -2) && lua_isnumber(L, -1) && lua_tonumber(L, -1) >= 0)
+                s.overrides[static_cast<uint16_t>(lua_tointeger(L, -2))] = static_cast<float>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    s.radio.clear();
+    for (uint16_t id : keysOf<uint16_t>(L, 1, "submixes")) s.radio.insert(id);
+    return 0;
+}
+int h_voice_ptt(lua_State*) {
+    voice::scripted().pttUntil = GetTickCount64() + 150;
+    return 0;
+}
+int h_voice_talking(lua_State* L) {
+    lua_pushboolean(L, voice::talkingFn && voice::talkingFn(static_cast<int>(luaL_checkinteger(L, 1))));
+    return 1;
+}
+
 int h_key_mapping(lua_State* L) {
     std::string cmd = luaL_checkstring(L, 1), mapper = luaL_checkstring(L, 2), key = luaL_checkstring(L, 3);
     std::transform(mapper.begin(), mapper.end(), mapper.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
@@ -1189,6 +1261,7 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         {"player_name", h_player_name}, {"player_ped", h_player_ped}, {"native", h_native},
         {"load_file", h_load_file}, {"resource_state", h_resource_state}, {"resource_path", h_resource_path},
         {"resources", h_resources}, {"joaat", h_joaat}, {"my_server_id", h_my_server_id},
+        {"voice", h_voice}, {"voice_ptt", h_voice_ptt}, {"voice_talking", h_voice_talking},
         {"key_mapping", h_key_mapping}, {"raw_keymap", h_raw_keymap}, {"kvp_get", h_kvp_get}, {"kvp_set", h_kvp_set},
     };
     lua_newtable(L);

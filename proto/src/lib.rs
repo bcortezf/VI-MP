@@ -46,6 +46,14 @@ pub const ACK: u8 = 21;
 /// Anyone to server, no HELLO needed: what are you? (u64 asker's time). Answered with INFO_REPLY.
 pub const INFO: u8 = 6;
 pub const INFO_REPLY: u8 = 13;
+/// Voice (docs/VOICE.md): unreliable, one Opus frame (20 ms) per datagram.
+pub const VOICE: u8 = 7;
+pub const VOICE_STATE: u8 = 8;
+pub const VOICE_FROM: u8 = 14;
+/// VOICE flag: also to every player within `range` metres of the speaker (the server's positions).
+pub const VF_PROXIMITY: u8 = 1;
+/// At most this many channels and players in one VOICE (and listened channels in a VOICE_STATE).
+pub const MAX_VOICE_TARGETS: usize = 64;
 
 // Reliable item kinds.
 pub const ITEM_ENTITY: u8 = 1;
@@ -148,6 +156,13 @@ pub enum Msg {
     Rel { seq: u32, item: Item },
     /// Every reliable item up to `upto` arrived; bit i of `mask`: item `upto + 2 + i` arrived too.
     Ack { upto: u32, mask: u32 },
+    /// Client to server: one Opus frame for the members of `channels` (and those listening to
+    /// them), for `players`, and with `VF_PROXIMITY` for everyone within `range` metres.
+    Voice { seq: u16, flags: u8, range: f32, channels: Vec<i32>, players: Vec<u16>, data: Vec<u8> },
+    /// Client to server: the voice channel I am in (0: none) and the channels I listen to.
+    VoiceState { channel: i32, listens: Vec<i32> },
+    /// Server to client: a frame of `from`'s voice, who talks at `range` metres.
+    VoiceFrom { from: u16, seq: u16, range: f32, data: Vec<u8> },
 }
 
 /// Is version `a` newer than `b` (16-bit, wrapping)?
@@ -296,6 +311,13 @@ impl<'a> R<'a> {
         }
         Some(self.take(n)?.to_vec())
     }
+    fn list<T>(&mut self, f: impl Fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.u8()? as usize;
+        if n > MAX_VOICE_TARGETS {
+            return None;
+        }
+        (0..n).map(|_| f(self)).collect()
+    }
     fn pose(&mut self) -> Option<Pose> {
         Some(Pose {
             pos: [self.f32()?, self.f32()?, self.f32()?],
@@ -382,6 +404,42 @@ impl Msg {
                 w.u32(*mask);
                 w.0
             }
+            Msg::Voice { seq, flags, range, channels, players, data } => {
+                let mut w = W::new(VOICE);
+                w.u16(*seq);
+                w.u8(*flags);
+                w.f32(*range);
+                let ch = &channels[..channels.len().min(MAX_VOICE_TARGETS)];
+                w.u8(ch.len() as u8);
+                for c in ch {
+                    w.u32(*c as u32);
+                }
+                let pl = &players[..players.len().min(MAX_VOICE_TARGETS)];
+                w.u8(pl.len() as u8);
+                for p in pl {
+                    w.u16(*p);
+                }
+                w.bytes(data);
+                w.0
+            }
+            Msg::VoiceState { channel, listens } => {
+                let mut w = W::new(VOICE_STATE);
+                w.u32(*channel as u32);
+                let l = &listens[..listens.len().min(MAX_VOICE_TARGETS)];
+                w.u8(l.len() as u8);
+                for c in l {
+                    w.u32(*c as u32);
+                }
+                w.0
+            }
+            Msg::VoiceFrom { from, seq, range, data } => {
+                let mut w = W::new(VOICE_FROM);
+                w.u16(*from);
+                w.u16(*seq);
+                w.f32(*range);
+                w.bytes(data);
+                w.0
+            }
         }
     }
 
@@ -409,6 +467,14 @@ impl Msg {
             }
             REL => Msg::Rel { seq: r.u32()?, item: r.item()? },
             ACK => Msg::Ack { upto: r.u32()?, mask: r.u32()? },
+            VOICE => {
+                let (seq, flags, range) = (r.u16()?, r.u8()?, r.f32()?);
+                let channels = r.list(|r| Some(r.u32()? as i32))?;
+                let players = r.list(|r| r.u16())?;
+                Msg::Voice { seq, flags, range, channels, players, data: r.bytes()? }
+            }
+            VOICE_STATE => Msg::VoiceState { channel: r.u32()? as i32, listens: r.list(|r| Some(r.u32()? as i32))? },
+            VOICE_FROM => Msg::VoiceFrom { from: r.u16()?, seq: r.u16()?, range: r.f32()?, data: r.bytes()? },
             _ => return None,
         };
         Some(m)
@@ -713,6 +779,9 @@ mod tests {
             Msg::Rel { seq: 5, item: Item::Claim { local: 1, kind: ENTITY_VEHICLE } },
             Msg::Rel { seq: 6, item: Item::Blob { kind: blob::KIND_EVENT, more: true, data: vec![1, 2, 3] } },
             Msg::Ack { upto: 10, mask: 0b101 },
+            Msg::Voice { seq: 65535, flags: VF_PROXIMITY, range: 3.0, channels: vec![1, -1, 70000], players: vec![2, 9], data: vec![0xFC; 80] },
+            Msg::VoiceState { channel: 5, listens: vec![5, 6] },
+            Msg::VoiceFrom { from: 2, seq: 3, range: 6.0, data: vec![1, 2, 3] },
         ];
         for m in all {
             assert_eq!(Msg::decode(&m.encode()), Some(m));

@@ -15,6 +15,7 @@
 
 #include "main.h"
 #include "scripts.h"
+#include "voice.h"
 #include "wire.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -187,6 +188,12 @@ int main(int argc, char** argv) {
                    g_blobs[2], g_blobs[3], g_blobs[4], g_blobs[6], g_blobs[7]);
         }
         Sleep(16);
+    }
+    {
+        const voice::Scripted& v = voice::scripted();
+        printf("voice from scripts: %s, channel %d, %zu listened, target %s (%zu channels, %zu players), heard at %.1f m\n",
+               v.active ? "set" : "not set", v.channel, v.listens.size(), v.hasTarget ? "set" : "none",
+               v.targetChannels.size(), v.targetPlayers.size(), v.proximity);
     }
     send(Writer(BYE));
     printf("resources running: %zu, natives called: %d, script errors: %d\n", scripts::running(), g_nativeCalls, g_errors);

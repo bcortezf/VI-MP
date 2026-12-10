@@ -47,9 +47,23 @@ endfunction()
 embed_lua("${CMAKE_CURRENT_SOURCE_DIR}/../server/src/prelude.lua" prelude_lua kPreludeLua)
 embed_lua("${CMAKE_CURRENT_SOURCE_DIR}/../server/src/prelude_compat.lua" prelude_compat_lua kPreludeCompatLua)
 
-add_library(vimp SHARED vimp.cpp scripts.cpp ui_fonts.rc)
+# libopus (BSD-3-Clause) for the voice chat, built from source: tools/fetch-opus.ps1 puts it in
+# third_party/opus.
+set(OPUS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/opus" CACHE PATH "libopus 1.5 source folder")
+if(NOT EXISTS "${OPUS_DIR}/include/opus.h")
+  message(FATAL_ERROR "libopus not found in ${OPUS_DIR}: run tools/fetch-opus.ps1 (or set -DOPUS_DIR)")
+endif()
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
+add_subdirectory("${OPUS_DIR}" opus EXCLUDE_FROM_ALL)
+
+add_library(vimp SHARED vimp.cpp scripts.cpp voice.cpp ui_fonts.rc)
 target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
-target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54)
+target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54 opus winmm)
 target_compile_options(vimp PRIVATE /W4 /EHsc /utf-8)
 set_target_properties(vimp PROPERTIES SUFFIX ".asi")
 
@@ -66,8 +80,13 @@ target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)
 # scripts_test: the client scripts (scripts.cpp) against a real vimp-server, natives stubbed, no game.
-add_executable(scripts_test scripts_test.cpp scripts.cpp)
+add_executable(scripts_test scripts_test.cpp scripts.cpp voice.cpp)
 target_compile_definitions(scripts_test PRIVATE VICEHOOK_BUILDING)
 target_include_directories(scripts_test PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
-target_link_libraries(scripts_test PRIVATE ws2_32 lua54)
+target_link_libraries(scripts_test PRIVATE ws2_32 lua54 opus winmm)
 target_compile_options(scripts_test PRIVATE /W4 /EHsc /utf-8)
+
+# voice_test: the voice chat (voice.cpp) through a real vimp-server, no game, no devices (see voice_test.cpp).
+add_executable(voice_test voice_test.cpp voice.cpp)
+target_link_libraries(voice_test PRIVATE ws2_32 opus winmm)
+target_compile_options(voice_test PRIVATE /W4 /EHsc /utf-8)

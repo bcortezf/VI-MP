@@ -33,6 +33,8 @@ pub enum Out {
     Convar { name: String, value: String },
     /// DropPlayer.
     Drop { id: u16, reason: String },
+    /// MumbleSetPlayerMuted: the player's voice reaches no one (or does again).
+    VoiceMuted { id: u16, muted: bool },
 }
 
 #[derive(Default, Clone)]
@@ -387,6 +389,14 @@ impl Runtime {
         t.set(
             "player_endpoint",
             lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.endpoint.clone())))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "voice_mute",
+            lua.create_function(move |_, (id, muted): (u16, bool)| {
+                h.lock().unwrap().out.push(Out::VoiceMuted { id, muted });
+                Ok(())
+            })?,
         )?;
         let h = host.clone();
         t.set(

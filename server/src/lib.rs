@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use vimp_proto::blob;
 use vimp_proto::{
     newer16, read_info_request, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, ENTITY_PLAYER, NODE_IDENTITY,
-    VERSION,
+    VERSION, VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = 20;
@@ -31,6 +31,10 @@ pub const MAX_CLAIMS: usize = 16;
 /// Chat: at most this many lines from one player in `CHAT_WINDOW_MS`.
 pub const CHAT_BURST: usize = 5;
 pub const CHAT_WINDOW_MS: u64 = 5_000;
+/// Voice: the farthest a VF_PROXIMITY frame reaches, whatever the speaker asks (metres).
+pub const MAX_VOICE_RANGE: f32 = 100.0;
+/// Voice: frames a player may send in one second (50 is 20 ms frames; the rest is slack).
+pub const MAX_VOICE_PER_S: u32 = 75;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -65,6 +69,13 @@ struct Player {
     chat: bool,
     /// When its last chat lines arrived (for the rate limit).
     said: VecDeque<u64>,
+    /// Voice: the channel this player is in (0: none), the ones they listen to, and the rate limit
+    /// (the second it counts, frames in it).
+    voice_channel: i32,
+    voice_listens: HashSet<i32>,
+    voice_window: (u64, u32),
+    /// Muted by a server script (MumbleSetPlayerMuted): their voice goes to no one.
+    voice_muted: bool,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -286,7 +297,61 @@ impl Core {
             }
             (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack(upto, mask),
             (Msg::Bye, Some(id)) => self.drop_player(id, "left"),
+            (Msg::VoiceState { channel, listens }, Some(id)) => {
+                let p = self.players.get_mut(&id).unwrap();
+                p.voice_channel = channel;
+                p.voice_listens = listens.into_iter().filter(|&c| c != 0).collect();
+            }
+            (Msg::Voice { seq, flags, range, channels, players, data }, Some(id)) => {
+                self.voice(id, now, seq, flags, range, &channels, &players, data)
+            }
             _ => {}
+        }
+    }
+
+    /// A frame of `id`'s voice, to the members of `channels` and those listening to them, to
+    /// `players`, and with VF_PROXIMITY to everyone within `range` metres.
+    #[allow(clippy::too_many_arguments)]
+    fn voice(&mut self, id: u16, now: u64, seq: u16, flags: u8, range: f32, channels: &[i32], players: &[u16], data: Vec<u8>) {
+        let p = self.players.get_mut(&id).unwrap();
+        let second = now / 1000;
+        if p.voice_window.0 != second {
+            p.voice_window = (second, 0);
+        }
+        p.voice_window.1 += 1;
+        if p.voice_window.1 > MAX_VOICE_PER_S || p.voice_muted || data.is_empty() {
+            return;
+        }
+        let range = range.clamp(0.0, MAX_VOICE_RANGE);
+        let here = self.player_pos(id);
+        let mut to = Vec::new();
+        for (&rid, r) in &self.players {
+            if rid == id {
+                continue;
+            }
+            let by_channel = channels.iter().any(|&c| c != 0 && (r.voice_channel == c || r.voice_listens.contains(&c)));
+            let near = flags & VF_PROXIMITY != 0
+                && match (here, self.player_pos(rid)) {
+                    (Some(a), Some(b)) => {
+                        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                        d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= range * range
+                    }
+                    _ => false,
+                };
+            if by_channel || players.contains(&rid) || near {
+                to.push(r.addr);
+            }
+        }
+        let m = Msg::VoiceFrom { from: id, seq, range, data }.encode();
+        for addr in to {
+            self.out.push((addr, m.clone()));
+        }
+    }
+
+    /// Server scripts mute a player's voice for everyone (MumbleSetPlayerMuted).
+    pub fn set_voice_muted(&mut self, id: u16, muted: bool) {
+        if let Some(p) = self.players.get_mut(&id) {
+            p.voice_muted = muted;
         }
     }
 
@@ -315,6 +380,10 @@ impl Core {
                 scripts: false,
                 chat: false,
                 said: VecDeque::new(),
+                voice_channel: 0,
+                voice_listens: HashSet::new(),
+                voice_window: (0, 0),
+                voice_muted: false,
             },
         );
         self.say(&format!("{name} joined"));
