@@ -79,11 +79,19 @@ play options:
   --log FILE           the layer's output (default: <folder>\\vimp-play-<name>.log; -2, -3... if in use)
   --wait               stay until the game ends (a launcher can then stop it by stopping vimp)
   --no-install         start without copying the client
+  --no-skip-intro      keep the game's startup logos and intro movies (default: skipped with the game's
+                       -skipToIIS, larp and its forks; `vimp config skip_intro off` keeps them every time)
   --dry-run            print what would start, start nothing
-  -- ARGS              more arguments for the layer's `run` (e.g. --stream-budget 4096)
+  -- ARGS              more arguments for the layer's `run` (e.g. --stream-budget 4096); a second `--`
+                       starts the game's own
 Ray tracing: larp always uses the host's on NVIDIA; there is no switch.
 The graphics options are larp's and Darner's (LARP_*, DARNER_*); VIctory forks take their own with --set.
 ";
+
+/// A config value that turns something off: off, 0, false or no.
+fn is_off(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")
+}
 
 fn fail(msg: impl AsRef<str>) -> ExitCode {
     eprintln!("vimp: {}", msg.as_ref());
@@ -730,7 +738,13 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     if let Some(p) = a.opt("--password") {
         vimp.push(("VIMP_PASSWORD".into(), p));
     }
-    let extra = a.rest_after_dashes();
+    // The game's own -skipToIIS (larp passes what follows `--` to the game): on unless --no-skip-intro or
+    // `vimp config skip_intro off`. Only larp and its forks are known to pass it on.
+    let skip_intro = !a.flag("--no-skip-intro") && ctx.get("skip_intro").is_none_or(|v| !is_off(&v));
+    let mut extra = a.rest_after_dashes();
+    if skip_intro && rt.family == Family::Larp {
+        extra = runtime::with_skip_intro(extra);
+    }
     let server = server_address(ctx, a.next());
     a.done();
 

@@ -32,6 +32,8 @@ All three programs start the game the same way: `<program> run <game> --console 
 - **Saves**: freeroam without a save game copies the layer's data folder (without the saves) to a folder of VI:MP's
   own: `<larp>\vimp\<name>\data` for larp, `%LOCALAPPDATA%\ViMP\<layer>\<name>\data` for VIctory and Darner (VIctory
   refuses data inside its source folder). A custom layer plays from your save.
+- **Intro movies**: for larp and its forks `vimp play` passes the game's own `-skipToIIS` (`run <game> ... -- -skipToIIS`)
+  so it skips the startup logos; Settings > Intro movies, `vimp config skip_intro off` or `--no-skip-intro` keep them.
 - **The game exe**: `--game`, `vimp config game`, else the one the layer knows (larp's `game-dir.txt`, Raptor's
   `game-path.txt`).
 - **ViceHook's loader** (`xinput1_4.dll`): for a layer that loads no mods by itself. The layer's program imports

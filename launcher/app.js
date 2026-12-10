@@ -108,6 +108,7 @@
     fg: [['', "The game's default"], ['off', 'Off'], ['2x', '2×'], ['3x', '3×'], ['4x', '4×']],
     controls: [['', "The game's default"], ['mnk', 'Mouse and keyboard'], ['pad', 'Controller']],
     runtime: [['', 'Find it in the folder'], ['larp', 'larp or a larp fork (larp-amd, GIMZZY, VODKA...)'], ['victory', 'VIctory or a fork (Raptor...)'], ['darner', 'Darner'], ['custom', 'Custom command (config.ini)']],
+    skip_intro: [['on', 'Skip'], ['off', 'Play them']],
     auto_update: [['auto', 'Install automatically'], ['notify', 'Tell me first'], ['off', 'Never check']],
     update_channel: [['stable', 'Stable'], ['beta', 'Beta (test versions)']],
   };
@@ -140,7 +141,7 @@
       <label class="field"><input id="s-${k}" value="${esc(v[k])}" spellcheck="false"></label>${browse ? `<div class="btn2" data-browse="${k}">Browse</div>` : '<span></span>'}
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     const pick = (k, label, hint) => `<div class="row"><label for="s-${k}">${label}</label>
-      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || ({ auto_update: 'auto', update_channel: 'stable' }[k] || '')) === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
+      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || ({ skip_intro: 'on', auto_update: 'auto', update_channel: 'stable' }[k] || '')) === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     $('#settings').innerHTML = `<h1>Settings</h1>
       <h2>Profile</h2>${text('name', 'Name', 'Shown over your head and in the player list.')}
@@ -149,6 +150,7 @@
       ${text('game', 'Game', 'game_scarlett_master.exe (1.0.2.1). Empty: the one the build knows (game-dir.txt or game-path.txt).', true)}
       <h2>Graphics and controls</h2><div class="hint">larp and Darner. VIctory forks such as Raptor keep their own graphics switches.</div>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}
       ${pick('fg', 'Frame generation', 'Needs DLSS or FSR.')}${pick('controls', 'Controls')}
+      ${pick('skip_intro', 'Intro movies', 'The logos and movies when the game starts. Skip goes straight to the game (larp and its forks).')}
       <h2>Updates</h2>${pick('auto_update', 'New versions', 'VI:MP looks for a new release on GitHub when it opens. Your config.ini, vimp.ini and server.cfg are never touched.')}
       ${pick('update_channel', 'Channel', 'Stable: the releases everyone plays. Beta: test versions from the develop branch before they reach Stable; they can break. Going back to Stable waits for the next stable version.')}
       <div class="row"><label>Version</label><span class="note" id="upd-note">${esc(updNote())}</span><div class="btn2" id="upd-check2">Check now</div></div>
@@ -192,7 +194,7 @@
 
   const saveSettings = () => {
     const m = { cmd: 'settings' };
-    ['name', 'larp', 'runtime', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls', 'auto_update', 'update_channel'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
+    ['name', 'larp', 'runtime', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls', 'skip_intro', 'auto_update', 'update_channel'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
     document.querySelectorAll('[data-game]').forEach((el) => { m[el.id.slice(2)] = el.value; });
     send(m);
   };

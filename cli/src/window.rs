@@ -422,7 +422,8 @@ fn host_cfg_from(msg: &str, base: HostCfg) -> (HostCfg, Vec<String>) {
 // ---- settings and profiles ------------------------------------------------------------------------
 
 /// The keys of config.ini the Settings screen edits. The graphics ones are passed to `vimp play`.
-const SETTINGS: [&str; 11] = ["name", "larp", "runtime", "game", "resolution", "upscaler", "quality", "fg", "controls", "auto_update", "update_channel"];
+const SETTINGS: [&str; 12] =
+    ["name", "larp", "runtime", "game", "resolution", "upscaler", "quality", "fg", "controls", "skip_intro", "auto_update", "update_channel"];
 const PLAY_OPTIONS: [(&str, &str); 5] =
     [("resolution", "--resolution"), ("upscaler", "--upscaler"), ("quality", "--quality"), ("fg", "--fg"), ("controls", "--controls")];
 
@@ -522,6 +523,9 @@ fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
         "quality" => one_of(&["native", "quality", "balanced", "performance", "ultra-performance"]),
         "fg" => one_of(&["off", "2x", "3x", "4x"]),
         "controls" => one_of(&["mnk", "pad"]),
+        // on (skip the startup movies) is the default: no key. `vimp play` reads it from config.ini.
+        "skip_intro" if v == "on" => Ok(None),
+        "skip_intro" => one_of(&["off"]),
         // auto is the default: no key.
         "auto_update" if v == "auto" => Ok(None),
         "auto_update" => one_of(&["notify", "off"]),
@@ -1487,6 +1491,9 @@ mod tests {
         assert_eq!(check_setting("upscaler", ""), Ok(None));
         assert_eq!(check_setting("name", "  Lu[c]ia=  "), Ok(Some("Lucia".into())));
         assert!(check_setting("larp", "C:\\nowhere").is_err());
+        assert_eq!(check_setting("skip_intro", "on"), Ok(None));
+        assert_eq!(check_setting("skip_intro", "off"), Ok(Some("off".into())));
+        assert!(check_setting("skip_intro", "maybe").is_err());
         assert_eq!(check_setting("auto_update", "auto"), Ok(None));
         assert_eq!(check_setting("auto_update", "off"), Ok(Some("off".into())));
         assert!(check_setting("auto_update", "sometimes").is_err());
