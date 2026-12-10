@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "main.h"
+#include "native_prompts.h"
 #include "scripts.h"
 #include "voice.h"
 #include "wire.h"
@@ -39,6 +40,8 @@ VH_API uint64_t* nativeCall() {
     if (g_nativeId == 0x6471F11FF69D8A77ull) {  // PLAYER_PED_ID
         g_cells[0] = 0x1111;
         g_cells[1] = 0x2222;
+    } else if (g_nativeId == 0xA5AE6BE6FB06821Bull) {  // _UI_PROMPT_REGISTER_BEGIN: a prompt id
+        g_cells[0] = 7;
     } else if (g_nativeId == 0x6C660BB25792A0F9ull) {  // GET_ENTITY_COORDS
         float v[4] = {-2349.1f, -5531.3f, 7.0f, 0};
         memcpy(g_cells, v, sizeof v);
@@ -59,6 +62,7 @@ uint8_t g_blobKind = 0;
 int g_errors = 0;
 int g_blobs[8] = {};
 int g_rels = 0;
+int g_prompts = 0;  // prompts the scripts registered (native_prompts saw them)
 
 void send(const Writer& w) {
     sendto(g_s, reinterpret_cast<const char*>(w.b.data()), static_cast<int>(w.b.size()), 0,
@@ -151,6 +155,11 @@ int main(int argc, char** argv) {
         printf("%s\n", line);
         if (strstr(line, "script error")) ++g_errors;
     };
+    // No game here: native_prompts stays off, but with debug it says which prompts the scripts registered.
+    native_prompts::init(0, 0, [](const char* line) {
+        printf("%s\n", line);
+        if (strstr(line, " registered by ")) ++g_prompts;
+    }, true);
     env.myServerId = []() { return g_id; };
     env.myName = []() { return std::string("scripts_test"); };
     env.remotes = []() { return std::vector<scripts::Env::Remote>{}; };
@@ -196,6 +205,7 @@ int main(int argc, char** argv) {
                v.targetChannels.size(), v.targetPlayers.size(), v.proximity);
     }
     send(Writer(BYE));
-    printf("resources running: %zu, natives called: %d, script errors: %d\n", scripts::running(), g_nativeCalls, g_errors);
+    printf("resources running: %zu, natives called: %d, script errors: %d, prompts registered: %d\n", scripts::running(), g_nativeCalls,
+           g_errors, g_prompts);
     return scripts::running() > 0 && g_errors == 0 ? 0 : 1;
 }
