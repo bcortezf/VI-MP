@@ -3,13 +3,17 @@
 # types a chat line with T and takes screenshots with the ViceHook overlay. Honours the JUEGO-EN-USO.txt lock and puts
 # back the vimp.asi that was in mods.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\ui-test.ps1 [-Minutes 3] [-Say "hello everyone"]
+# -Scene settings instead opens the settings menu (F2), changes the debug panel there, then changes vimp.ini through the
+# launcher's Settings while the game runs. mods\vimp.ini is put back afterwards too.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\ui-test.ps1 [-Minutes 3] [-Say "hello everyone"] [-Scene chat|settings]
 param(
     [int]$Minutes = 3,
     [string]$Profile = 'Larp 1',
     [string]$Name = 'Player',
     [string]$Say = 'hello everyone, heading to the port',
     [string]$Extra = '',
+    [ValidateSet('chat', 'settings')][string]$Scene = 'chat',
     [double]$Ahead = 4.5
 )
 $ErrorActionPreference = 'Stop'
@@ -74,6 +78,8 @@ $p = $cfg.Profiles | Where-Object Name -eq $Profile | Select-Object -First 1
 $runner = $p.RunnerFolder; $bin = Join-Path $runner 'bin'; $mods = Join-Path $runner 'mods'
 $inst = "$mods\vimp.asi"; $mine = "$root\build\client\Release\vimp.asi"
 Copy-Item $inst "$out\vimp.asi.before" -Force
+$ini = "$mods\vimp.ini"; $hadIni = Test-Path $ini
+if ($hadIni) { Copy-Item $ini "$out\vimp.ini.before" -Force }
 Copy-Item $mine $inst -Force
 Note ("Test vimp.asi installed (" + (Get-FileHash $inst).Hash.Substring(0, 12) + "); the previous one is in $out\vimp.asi.before")
 
@@ -181,6 +187,48 @@ try {
         if (-not $center) { Note 'The camera did not get behind the player: bots next to them.' }
         StartBots $center
         Start-Sleep 14   # the bots join and say their first lines
+        if ($Scene -eq 'settings') {
+            # The menu: F2 opens it on the first row (debug panel, off in tests); Right turns it on; Esc closes.
+            Front | Out-Null; [U]::Turn(2, 1)
+            [U]::TapVk(0x71); Start-Sleep 2
+            Shot 'settings-01-open'
+            [U]::TapVk(0x27); Start-Sleep 2
+            Shot 'settings-02-debug-on'
+            [U]::TapVk(0x28); [U]::TapVk(0x28); Start-Sleep 1
+            Shot 'settings-03-tag-distance'
+            [U]::TapVk(0x1B); Start-Sleep 2
+            Shot 'settings-04-closed'
+            Note ("vimp.ini after the menu: " + ((Select-String $ini -Pattern '^(debug|tags|ui_scale)=' | ForEach-Object Line) -join ', '))
+
+            # The launcher, on a config of its own that points at this larp: its Settings page turns the name tags
+            # off and makes the interface bigger, and saves. The running game should follow within a second.
+            $cfgDir = "$out\launcher"; New-Item -ItemType Directory -Force $cfgDir | Out-Null
+            "[vimp]`r`nlarp=$runner`r`nname=$Name`r`n" | Set-Content "$cfgDir\config.ini" -Encoding ASCII
+            $eval = "setTimeout(function(){document.querySelector('[data-view=settings]').click();setTimeout(function(){" +
+                "document.querySelector('#g-tags').value='0';document.querySelector('#g-ui_scale').value='1.25';" +
+                "document.querySelector('#g-tags').scrollIntoView();" +
+                "setTimeout(function(){document.querySelector('#s-save').click();},2500);},800);},500)"
+            $li = New-Object System.Diagnostics.ProcessStartInfo "$root\target\release\vimp.exe"
+            $li.UseShellExecute = $false; $li.EnvironmentVariables['VIMP_CONFIG'] = "$cfgDir\config.ini"; $li.EnvironmentVariables['VIMP_UI_EVAL'] = $eval
+            $launcher = [System.Diagnostics.Process]::Start($li); $procs += $launcher
+            Start-Sleep 4
+            $lw = $null; for ($k = 0; $k -lt 10 -and -not $lw; $k++) { $launcher.Refresh(); if ($launcher.MainWindowHandle -ne 0) { $lw = $launcher.MainWindowHandle } else { Start-Sleep 1 } }
+            if ($lw) {
+                $r = New-Object U+RECT; [U]::GetClientRect($lw, [ref]$r) | Out-Null
+                $pt = New-Object U+POINT; [U]::ClientToScreen($lw, [ref]$pt) | Out-Null
+                $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+                $gr = [System.Drawing.Graphics]::FromImage($bmp); $gr.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size)
+                $bmp.Save("$out\settings-05-launcher.png", [System.Drawing.Imaging.ImageFormat]::Png); $gr.Dispose(); $bmp.Dispose()
+                Note 'Screenshot settings-05-launcher'
+            } else { Note 'The launcher window did not show.' }
+            Start-Sleep 3
+            Note ("vimp.ini after the launcher: " + ((Select-String $ini -Pattern '^(debug|tags|ui_scale)=' | ForEach-Object Line) -join ', '))
+            try { $launcher.Kill() } catch {}
+            Front | Out-Null; [U]::Turn(2, 1); Start-Sleep 2
+            Shot 'settings-06-after-launcher'
+            Select-String "$mods\$vlog" -Pattern 'settings:' | ForEach-Object { Note $_.Line }
+            return
+        }
         Front | Out-Null; [U]::Turn(2, 1); Start-Sleep 2
         Shot 'chat-01-lines'
 
@@ -210,6 +258,7 @@ try {
     foreach ($pr in $procs) { try { if (-not $pr.HasExited) { $pr.Kill() } } catch {} }
     Start-Sleep 3
     Copy-Item "$out\vimp.asi.before" $inst -Force
+    if ($hadIni) { Copy-Item "$out\vimp.ini.before" $ini -Force } else { Remove-Item $ini -ErrorAction SilentlyContinue }
     Note ("Previous vimp.asi restored (" + (Get-FileHash $inst).Hash.Substring(0, 12) + ")")
     Copy-Item "$mods\$vlog" "$out\vimp.log" -ErrorAction SilentlyContinue
     Remove-Item $lock -ErrorAction SilentlyContinue

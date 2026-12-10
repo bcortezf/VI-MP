@@ -679,4 +679,90 @@ inline void chat(bool typing, const std::string& entry) {
     }
 }
 
+// The settings menu, in the middle of the screen: groups of rows, each a label and its value; the chosen
+// row has a flamingo edge and arrows around its value. Every string here is one of a few, so `text` is fine.
+struct MenuRow {
+    std::string group;           // a heading before this row when it differs from the row above's
+    std::string label, value, hint;
+    int toggle = -1;             // -1: a choice; 0 off, 1 on: drawn as a switch
+    float level = -1;            // 0..1: a bar under the value (sizes, volumes)
+};
+struct MenuView {
+    std::string title = "SETTINGS", keyName, status;
+    std::vector<MenuRow> rows;
+    int sel = 0;
+};
+
+inline void menu(const MenuView& v) {
+    rect(0, 0, static_cast<float>(W), static_cast<float>(H), 0x000000, 0.35f);
+    float w = u(620), pad = u(22), rowH = u(42), groupH = u(36), band = u(5), headH = u(62), footH = u(54);
+    float h = band + headH + footH + u(6);
+    std::string last;
+    for (auto& r : v.rows) {
+        if (r.group != last) { h += groupH; last = r.group; }
+        h += rowH;
+    }
+    float x = std::round((W - w) / 2), y = std::round((H - h) / 2);
+    rect(x, y, w, h, kNight0, 0.92f);
+    stripe(x, y, w, band);
+    float ty = y + band;
+    text(v.title, x + pad, ty + u(12), u(34), BLACK_IT, kSand, 1, 0, false);
+    float right = x + w - pad;
+    if (!v.keyName.empty()) {
+        float kw = measure(v.keyName, u(15), BOLD, 60) + u(10);
+        rect(right - kw, ty + u(22), kw, u(19), kMist, 1);
+        text(v.keyName, right - kw / 2, ty + u(22), u(15), BOLD, kNight0, 1, 1, false, 60);
+        right -= kw + u(8);
+    }
+    logo(right - logoWidth(u(20)), ty + u(20), u(20), kMist2, true);
+    float ry = ty + headH;
+    last.clear();
+    for (size_t i = 0; i < v.rows.size(); ++i) {
+        const MenuRow& r = v.rows[i];
+        if (r.group != last) {
+            last = r.group;
+            text(upper(r.group), x + pad, ry + u(12), u(15), BOLD, kMist, 1, 0, false, 140);
+            rect(x + pad, ry + groupH - u(5), w - 2 * pad, u(1), kMist2, 0.5f);
+            ry += groupH;
+        }
+        bool on = static_cast<int>(i) == v.sel;
+        float cy = ry + rowH / 2;
+        if (on) {
+            plate(x + u(8), ry + u(2), w - u(16), rowH - u(4), 0xFFFFFF, 0.08f);
+            slant(x + u(8) - lean(rowH - u(4)) * 0.5f, ry + u(2), u(6) + lean(rowH - u(4)), rowH - u(4), kFlamingo, 1);
+        }
+        text(r.label, x + pad + u(8), cy - u(21) * 0.62f, u(21), SEMI, on ? kSand : 0xD9D2E9, 1, 0, false);
+        float vx = x + w - pad - u(8);
+        if (r.toggle >= 0) {
+            // A switch: a track with the knob at the left (off) or right (on), and the word before it.
+            float tw = u(44), th = u(20), tx0 = vx - tw;
+            rect(tx0, cy - th / 2, tw, th, r.toggle ? kOk : kMist2, r.toggle ? 0.9f : 0.6f);
+            float kn = th - u(6);
+            rect(r.toggle ? tx0 + tw - u(3) - kn : tx0 + u(3), cy - kn / 2, kn, kn, r.toggle ? kNight0 : kSand, 1);
+            text(r.toggle ? "ON" : "OFF", tx0 - u(10), cy - u(15) * 0.62f, u(15), BOLD, r.toggle ? kOk : kMist, 1, 2, false, 100);
+        } else {
+            float vw = measure(r.value, u(20), BOLD, 20);
+            if (on) {
+                text("›", vx, cy - u(22) * 0.66f, u(22), BOLD, kFlamingo, 1, 2, false);
+                vx -= u(18);
+            }
+            text(r.value, vx, cy - u(20) * 0.62f - (r.level >= 0 ? u(4) : 0), u(20), BOLD, on ? kSun : kSand, 1, 2, false, 20);
+            if (r.level >= 0) {
+                float bw = std::max(vw, u(90));
+                rect(vx - bw, cy + u(10), bw, u(3), 0xFFFFFF, 0.18f);
+                rect(vx - bw, cy + u(10), std::round(bw * std::clamp(r.level, 0.0f, 1.0f)), u(3), on ? kSun : kMist, 1);
+            }
+            if (on) text("‹", vx - std::max(vw, r.level >= 0 ? u(90) : 0.0f) - u(8), cy - u(22) * 0.66f, u(22), BOLD, kFlamingo, 1, 2, false);
+        }
+        ry += rowH;
+    }
+    // The chosen row's hint, then the keys and the status.
+    float fy = ry + u(8);
+    rect(x, fy - u(2), w, u(1), kMist2, 0.5f);
+    if (v.sel >= 0 && v.sel < static_cast<int>(v.rows.size()) && !v.rows[v.sel].hint.empty())
+        text(v.rows[v.sel].hint, x + pad, fy + u(6), u(17), SEMI, kMist, 1, 0, false);
+    text("↑↓ CHOOSE · ←→ CHANGE · ESC CLOSE", x + pad, fy + u(30), u(14), SEMI, kMist2, 1, 0, false, 100);
+    if (!v.status.empty()) text(upper(v.status), x + w - pad, fy + u(30), u(14), BOLD, kOk, 1, 2, false, 100);
+}
+
 }  // namespace kit

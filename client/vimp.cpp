@@ -631,9 +631,13 @@ float camYawRad();
 void voiceFrame(Ped me, uint64_t now, bool focused) {
     if (!g_voiceOn) return;
     voice::Scripted& sc = voice::scripted();
-    bool keyDown = focused && (GetAsyncKeyState(g_cfg.voiceKey) & 0x8000);
-    if (keyDown || now < sc.pttUntil) g_voice.transmitFor(now, keyDown ? 120 : 60);
-    g_voice.muted = sc.active && sc.muted;
+    bool keyDown = focused && g_cfg.voice && (GetAsyncKeyState(g_cfg.voiceKey) & 0x8000);
+    if (keyDown || (g_cfg.voice && now < sc.pttUntil)) g_voice.transmitFor(now, keyDown ? 120 : 60);
+    // The settings menu changes these while playing; voice=0 there mutes both ways.
+    g_voice.muted = (sc.active && sc.muted) || !g_cfg.voice;
+    g_voice.openMic = g_cfg.voiceOpen;
+    g_voice.volume = g_cfg.voice ? g_cfg.voiceVolume : 0.f;
+    g_voice.micGain = g_cfg.micGain;
 
     voice::Route r;
     if (sc.active && sc.hasTarget) {
@@ -1835,6 +1839,7 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
+#include "settings.h"
 
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
@@ -3023,6 +3028,8 @@ void tick() {
 
     // Name tags, the player list and the connection badge (ui.h).
     ui::draw(me, me.valid(), now);
+    // The settings menu (menu_key, F2) on top, and vimp.ini changes while playing (settings.h).
+    settings::frame(now);
 }
 
 void scriptMain() {

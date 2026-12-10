@@ -43,6 +43,9 @@ players_key=F3
 notices=1
 ; Everything bigger or smaller (0.5 to 3).
 ui_scale=1
+; The settings menu (a letter or F1-F24). It and the launcher's Settings write the keys above and below here,
+; and a running game applies a change to this file within a second.
+menu_key=F2
 
 ; freeroam=1 (`vimp play` sets it unless --story): no police, the server's spawn point, and the game's
 ; scripts listed in vimp.log so the story's can be ended. 0: your save as it is.
