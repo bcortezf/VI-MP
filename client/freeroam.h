@@ -32,6 +32,7 @@ struct State {
     std::vector<std::pair<int, uint32_t>> threads;
     int killed = 0;
     bool release = false;              // a story script was ended: give the player back (cameras, tasks)
+    bool released = false;             // done once: the story starts its script again every second or so
 } g;
 
 std::vector<float> floats(const std::string& s) {
@@ -57,7 +58,8 @@ void load() {
     auto cars = floats(iniString("freeroam_cars", ""));
     if (!peds.empty()) g.peds = peds[0];
     if (!cars.empty()) g.cars = cars[0];
-    std::string kill = iniString("freeroam_kill", "");
+    // F024C932: the prologue (a new game starts it; the story starts it again whenever it ends).
+    std::string kill = iniString("freeroam_kill", "F024C932");
     for (const char* p = kill.c_str(); *p;) {
         char* end = nullptr;
         unsigned long long h = std::strtoull(p, &end, 16);
@@ -112,12 +114,18 @@ void scanScripts(uint64_t now) {
     for (auto& [id, h] : now_list) {
         if (std::find(g.kill.begin(), g.kill.end(), h) != g.kill.end()) {
             SCRIPT::TERMINATE_THREAD(id);
+            // The story starts it again about once a second: log the first time, then every 100.
+            if (g.killed % 100 == 0) logf("freeroam: ended script %08X (thread %d), %d times so far", h, id, g.killed + 1);
             ++g.killed;
-            g.release = true;
-            logf("freeroam: ended script %08X (thread %d)", h, id);
+            if (!g.released) g.release = true;
         }
     }
-    if (now_list != g.threads) {
+    // The list without the scripts we end over and over: they would flood the log.
+    auto quiet = [](std::vector<std::pair<int, uint32_t>> v) {
+        v.erase(std::remove_if(v.begin(), v.end(), [](auto& t) { return std::find(g.kill.begin(), g.kill.end(), t.second) != g.kill.end(); }), v.end());
+        return v;
+    };
+    if (quiet(now_list) != quiet(g.threads)) {
         std::string added, gone;
         char one[24];
         for (auto& t : now_list)
@@ -203,6 +211,7 @@ void step(Ped me, uint64_t now) {
     // A story script we ended may leave its cameras on and the player held: drop them, then place us again.
     if (g.release && now - g.lastScan < 50) {
         g.release = false;
+        g.released = true;
         CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0);
         TASK::CLEAR_PED_TASKS_IMMEDIATELY(me, FALSE, FALSE);
         ENTITY::FREEZE_ENTITY_POSITION(me, FALSE);

@@ -53,8 +53,10 @@ vimp play Home --resolution 2560x1440 --fg off
 ```
 
 `vimp play` copies the client into `<larp>\mods` when it changed, then starts larp with those graphics and
-the server, your name and freeroam (`--story` keeps your save as it is). A launcher can call it with
-`--wait` and its own `LARP_*` variables, which are kept. `vimp host --lan --name Home --spawn x,y,z` runs the
+the server, your name and freeroam. Freeroam needs no save game: it starts a new game in a data folder of
+its own (`<larp>\vimp\<name>\data`, your story is never touched), ends the prologue and puts you at the
+server's spawn point. `--save` starts freeroam from your save, `--story` plays your save as it is. A
+launcher can call it with `--wait` and its own `LARP_*` variables, which are kept. `vimp host --lan --name Home --spawn x,y,z` runs the
 server here; the spawn point is where freeroam players start.
 
 ## Test on one PC

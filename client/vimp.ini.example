@@ -49,8 +49,9 @@ ui_scale=1
 freeroam=0
 ; freeroam_spawn=x,y,z,heading: start here instead of where the server says
 freeroam_spawn=
-; freeroam_kill=hash,hash: script threads (hex, as vimp.log lists them) to end whenever they run
-freeroam_kill=
+; freeroam_kill=hash,hash: script threads (hex, as vimp.log lists them) to end whenever they run.
+; F024C932 is the prologue, which a new game (vimp play with no save) starts.
+freeroam_kill=F024C932
 ; freeroam_wanted=1 keeps the police; freeroam_peds / freeroam_cars (0..1) thin out people and traffic
 freeroam_wanted=0
 freeroam_peds=

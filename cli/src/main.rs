@@ -45,8 +45,9 @@ play options:
   --upscaler off|dlss|fsr|dittosr                --quality native|quality|balanced|performance|...
   --fg off|2x|3x|4x    frame generation          --fg-gen dlss|fsr|mvfg|ditto
   --controls mnk|pad   --console x|s             --data DIR --cache DIR   larp's save and cache folders
-  --fresh              no save game: a data folder of VI:MP's own (<larp>\\vimp\\data), made once from
-                       larp's without the saves (settings and profile kept); your story is never touched
+  --save               freeroam starting from your save (default in freeroam: no save game, a data
+                       folder of VI:MP's own, <larp>\\vimp\\<name>\\data, made once from larp's without
+                       the saves; settings and profile kept, your story is never touched)
   --set KEY=VALUE      any variable for the game (LARP_PERF_OVERLAY=1...)
   --vimp key=value     any client setting of vimp.ini for this start (debug=0, tags=0...)
   --log FILE           larp's output (default: <larp>\\vimp-play.log)
@@ -490,7 +491,8 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let wait = a.flag("--wait");
     let dry = a.flag("--dry-run");
     let no_install = a.flag("--no-install");
-    let fresh = a.flag("--fresh");
+    let keep_save = a.flag("--save");
+    let fresh = a.flag("--fresh") || (freeroam && !keep_save);
     if let Some(v) = a.opt("--resolution") {
         put("LARP_RESOLUTION", v);
     }
@@ -568,7 +570,8 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     }
     if fresh {
         let from = env.get("LARP_DATA_DIR").cloned().or_else(|| inherited("LARP_DATA_DIR")).unwrap_or_default();
-        let to = larp.join("vimp").join("data");
+        let who: String = name.as_deref().unwrap_or("player").chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+        let to = larp.join("vimp").join(if who.is_empty() { "player".into() } else { who }).join("data");
         if !dry {
             if let Err(e) = fresh_data(Path::new(&from), &to) {
                 return fail(e);
@@ -608,7 +611,11 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let larp_exe = bin.join("larp.exe");
     let line = format!("/d /c \"{} {args} > {} 2>&1\"", quote(&larp_exe.display().to_string()), quote(&log.display().to_string()));
 
-    println!("server {server} as {} ({})", name.as_deref().unwrap_or("?"), if freeroam { "freeroam" } else { "story" });
+    println!(
+        "server {server} as {} ({})",
+        name.as_deref().unwrap_or("?"),
+        if !freeroam { "story" } else if fresh { "freeroam, no save game" } else { "freeroam from your save" }
+    );
     if dry {
         for (k, v) in &env {
             println!("  {k}={v}");
@@ -683,7 +690,7 @@ fn fresh_data(from: &Path, to: &Path) -> Result<(), String> {
         return Ok(());
     }
     if !from.is_dir() {
-        return Err(format!("--fresh: no data folder to start from ({})", from.display()));
+        return Err(format!("no data folder to start from ({})", from.display()));
     }
     fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(to)?;
@@ -701,7 +708,7 @@ fn fresh_data(from: &Path, to: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    copy(from, to).map_err(|e| format!("--fresh: cannot copy {} to {}: {e}", from.display(), to.display()))?;
+    copy(from, to).map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
     std::fs::write(&mark, from.display().to_string()).map_err(|e| e.to_string())?;
     println!("  made {} (no save game) from {}", to.display(), from.display());
     Ok(())
