@@ -727,6 +727,13 @@ mod tests {
         let list = format!("[{}]", rel("v0.2.3-beta.1", true));
         assert!(release_from(&list, "stable").unwrap_err().contains("no stable release"));
         assert_eq!(release_from("[]", "beta").unwrap_err(), format!("{REPO} has no beta release yet"));
+        // 0.2.5-beta.1 after 0.2.4: Beta moves up to it, Stable stays on 0.2.4 (nothing newer for it).
+        let list = format!("[{},{}]", rel("v0.2.5-beta.1", true), rel("v0.2.4", false));
+        assert!(newer("v0.2.5-beta.1", "0.2.4"));
+        assert_eq!(release_from(&list, "beta").unwrap().tag, "v0.2.5-beta.1");
+        assert_eq!(release_from(&list, "stable").unwrap().tag, "v0.2.4");
+        assert!(!newer(&release_from(&list, "stable").unwrap().tag, "0.2.4"));
+        assert!(!newer("v0.2.4", "0.2.5-beta.1"));
     }
 
     fn tmp(name: &str) -> PathBuf {
