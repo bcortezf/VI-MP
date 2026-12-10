@@ -843,6 +843,10 @@ void onItem(const Item& it, uint64_t now) {
             auto mv = g_myVehicles.find(it.local);
             if (mv != g_myVehicles.end()) {
                 mv->second.net = it.net;
+                // Its maker drives it until the server says otherwise (it sends OWNER only on a hand-over): without
+                // this, a SEAT line first would leave it at "owner server" in ents and the log.
+                auto& vi = g_vehInfo[it.net];
+                if (!vi.owner && !vi.epoch) vi.owner = static_cast<uint16_t>(g_myId);
                 logf("our vehicle %u is entity %u", it.local, it.net);
             }
             break;
