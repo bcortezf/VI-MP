@@ -20,16 +20,14 @@ use tao::window::WindowBuilder;
 use wry::http::{header::CONTENT_TYPE, Request, Response};
 use wry::{WebContext, WebViewBuilder};
 
-use crate::{exe_dir, game_exe, jstr, now_ms, resolve, Ctx};
+use crate::hostcfg::{self, HostCfg};
+use crate::{exe_dir, game_exe, host_cfg_path, jstr, now_ms, resolve, Ctx};
 use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Ports we look at on this PC: the default one and the ones around it, and the test range.
 const LOCAL_PORTS: [std::ops::RangeInclusive<u16>; 2] = [7700..=7999, 17900..=17999];
-
-/// Where a hosted server puts freeroam players when the page asks us to host one: a beach in Vice City.
-const HOST_SPAWN: &str = "-2283.9,-5936.5,2.9,0";
 
 // ---- the page's files, inside vimp.exe ---------------------------------------------------------
 
@@ -84,7 +82,8 @@ fn page_file(path: &str) -> Option<Cow<'static, [u8]>> {
 fn serve(req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let path = req.uri().path().to_string();
     match page_file(&path) {
-        Some(body) => Response::builder().header(CONTENT_TYPE, mime(&path)).body(body),
+        // no-store: a newer vimp.exe must not get the page files an older one left in WebView2's cache.
+        Some(body) => Response::builder().header(CONTENT_TYPE, mime(&path)).header("Cache-Control", "no-store").body(body),
         None => Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])),
     }
     .unwrap()
@@ -140,8 +139,9 @@ fn is_this_pc(a: &SocketAddr) -> bool {
     a.ip().is_loopback()
 }
 
-/// The page's `state`: who we are, whether the game and the client are found, and the servers.
-fn state_json(ctx: &Ctx) -> String {
+/// The page's `state`: who we are, whether the game and the client are found, the servers, and the
+/// server this window hosts (`hosting`, from Host::hosting_json).
+fn state_json(ctx: &Ctx, hosting: &str) -> String {
     let saved = ctx.cfg.pairs("servers");
     let recent: Vec<String> = ctx.cfg.pairs("recent").into_iter().map(|(k, _)| k).collect();
     let mut known: Vec<SocketAddr> = saved.iter().filter_map(|(_, v)| resolve(v)).collect();
@@ -194,6 +194,7 @@ fn state_json(ctx: &Ctx) -> String {
                 _ => false,
             });
             let place = if here { "this PC" } else if lan { "local network" } else { "internet" };
+            let locked = r.found.info.as_ref().is_some_and(|(i, _)| i.locked);
             let (name, players, slots, ping, desc) = match &r.found.info {
                 Some((i, rtt)) => {
                     let d = if i.version != VERSION {
@@ -213,7 +214,7 @@ fn state_json(ctx: &Ctx) -> String {
             };
             format!(
                 "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":\"free\",\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
-                 \"fav\":{},\"recent\":{},\"local\":{here},\"locked\":false,\"description\":{}}}",
+                 \"fav\":{},\"recent\":{},\"local\":{here},\"locked\":{locked},\"description\":{}}}",
                 jstr(&name),
                 jstr(&format!("{} · {place}", r.addr)),
                 r.fav,
@@ -236,15 +237,92 @@ fn state_json(ctx: &Ctx) -> String {
     let vicehook = ctx.vicehook().map(|_| "found".to_string());
     let opt = |o: Option<String>| o.map(|s| jstr(&s)).unwrap_or_else(|| "null".into());
     format!(
-        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
+        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"host\":{},\"hosting\":{hosting},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
         jstr(&profile),
         profiles(ctx).iter().map(|p| jstr(p)).collect::<Vec<_>>().join(","),
         settings_json(ctx),
+        host_json(ctx),
         opt(game),
         opt(client),
         opt(vicehook),
         servers.join(",")
     )
+}
+
+// ---- the hosted server's settings ------------------------------------------------------------------
+
+/// The Host server screen's settings: server.cfg if there is one, else defaults named after the profile.
+fn host_cfg(ctx: &Ctx) -> HostCfg {
+    let defaults = HostCfg::new(&format!("{}'s server", profile_name(ctx)));
+    match std::fs::read_to_string(host_cfg_path()) {
+        Ok(text) => HostCfg::parse(&text, defaults),
+        Err(_) => defaults,
+    }
+}
+
+fn host_json(ctx: &Ctx) -> String {
+    let c = host_cfg(ctx);
+    let path = host_cfg_path();
+    let list = |v: &[String]| v.iter().map(|s| jstr(s)).collect::<Vec<_>>().join(",");
+    let resdir = c.resources_dir(&path);
+    format!(
+        "{{\"name\":{},\"port\":{},\"lan\":{},\"max\":{},\"password\":{},\"spawn\":{},\"defaultSpawn\":{},\"resources\":{},\"ensure\":[{}],\
+         \"convars\":[{}],\"path\":{},\"saved\":{},\"resdir\":{},\"available\":[{}]}}",
+        jstr(&c.name),
+        c.port,
+        c.lan,
+        c.max,
+        jstr(&c.password),
+        jstr(&c.spawn),
+        jstr(hostcfg::DEFAULT_SPAWN),
+        jstr(&c.resources),
+        list(&c.ensure),
+        c.convars.iter().map(|(k, v)| format!("[{},{}]", jstr(k), jstr(v))).collect::<Vec<_>>().join(","),
+        jstr(&path.display().to_string()),
+        path.is_file(),
+        jstr(&resdir.display().to_string()),
+        list(&hostcfg::available(&resdir)),
+    )
+}
+
+/// The Host server screen's fields, from the page: ensure and convars come as lines ("name", "key=value").
+fn host_cfg_from(msg: &str, base: HostCfg) -> (HostCfg, Vec<String>) {
+    let mut bad = Vec::new();
+    let mut c = base;
+    let f = |k: &str| field(msg, k).unwrap_or_default();
+    c.name = f("name").trim().to_string();
+    match f("port").trim().parse::<u32>() {
+        Ok(p) if (1..=65535).contains(&p) => c.port = p as u16,
+        _ => bad.push("Port: 1 to 65535".to_string()),
+    }
+    match f("max").trim().parse::<u32>() {
+        Ok(m) => c.max = m,
+        Err(_) => bad.push(format!("Max players: 1 to {}", hostcfg::MAX_PLAYERS)),
+    }
+    c.lan = f("lan") == "true";
+    c.password = f("password");
+    c.spawn = f("spawn").trim().to_string();
+    c.resources = f("resources").trim().to_string();
+    c.ensure = Vec::new();
+    for r in f("ensure").lines().map(str::trim).filter(|r| !r.is_empty()) {
+        if !c.ensure.iter().any(|x| x == r) {
+            c.ensure.push(r.to_string());
+        }
+    }
+    c.convars = f("convars")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| match l.split_once('=') {
+            Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
+            None => (l.trim().to_string(), String::new()),
+        })
+        .collect();
+    for e in c.check() {
+        if !bad.contains(&e) {
+            bad.push(e);
+        }
+    }
+    (c, bad)
 }
 
 // ---- settings and profiles ------------------------------------------------------------------------
@@ -342,10 +420,21 @@ enum UserEvent {
     Win(String),
 }
 
+/// The vimp-server this window started.
+struct Hosted {
+    child: Child,
+    name: String,
+    addr: String,
+    log: PathBuf,
+    started: Instant,
+    /// How it ended, once it has.
+    exit: Option<String>,
+}
+
 struct Host {
     proxy: EventLoopProxy<UserEvent>,
     refresh: Sender<()>,
-    hosted: Mutex<Vec<Child>>,
+    hosted: Mutex<Option<Hosted>>,
 }
 
 impl Host {
@@ -370,7 +459,7 @@ impl Host {
                     return self.notice("bad", &format!("{addr} is not an address (IP or name, and :port)"));
                 }
                 let addr = if addr.contains(':') { addr } else { format!("{addr}:{DEFAULT_PORT}") };
-                self.play(addr);
+                self.play(addr, field(msg, "password").filter(|p| !p.is_empty()));
             }
             "fav" => {
                 let (Some(id), on) = (field(msg, "id"), field(msg, "on").as_deref() == Some("true")) else { return };
@@ -395,7 +484,41 @@ impl Host {
                     }
                 }
             }
-            "host" => self.host(),
+            "host_save" => {
+                let ctx = Ctx::load();
+                let (cfg, bad) = host_cfg_from(msg, host_cfg(&ctx));
+                if !bad.is_empty() {
+                    return self.notice("bad", &format!("Not saved. {}.", bad.join(". ")));
+                }
+                let path = host_cfg_path();
+                let wrote = path
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::write(&path, cfg.to_cfg()))
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()));
+                if let Err(e) = wrote {
+                    return self.notice("bad", &e);
+                }
+                if field(msg, "start").as_deref() == Some("true") {
+                    let me = self.clone();
+                    std::thread::spawn(move || {
+                        match me.host_start(&cfg, &path) {
+                            Ok(t) => me.notice("ok", &t),
+                            Err(e) => me.notice("bad", &e),
+                        }
+                        let _ = me.refresh.send(());
+                    });
+                } else {
+                    self.notice("ok", &format!("Saved to {}.", path.display()));
+                    let _ = self.refresh.send(());
+                }
+            }
+            "host_stop" => {
+                if self.stop_hosted() {
+                    self.notice("info", "The server stopped.");
+                }
+                let _ = self.refresh.send(());
+            }
             "settings" => {
                 let mut ctx = Ctx::load();
                 let mut bad = Vec::new();
@@ -441,6 +564,7 @@ impl Host {
                         if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { bin.parent().map(std::path::Path::to_path_buf).unwrap_or(bin) } else { bin }
                     }),
                     "game" => pick_file("GTA VI\0game_scarlett_master.exe\0Programs\0*.exe\0\0", "Pick game_scarlett_master.exe"),
+                    "resources" => pick_folder("Pick the resources folder (the one with a folder per resource)"),
                     _ => None,
                 };
                 if let Some(p) = picked {
@@ -461,7 +585,7 @@ impl Host {
 
     /// `vimp play <addr> --name <profile>`: our own CLI, so the window and the command line start the game
     /// the same way. It returns once the game is on its way.
-    fn play(self: &Arc<Self>, addr: String) {
+    fn play(self: &Arc<Self>, addr: String, password: Option<String>) {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut ctx = Ctx::load();
@@ -471,6 +595,7 @@ impl Host {
             me.notice("info", &format!("Starting the game on {addr} as {name}..."));
             let out = Command::new(std::env::current_exe().unwrap_or_else(|_| exe_dir().join("vimp.exe")))
                 .args(["play", &addr, "--name", &name])
+                .args(password.iter().flat_map(|p| ["--password".to_string(), p.clone()]))
                 .args(PLAY_OPTIONS.iter().filter_map(|(k, f)| ctx.get(k).map(|v| [f.to_string(), v])).flatten())
                 .stdin(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
@@ -490,43 +615,85 @@ impl Host {
         });
     }
 
-    /// A vimp-server for this PC only (no firewall prompt; `vimp host --lan` opens one to the network), on the
-    /// first free port from 7788. It stops when the window closes.
-    fn host(self: &Arc<Self>) {
+    /// Starts vimp-server with the Host server screen's server.cfg (stopping the one we started before).
+    /// The server stops when the window closes.
+    fn host_start(&self, cfg: &HostCfg, path: &std::path::Path) -> Result<String, String> {
         let server = exe_dir().join("vimp-server.exe");
         if !server.is_file() {
-            return self.notice("bad", &format!("{} not found", server.display()));
+            return Err(format!("{} not found", server.display()));
         }
-        let port = (DEFAULT_PORT..DEFAULT_PORT + 50).find(|p| UdpSocket::bind(("127.0.0.1", *p)).is_ok()).unwrap_or(DEFAULT_PORT);
-        let ctx = Ctx::load();
-        let name = format!("{}'s server", profile_name(&ctx));
-        let log = std::env::temp_dir().join(format!("vimp-server-{port}.log"));
-        let out = std::fs::File::create(&log).ok();
+        self.stop_hosted();
+        let ip = if cfg.lan { "0.0.0.0" } else { "127.0.0.1" };
+        if UdpSocket::bind((ip, cfg.port)).is_err() {
+            return Err(format!("Port {} is in use by another program (another server?). Pick another port.", cfg.port));
+        }
+        let res = cfg.resources_dir(path);
+        if cfg.resources.trim().is_empty() {
+            let _ = std::fs::create_dir_all(&res);
+        }
+        let log = path.with_file_name("server.log");
+        let out = std::fs::File::create(&log).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
         let mut c = Command::new(&server);
-        c.args(["--bind", &format!("127.0.0.1:{port}"), "--name", &name, "--spawn", HOST_SPAWN]).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
-        if let Some(f) = out {
-            if let Ok(f2) = f.try_clone() {
-                c.stdout(f).stderr(f2);
+        c.arg("--cfg").arg(path).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        if let Ok(o2) = out.try_clone() {
+            c.stdout(out).stderr(o2);
+        }
+        let mut child = c.spawn().map_err(|e| format!("cannot start vimp-server: {e}"))?;
+        // A server that cannot start says so at once.
+        std::thread::sleep(Duration::from_millis(400));
+        if let Ok(Some(st)) = child.try_wait() {
+            let last = log_tail(&log, 1).pop().unwrap_or_default();
+            return Err(format!("vimp-server stopped at once ({st}). {last}"));
+        }
+        let addr = format!("{}:{}", if cfg.lan { "0.0.0.0" } else { "127.0.0.1" }, cfg.port);
+        *self.hosted.lock().unwrap() =
+            Some(Hosted { child, name: cfg.name.clone(), addr: addr.clone(), log, started: Instant::now(), exit: None });
+        Ok(format!("{} is running on {addr}. It stops when you close VI:MP.", cfg.name))
+    }
+
+    /// The page's `hosting`: whether our server runs, where, since when, and the end of its log.
+    fn hosting_json(&self) -> String {
+        let mut g = self.hosted.lock().unwrap();
+        let Some(h) = g.as_mut() else { return "null".into() };
+        if h.exit.is_none() {
+            if let Ok(Some(st)) = h.child.try_wait() {
+                h.exit = Some(match st.code() {
+                    Some(c) => format!("exited with code {c}"),
+                    None => "ended".into(),
+                });
             }
         }
-        match c.spawn() {
-            Ok(child) => {
-                self.hosted.lock().unwrap().push(child);
-                self.notice("ok", &format!("{name} is running on this PC, port {port}. It stops when you close VI:MP."));
-                let _ = self.refresh.send(());
-            }
-            Err(e) => self.notice("bad", &format!("cannot start vimp-server: {e}")),
-        }
+        let lines = log_tail(&h.log, 12);
+        format!(
+            "{{\"running\":{},\"name\":{},\"addr\":{},\"port\":{},\"pid\":{},\"uptime\":{},\"exit\":{},\"logPath\":{},\"log\":[{}]}}",
+            h.exit.is_none(),
+            jstr(&h.name),
+            jstr(&h.addr),
+            h.addr.rsplit(':').next().unwrap_or("0"),
+            h.child.id(),
+            h.started.elapsed().as_secs(),
+            h.exit.as_deref().map(jstr).unwrap_or_else(|| "null".into()),
+            jstr(&h.log.display().to_string()),
+            lines.iter().map(|l| jstr(l)).collect::<Vec<_>>().join(",")
+        )
     }
 }
 
+/// The last `n` lines of a log.
+fn log_tail(path: &std::path::Path, n: usize) -> Vec<String> {
+    let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
+}
+
 impl Host {
-    /// The servers this window started stop with it.
-    fn stop_hosted(&self) {
-        for c in self.hosted.lock().unwrap().iter_mut() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+    /// The server this window started stops with it. True if one was running.
+    fn stop_hosted(&self) -> bool {
+        let Some(mut h) = self.hosted.lock().unwrap().take() else { return false };
+        let running = h.child.try_wait().ok().flatten().is_none();
+        let _ = h.child.kill();
+        let _ = h.child.wait();
+        running
     }
 }
 
@@ -626,6 +793,54 @@ fn pick_file(filter: &str, title: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
 }
 
+#[repr(C)]
+struct BrowseInfo {
+    owner: *mut core::ffi::c_void,
+    root: *const core::ffi::c_void,
+    display_name: *mut u16,
+    title: *const u16,
+    flags: u32,
+    callback: *mut core::ffi::c_void,
+    lparam: isize,
+    image: i32,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHBrowseForFolderW(bi: *mut BrowseInfo) -> *mut core::ffi::c_void;
+    fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, path: *mut u16) -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(p: *mut core::ffi::c_void);
+}
+
+/// Windows' folder picker.
+fn pick_folder(title: &str) -> Option<PathBuf> {
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name = vec![0u16; 260];
+    let mut bi = BrowseInfo {
+        owner: std::ptr::null_mut(),
+        root: std::ptr::null(),
+        display_name: name.as_mut_ptr(),
+        title: title.as_ptr(),
+        flags: 0x0001 | 0x0040, // only file system folders, the resizable dialog with "Make new folder"
+        callback: std::ptr::null_mut(),
+        lparam: 0,
+        image: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 1024];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) } != 0;
+    unsafe { CoTaskMemFree(pidl) };
+    let end = path.iter().position(|c| *c == 0).unwrap_or(0);
+    (ok && end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&path[..end])))
+}
+
 fn clipboard(text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -664,7 +879,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot open the window: {e}"))?;
 
     let (refresh, wake) = channel::<()>();
-    let host = Arc::new(Host { proxy: proxy.clone(), refresh, hosted: Mutex::new(Vec::new()) });
+    let host = Arc::new(Host { proxy: proxy.clone(), refresh, hosted: Mutex::new(None) });
 
     // The server list, every few seconds or when something changed.
     {
@@ -677,7 +892,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             while wake.try_recv().is_ok() {}
-            let state = state_json(&Ctx::load());
+            let state = state_json(&Ctx::load(), &host.hosting_json());
             host.eval(format!("window.vimp&&window.vimp.state({state})"));
             if let Some(js) = test.take() {
                 host.eval(js);
@@ -710,13 +925,13 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
                     let _ = window.drag_window();
                 }
                 "close" => {
-                    host.stop_hosted();
+                    let _ = host.stop_hosted();
                     *flow = ControlFlow::Exit;
                 }
                 _ => {}
             },
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                host.stop_hosted();
+                let _ = host.stop_hosted();
                 *flow = ControlFlow::Exit;
             }
             _ => {}

@@ -120,6 +120,29 @@ fn an_old_client_is_told_to_update() {
 }
 
 #[test]
+fn a_password_server_lets_in_only_who_knows_it() {
+    let mut core = Core::new(Config { password: Some("hunter2".into()), ..Config::default() });
+    let refused = |core: &mut Core, b: &[u8], from: usize| {
+        core.on_datagram(addr(from), b, 0);
+        match core.take_out().first().and_then(|o| Msg::decode(&o.1)) {
+            Some(Msg::Refuse { reason }) => reason,
+            m => panic!("{m:?}"),
+        }
+    };
+    let plain = Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode();
+    assert!(refused(&mut core, &plain, 1).contains("needs a password"));
+    assert!(refused(&mut core, &Msg::hello_with_password("Ana", "", "nope"), 1).contains("wrong password"));
+    assert!(core.player_names().is_empty());
+    // The server list sees the lock.
+    core.on_datagram(addr(2), &vimp_proto::info_request(1), 0);
+    let info = vimp_proto::ServerInfo::decode(&core.take_out()[0].1).unwrap();
+    assert!(info.locked);
+    core.on_datagram(addr(1), &Msg::hello_with_password("Ana", "0123456789abcdef0123", "hunter2"), 0);
+    assert!(matches!(Msg::decode(&core.take_out()[0].1), Some(Msg::Welcome { .. })));
+    assert_eq!(core.player_names().len(), 1);
+}
+
+#[test]
 fn the_shared_clock_is_known_within_a_few_ms() {
     let mut w = World::new(Conditions::bad(0.10), 3);
     let a = w.add("Ana");

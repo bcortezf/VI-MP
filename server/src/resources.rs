@@ -369,6 +369,16 @@ pub struct ServerCfg {
     pub ignored: Vec<String>,
     /// The names set with `sets`: public server information (info.json), in order.
     pub info: Vec<String>,
+    /// `endpoint_add_udp` / `endpoint_add_tcp` addresses, in order (FXServer listens on each; we
+    /// take the first UDP one, and TCP is always the same port).
+    pub endpoints: Vec<String>,
+}
+
+impl ServerCfg {
+    /// A convar's value, if the cfg set it.
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.convars.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.0.as_str())
+    }
 }
 
 /// Splits a cfg line into words; quotes group words.
@@ -434,6 +444,15 @@ impl ServerCfg {
                     self.convars.insert(w[1].clone(), (w[2..].join(" "), true));
                 }
                 ("exec", n) if n >= 2 && depth < 8 => self.exec(&base.join(&w[1]), depth + 1)?,
+                ("endpoint_add_udp" | "endpoint_add_tcp", n) if n >= 2 => {
+                    if !self.endpoints.contains(&w[1]) {
+                        self.endpoints.push(w[1].clone());
+                    }
+                }
+                // `sv_hostname "Name"`, `sv_maxclients 32`: FXServer's own convars, set without `set`.
+                (k, n) if n >= 2 && k.starts_with("sv_") => {
+                    self.convars.insert(w[0].clone(), (w[1..].join(" "), false));
+                }
                 _ => self.ignored.push(line.to_string()),
             }
         }
@@ -610,12 +629,15 @@ convar_category 'PMA-Voice' {
         w("resources/[voice]/voice/client/b.lua", "");
         w("resources/[voice]/voice/server/main.lua", "");
         w("resources/base/fxmanifest.lua", "fx_version 'cerulean'\nserver_script 'missing.lua'\n");
-        w("server.cfg", "# comment\nsetr voice_enableUi 0\nset sv_hostname \"VI:MP test\"\nensure voice\nexec extra.cfg\nfoo bar\n");
+        w("server.cfg", "# comment\nsetr voice_enableUi 0\nset sv_hostname \"VI:MP test\"\nsv_maxclients 12\nendpoint_add_tcp \"0.0.0.0:7790\"\nendpoint_add_udp \"0.0.0.0:7790\"\nensure voice\nexec extra.cfg\nfoo bar\n");
         w("extra.cfg", "ensure nope\n");
         let cfg = ServerCfg::load(&root.join("server.cfg")).unwrap();
         assert_eq!(cfg.start, vec!["voice", "nope"]);
         assert_eq!(cfg.convars["voice_enableUi"], ("0".into(), true));
         assert_eq!(cfg.ignored, vec!["foo bar"]);
+        assert_eq!(cfg.var("sv_hostname"), Some("VI:MP test"));
+        assert_eq!(cfg.var("SV_MAXCLIENTS"), Some("12"));
+        assert_eq!(cfg.endpoints, vec!["0.0.0.0:7790"]);
         let l = load(&cfg, &root.join("resources"));
         let names: Vec<&str> = l.resources.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["base", "voice"]);
