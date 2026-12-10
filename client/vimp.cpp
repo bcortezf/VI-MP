@@ -431,6 +431,10 @@ struct Remote {
         int n = 0, snaps = 0;
         double errSum = 0, errMax = 0, aglSum = 0, aglMax = 0, poseAglSum = 0, speedSum = 0;
     } car;
+    // What the debug tools say about it (ents, the F11 panel, the marks over remote cars), logged when it changes.
+    std::string state = "announced";
+    uint64_t stateSince = 0, lastData = 0;
+    int spawnTries = 0;
     uint64_t carSince = 0, carPrevT = 0;
     float carPrevZ = 0;
     bool carPlaced = false;
@@ -549,6 +553,7 @@ bool applyNode(Remote& rm, uint8_t node, const std::vector<uint8_t>& d) {
 
 // Adds a pose taken at `t`, in time order whatever order it arrived in (proto/src/timeline.rs).
 void pushSample(Remote& rm, uint32_t t, const Pose& p, size_t cap) {
+    rm.lastData = nowMs();
     auto it = rm.samples.end();
     while (it != rm.samples.begin() && tdiff(std::prev(it)->first, t) > 0) --it;
     if (it != rm.samples.begin() && std::prev(it)->first == t) return;  // a repeat
@@ -1160,26 +1165,61 @@ void clearForCopy(uint16_t id, const float at[3]) {
     logf("vehicle %u: cleared %.1f m around its spot%s", id, g_cfg.carClear, ok ? "" : " (CLEAR_AREA failed, guarded)");
 }
 
-// Two tries with the remote's model, then two with car_fallback (the model may not load here: not streamed
-// in this part of the map, or another game build), then we give up; its driver stays hidden (seatPed).
+void setState(uint16_t id, Remote& rm, const std::string& st, uint64_t now) {
+    if (rm.state == st) return;
+    logf("entity %u (%s): %s -> %s", id, rm.kind == ENTITY_VEHICLE ? "car" : rm.name.c_str(), rm.state.c_str(), st.c_str());
+    rm.state = st;
+    rm.stateSince = now;
+}
+
+// Someone where a remote car's copy would appear: the game's create task then waits for the spot and never ends
+// (two tries of 12 s each, 15:07 on 2026-12-10, with us 0.9 m away; ViceHook gives up after 300 ticks and our
+// script stands still meanwhile). Its own driver does not count.
+const char* spotTaken(uint16_t id, const float at[3]) {
+    auto near3 = [&](const Vector3& c) {
+        float dx = c.x - at[0], dy = c.y - at[1], dz = c.z - at[2];
+        return dx * dx + dy * dy + dz * dz < 3.0f * 3.0f;
+    };
+    if (near3(ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), FALSE))) return "we stand there";
+    for (auto& [oid, o] : g_remotes) {
+        if (oid == id || !o.spawned || !ENTITY::DOES_ENTITY_EXIST(o.ped)) continue;
+        if (o.kind == ENTITY_PLAYER && o.vehNet == id) continue;
+        if (near3(ENTITY::GET_ENTITY_COORDS(o.ped, FALSE))) return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
+    }
+    return nullptr;
+}
+
+// The remote's model, then (every third try) car_fallback or, when that is the same model, another of /car's;
+// never given up: every 3 s, then every 10 s after four failures. Not while someone stands where it goes.
 bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!rm.haveInfo) return false;  // its model first
-    bool canFallBack = g_cfg.carFallback && g_cfg.carFallback != rm.model;
-    int limit = canFallBack ? 4 : 2;
-    if (rm.spawnFails >= limit) return false;
-    bool fallback = canFallBack && rm.spawnFails >= 2;
     Pose p;
     if (!poseAt(rm, renderTime(rm, now), p)) return false;
-    uint64_t model = fallback ? g_cfg.carFallback : rm.model;
+    if (const char* why = spotTaken(id, p.pos)) {
+        setState(id, rm, std::string("waiting: ") + why, now);
+        rm.nextSpawnTry = now + 1000;
+        return true;
+    }
+    uint64_t other = g_cfg.carFallback && g_cfg.carFallback != rm.model ? g_cfg.carFallback
+                   : rm.model != 0xC90B5928E300DA7Full ? 0xC90B5928E300DA7Full : 0xAB8A9425D879B1C4ull;
+    bool fallback = rm.spawnFails % 3 == 2;
+    uint64_t model = fallback ? other : rm.model;
     if (rm.spawnFails == 0) clearForCopy(id, p.pos);
+    ++rm.spawnTries;
+    char st[48];
+    snprintf(st, sizeof st, "creating (try %d%s)", rm.spawnTries, fallback ? ", fallback" : "");
+    setState(id, rm, st, now);
     Vehicle v;
     BOOL ok = spawnVehicle(model, vec(p.pos[0], p.pos[1], p.pos[2]), p.heading, &v);
     uint64_t after = nowMs();
     if (!ok || !v.valid()) {
         ++rm.spawnFails;
-        rm.nextSpawnTry = after + 3000;
-        logf("vehicle %u: spawnVehicle 0x%016llX%s refused (try %d)%s", id, (unsigned long long)model,
-             fallback ? " (fallback)" : "", rm.spawnFails, rm.spawnFails >= limit ? "; giving up, its driver stays hidden" : "");
+        rm.nextSpawnTry = after + (rm.spawnFails >= 4 ? 10000 : 3000);
+        logf("vehicle %u: spawnVehicle 0x%016llX%s failed after %llu ms (try %d); trying again in %d s, its driver hidden meanwhile",
+             id, (unsigned long long)model, fallback ? " (fallback)" : "", (unsigned long long)(after - now), rm.spawnTries,
+             rm.spawnFails >= 4 ? 10 : 3);
+        snprintf(st, sizeof st, "failed %d times (%llu ms)", rm.spawnFails, (unsigned long long)(after - now));
+        setState(id, rm, st, after);
         return true;
     }
     rm.ped = v;
@@ -1187,6 +1227,8 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     rm.spawnedModel = model;
     rm.carPlaced = false;  // put at its pose at once on the first frame (driveVehicle)
     rm.carPrevT = 0;
+    rm.spawnFails = 0;
+    setState(id, rm, "made", after);
     if (fallback) logf("vehicle %u: its model 0x%016llX would not load; made 0x%016llX instead", id, (unsigned long long)rm.model,
                        (unsigned long long)model);
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
@@ -1279,6 +1321,7 @@ void showAgain(uint16_t id, Remote& rm) {
     ENTITY::SET_ENTITY_VISIBLE(rm.ped, TRUE);
     ENTITY::SET_ENTITY_COLLISION(rm.ped, TRUE, TRUE, FALSE);
     logf("player %u (%s): shown again", id, rm.name.c_str());
+    setState(id, rm, "made", nowMs());
 }
 
 // A remote player in a vehicle (its VEHICLE node): put in its seat, once the vehicle exists here.
@@ -1309,6 +1352,7 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
             ENTITY::SET_ENTITY_VISIBLE(rm.ped, FALSE);
             ENTITY::SET_ENTITY_COLLISION(rm.ped, FALSE, FALSE, FALSE);
             logf("player %u (%s): in vehicle %u, which we have no copy of: hidden until it exists", id, rm.name.c_str(), rm.vehNet);
+            setState(id, rm, "hidden: no copy of car " + std::to_string(rm.vehNet), now);
         }
         if (poseAt(rm, renderTime(rm, now), p))
             ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, -1.0f);
@@ -1564,6 +1608,7 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
     logf("player %u (%s): ped 0x%016llX created in %llu ms at %.1f %.1f %.1f (asked %.1f %.1f %.1f), visible %d", id,
          rm.name.c_str(), (unsigned long long)model, (unsigned long long)(after - now), at.x, at.y, at.z, p.pos[0], p.pos[1], p.pos[2],
          (int)ENTITY::IS_ENTITY_VISIBLE(ped));
+    setState(id, rm, "made", after);
     return true;
 }
 
@@ -2144,7 +2189,7 @@ void drawDebug(Ped me, uint64_t now) {
         bool have = poseAt(rm, renderTime(rm, now), p);
         int32_t age = rm.samples.empty() ? -1 : tdiff(rm.localClock ? static_cast<uint32_t>(now) : g_clock.serverNow(now), rm.samples.back().first);
         snprintf(b, sizeof b, "%u %s %s | %s | modelo 0x%llX | poses %zu (ultima hace %d ms) | error %.2f m", id,
-                 rm.kind == ENTITY_VEHICLE ? "car" : "player", rm.name.c_str(), rm.spawned ? "spawned" : "NOT SPAWNED",
+                 rm.kind == ENTITY_VEHICLE ? "car" : "player", rm.name.c_str(), rm.state.c_str(),
                  (unsigned long long)rm.model, rm.samples.size(), age, rm.lastErr);
         line(y, b, rm.spawned ? 0xFFFFFFE6u : 0xFF8080FFu);
         snprintf(b, sizeof b, "     %s | vehicle %u seat %d | weapon 0x%llX | health %s | events %d queued, %d played",
@@ -2216,9 +2261,88 @@ void carStep(Ped me) {
     logf("car command: 0x%016llX made in %llu ms, we drive it", (unsigned long long)model, (unsigned long long)(nowMs() - t0));
 }
 
+// ---- ents: what this game makes of the others' entities ---------------------------------------------------
+// "ents" (or "/ents") in the chat: one line per remote player and car in the chat and the log, and marks in the
+// world over each (its id, kind and state, where its pose says it is, drawn even when the game draws nothing
+// there); "ents" again hides the marks. The F11 panel (debug=1) shows the same state per row.
+bool g_entsShown = false;
+uint64_t g_entsAsk = 0;
+
+bool entsCommand(const std::string& line) {
+    if (line != "ents" && line != "/ents") return false;
+    g_entsAsk = 1;
+    return true;
+}
+
+std::string entityLine(uint16_t id, Remote& rm, const Vector3& mine, uint64_t now) {
+    Pose p;
+    bool have = poseAt(rm, renderTime(rm, now), p);
+    char b[256];
+    float dist = -1, agl = -100;
+    if (have) dist = std::sqrt((p.pos[0] - mine.x) * (p.pos[0] - mine.x) + (p.pos[1] - mine.y) * (p.pos[1] - mine.y) +
+                               (p.pos[2] - mine.z) * (p.pos[2] - mine.z));
+    if (rm.spawned && ENTITY::DOES_ENTITY_EXIST(rm.ped)) agl = ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(rm.ped, FALSE);
+    long long age = rm.lastData ? static_cast<long long>(now - rm.lastData) : -1;
+    if (rm.kind == ENTITY_VEHICLE)
+        snprintf(b, sizeof b, "#%u car of #%u, model %llX: %s | %.0f m | off %.1f m | %s | data %lld ms ago", id, rm.owner,
+                 (unsigned long long)rm.model, rm.state.c_str(), dist, rm.lastErr,
+                 agl > -50 ? (std::to_string(static_cast<int>(agl * 100)) + " cm above ground").c_str() : "-", age);
+    else
+        snprintf(b, sizeof b, "#%u %s: %s%s | %.0f m | off %.1f m | data %lld ms ago", id, rm.name.c_str(), rm.state.c_str(),
+                 rm.vehNet ? (" | in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "", dist,
+                 rm.lastErr, age);
+    return b;
+}
+
+std::string announceLine(Ped me) {
+    if (!PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) return "me #" + std::to_string(g_myId) + ": on foot";
+    Vehicle v = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
+    for (auto& [local, mv] : g_myVehicles)
+        if (mv.veh == v) {
+            char b[160];
+            snprintf(b, sizeof b, "me #%d: in my car %s, model %llX", g_myId,
+                     mv.net ? ("#" + std::to_string(mv.net) + " (announced)").c_str() : "(no id from the server yet)",
+                     (unsigned long long)mv.model);
+            return b;
+        }
+    return "me #" + std::to_string(g_myId) + ": in a car not announced (not ours yet)";
+}
+
+void entsStep(Ped me, uint64_t now) {
+    if (!me.valid()) return;
+    Vector3 mine = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    if (g_entsAsk) {
+        g_entsAsk = 0;
+        g_entsShown = !g_entsShown;
+        std::vector<std::string> lines{announceLine(me)};
+        for (auto& [id, rm] : g_remotes)
+            if (id != kMirrorId) lines.push_back(entityLine(id, rm, mine, now));
+        if (lines.size() == 1) lines.push_back("no remote players or cars");
+        for (auto& l : lines) {
+            logf("ents: %s", l.c_str());
+            kit::chatLine("ents", l, kit::kSun);
+        }
+        kit::chatLine("ents", g_entsShown ? "marks over remote players and cars on (ents again: off)" : "marks off", kit::kSun);
+    }
+    if (!g_entsShown) return;
+    for (auto& [id, rm] : g_remotes) {
+        if (id == kMirrorId) continue;
+        Pose p;
+        if (!poseAt(rm, renderTime(rm, now), p)) continue;
+        float sx, sy;
+        bool car = rm.kind == ENTITY_VEHICLE;
+        char b[96];
+        snprintf(b, sizeof b, "%s #%u: %s", car ? "CAR" : rm.name.c_str(), id, rm.state.c_str());
+        uint32_t col = rm.state == "made" ? 0x80FF80FFu : rm.state.rfind("hidden", 0) == 0 || rm.state.rfind("failed", 0) == 0 ? 0xFF8080FFu : 0xFFFF40FFu;
+        if (worldToScreen(vec(p.pos[0], p.pos[1], p.pos[2] + (car ? 1.6f : 1.2f)), sx, sy)) drawText(b, sx, sy, 0.02f, col, 1);
+        if (worldToScreen(vec(p.pos[0], p.pos[1], p.pos[2]), sx, sy)) drawText("+", sx, sy, 0.03f, col, 1);
+    }
+}
+
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
+    if (entsCommand(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
     logf("chat: sent %zu bytes", line.size());
 }
@@ -3481,6 +3605,7 @@ void tick() {
         if (!PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) calibrate(me, now);
         drawDebug(me, now);
     }
+    entsStep(me, now);
 
     // Name tags, the player list and the connection badge (ui.h).
     ui::draw(me, me.valid(), now);
