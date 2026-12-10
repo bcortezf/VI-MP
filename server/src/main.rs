@@ -8,18 +8,20 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use vimp_proto::{DEFAULT_PORT, VERSION};
+use vimp_proto::{DEFAULT_PORT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, VERSION};
 use vimp_server::resources::{self, ServerCfg};
 use vimp_proto::blob;
 use vimp_server::script::{Out, Runtime};
-use vimp_server::{ClientResource, Config, Core, ScriptIn, TICK_HZ};
+use vimp_server::{ClientResource, Config, Core, ScriptIn};
 
 const STATS_EVERY: Duration = Duration::from_secs(10);
 
 fn usage() -> ! {
     eprintln!(
-        "vimp-server [--bind 127.0.0.1:{DEFAULT_PORT}] [--max 32] [--range 300] [--name VI:MP] [--spawn x,y,z[,heading]]
+        "vimp-server [--bind 127.0.0.1:{DEFAULT_PORT}] [--max 32] [--range 300] [--hz 20] [--name VI:MP] [--spawn x,y,z[,heading]]
                      [--password P] [--cfg server.cfg] [--resources dir]
+         --range: metres within which players see each other ({MIN_RANGE} to {MAX_RANGE}; cfg: vimp_range).
+         --hz: snapshots a second ({MIN_TICK_HZ} to {MAX_TICK_HZ}; cfg: vimp_tick_hz). Clients send 20 a second.
          --bind 0.0.0.0:{DEFAULT_PORT} accepts players from other PCs (open the UDP port in the firewall).
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
@@ -49,6 +51,7 @@ fn config() -> (String, Config, Opts) {
     let mut bind: Option<String> = None;
     let mut c = Config::default();
     let (mut name, mut max, mut spawn, mut password) = (None, None, None, None);
+    let (mut range, mut hz): (Option<f32>, Option<u16>) = (None, None);
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut v = || a.next().unwrap_or_else(|| usage());
@@ -57,10 +60,8 @@ fn config() -> (String, Config, Opts) {
             "--cfg" => o.cfg_path = Some(v()),
             "--resources" => o.resources = Some(v()),
             "--max" => max = Some(v().parse().unwrap_or_else(|_| usage())),
-            "--range" => {
-                c.range_in = v().parse().unwrap_or_else(|_| usage());
-                c.range_out = c.range_in + 50.0;
-            }
+            "--range" => range = Some(v().parse().unwrap_or_else(|_| usage())),
+            "--hz" => hz = Some(v().parse().unwrap_or_else(|_| usage())),
             "--name" => name = Some(v()),
             "--password" => password = Some(v()),
             "--spawn" => spawn = Some(parse_spawn(&v()).unwrap_or_else(|| usage())),
@@ -89,6 +90,20 @@ fn config() -> (String, Config, Opts) {
                         None => log(&format!("server.cfg: vimp_spawn {s} is not x,y,z[,heading]")),
                     }
                 }
+                if let Some(r) = cfg.var("vimp_range").filter(|s| !s.trim().is_empty()) {
+                    match r.trim().parse::<f32>() {
+                        Ok(r) if range.is_none() => range = Some(r),
+                        Ok(_) => {}
+                        Err(_) => log(&format!("server.cfg: vimp_range {r} is not a number of metres")),
+                    }
+                }
+                if let Some(h) = cfg.var("vimp_tick_hz").filter(|s| !s.trim().is_empty()) {
+                    match h.trim().parse::<u16>() {
+                        Ok(h) if hz.is_none() => hz = Some(h),
+                        Ok(_) => {}
+                        Err(_) => log(&format!("server.cfg: vimp_tick_hz {h} is not a whole number")),
+                    }
+                }
                 if bind.is_none() {
                     // FXServer's endpoint_add_udp "0.0.0.0:30120": the UDP one is ours; TCP is the same port.
                     bind = cfg.endpoints.first().cloned();
@@ -112,6 +127,16 @@ fn config() -> (String, Config, Opts) {
     }
     if let Some(p) = password {
         c.password = Some(p).filter(|p| !p.is_empty());
+    }
+    if let Some(r) = range {
+        if c.set_range(r) != r {
+            log(&format!("range {r} m is outside {MIN_RANGE} to {MAX_RANGE}: using {} m", c.range_in));
+        }
+    }
+    if let Some(h) = hz {
+        if c.set_tick_hz(h) != h {
+            log(&format!("tick rate {h} Hz is outside {MIN_TICK_HZ} to {MAX_TICK_HZ}: using {} Hz", c.tick_hz));
+        }
     }
     (bind.unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}")), c, o)
 }
@@ -236,9 +261,10 @@ fn main() {
     });
     sock.set_read_timeout(Some(Duration::from_millis(5))).expect("read timeout");
     log(&format!(
-        "VI:MP server \"{}\" v{} on {bind} (protocol {VERSION}, {TICK_HZ} Hz, range {} m, max {}{})",
+        "VI:MP server \"{}\" v{} on {bind} (protocol {VERSION}, {} Hz, range {} m, max {}{})",
         cfg.name,
         env!("CARGO_PKG_VERSION"),
+        cfg.tick_hz,
         cfg.range_in,
         cfg.max,
         if cfg.password.is_some() { ", password" } else { "" }
@@ -246,6 +272,7 @@ fn main() {
     let start = Instant::now();
     let ms = || start.elapsed().as_millis() as u64;
     let cfg_max = cfg.max;
+    let tick_hz = cfg.tick_hz;
     let mut core = Core::new(cfg);
     let max = cfg_max;
     let mut public: Vec<(String, String)> = Vec::new();
@@ -266,7 +293,7 @@ fn main() {
             let _ = con_tx.send(std::mem::take(&mut line));
         }
     });
-    let period = Duration::from_millis(1000 / TICK_HZ as u64);
+    let period = Duration::from_micros(1_000_000 / tick_hz.max(1) as u64);
     let mut next_tick = Instant::now() + period;
     let mut next_stats = Instant::now() + STATS_EVERY;
     let (mut pkts_in, mut pkts_out, mut bytes_out) = (0u64, 0u64, 0u64);

@@ -143,6 +143,24 @@ fn a_password_server_lets_in_only_who_knows_it() {
 }
 
 #[test]
+fn tick_rate_and_range_stay_within_limits_and_welcome_says_the_rate() {
+    let mut c = Config::default();
+    assert_eq!((c.tick_hz, c.range_in, c.range_out), (20, 300.0, 350.0));
+    assert_eq!(c.set_tick_hz(5), vimp_proto::MIN_TICK_HZ);
+    assert_eq!(c.set_tick_hz(120), vimp_proto::MAX_TICK_HZ);
+    assert_eq!(c.set_range(20.0), vimp_proto::MIN_RANGE);
+    assert_eq!(c.set_range(600.0), 600.0);
+    assert_eq!(c.range_out, 650.0);
+    c.set_tick_hz(30);
+    let mut core = Core::new(c);
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    match Msg::decode(&core.take_out()[0].1) {
+        Some(Msg::Welcome { tick_hz, .. }) => assert_eq!(tick_hz, 30),
+        m => panic!("{m:?}"),
+    }
+}
+
+#[test]
 fn the_shared_clock_is_known_within_a_few_ms() {
     let mut w = World::new(Conditions::bad(0.10), 3);
     let a = w.add("Ana");

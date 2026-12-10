@@ -3,7 +3,7 @@
 //!
 //! It knows the entities (players and what they claim), keeps the latest pose and the latest
 //! version of every node of each, and gives each player what is in range: SNAPSHOTs of poses
-//! 20 times a second, and, reliably, the entities coming into range with all their nodes, the
+//! tick_hz times a second (20 by default), and, reliably, the entities coming into range with all their nodes, the
 //! nodes that change and the events that happen. It simulates nothing.
 
 pub mod ace;
@@ -18,11 +18,11 @@ use std::net::SocketAddr;
 
 use vimp_proto::blob;
 use vimp_proto::{
-    newer16, read_info_request, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, ENTITY_PLAYER, NODE_IDENTITY,
-    VERSION, VF_PROXIMITY,
+    newer16, read_info_request, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE, DEFAULT_TICK_HZ,
+    ENTITY_PLAYER, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY, RANGE_HYSTERESIS, VERSION, VF_PROXIMITY,
 };
 
-pub const TICK_HZ: u16 = 20;
+pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
 /// Long enough for a game that stalls while it loads or makes a ped (the client pings from its own thread).
 pub const TIMEOUT_MS: u64 = 20_000;
 /// Entries per snapshot datagram (43 bytes each: under 1200 bytes).
@@ -40,6 +40,9 @@ pub const MAX_VOICE_PER_S: u32 = 75;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub max: usize,
+    /// Ticks (snapshots) per second, MIN_TICK_HZ to MAX_TICK_HZ (`Config::set_tick_hz`).
+    pub tick_hz: u16,
+    /// Seen within range_in metres, until beyond range_out (`Config::set_range`).
     pub range_in: f32,
     pub range_out: f32,
     /// The name the server list shows.
@@ -52,11 +55,33 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { max: 32, range_in: 300.0, range_out: 350.0, name: "VI:MP".into(), spawn: None, password: None }
+        Config {
+            max: 32,
+            tick_hz: DEFAULT_TICK_HZ,
+            range_in: DEFAULT_RANGE,
+            range_out: DEFAULT_RANGE + RANGE_HYSTERESIS,
+            name: "VI:MP".into(),
+            spawn: None,
+            password: None,
+        }
     }
 }
 
 impl Config {
+    /// Sets the tick rate within MIN_TICK_HZ..=MAX_TICK_HZ; returns what it set.
+    pub fn set_tick_hz(&mut self, hz: u16) -> u16 {
+        self.tick_hz = hz.clamp(MIN_TICK_HZ, MAX_TICK_HZ);
+        self.tick_hz
+    }
+
+    /// Sets the range within MIN_RANGE..=MAX_RANGE (and the leaving range above it); returns what it set.
+    pub fn set_range(&mut self, metres: f32) -> f32 {
+        let r = if metres.is_finite() { metres.clamp(MIN_RANGE, MAX_RANGE) } else { DEFAULT_RANGE };
+        self.range_in = r;
+        self.range_out = r + RANGE_HYSTERESIS;
+        r
+    }
+
     fn locked(&self) -> bool {
         self.password.as_deref().is_some_and(|p| !p.is_empty())
     }
@@ -295,7 +320,7 @@ impl Core {
             }
             // Our welcome was lost: say it again.
             (Msg::Hello { .. }, Some(id)) => {
-                self.send(from, &Msg::Welcome { id, tick_hz: TICK_HZ, server_ms: now })
+                self.send(from, &Msg::Welcome { id, tick_hz: self.cfg.tick_hz, server_ms: now })
             }
             (Msg::Ping { t }, _) => self.send(from, &Msg::Pong { t, server_ms: now }),
             (Msg::Move { net, seq, t, pose }, Some(id)) => {
@@ -416,7 +441,7 @@ impl Core {
         self.say(&format!("{name} joined"));
         self.script_in.push(ScriptIn::Joined { id, name });
         self.by_addr.insert(from, id);
-        self.send(from, &Msg::Welcome { id, tick_hz: TICK_HZ, server_ms: now });
+        self.send(from, &Msg::Welcome { id, tick_hz: self.cfg.tick_hz, server_ms: now });
     }
 
     /// Something to every player who sees entity `net`, but its owner.
@@ -562,7 +587,7 @@ impl Core {
         }
     }
 
-    /// One tick (20 Hz): timeouts, who sees what, snapshots, reliable items due, acks.
+    /// One tick (`Config::tick_hz`, 20 a second by default): timeouts, who sees what, snapshots, reliable items due, acks.
     pub fn step(&mut self, now: u64) {
         self.now = now;
         self.tick = self.tick.wrapping_add(1);

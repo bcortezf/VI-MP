@@ -27,6 +27,18 @@ use std::collections::BTreeMap;
 pub const MAGIC: [u8; 2] = *b"VM";
 pub const VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 7788;
+/// The server's tick rate: snapshots of poses per second. WELCOME tells the client; the client sends its
+/// own pose 20 times a second whatever this is, so above 20 a snapshot often repeats the last one.
+pub const DEFAULT_TICK_HZ: u16 = 20;
+/// Below 10 Hz the gap between snapshots (100 ms) nears the client's interpolation delay (delay_ms, 120).
+pub const MIN_TICK_HZ: u16 = 10;
+pub const MAX_TICK_HZ: u16 = 30;
+/// How far (metres) a player sees others: entities come into range within it and leave beyond it plus
+/// RANGE_HYSTERESIS, so one on the edge does not blink in and out.
+pub const DEFAULT_RANGE: f32 = 300.0;
+pub const MIN_RANGE: f32 = 50.0;
+pub const MAX_RANGE: f32 = 1000.0;
+pub const RANGE_HYSTERESIS: f32 = 50.0;
 pub const MAX_NAME: usize = 32;
 /// The most bytes of data in one node or event.
 pub const MAX_DATA: usize = 200;
