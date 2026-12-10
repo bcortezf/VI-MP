@@ -2495,6 +2495,10 @@ bool carCommand(const std::string& line) {
     return true;
 }
 
+// spawnVehicle waits frames (2.8 and 5.5 s in game, 2026-12-10): it runs on a script fiber of its own (carWorker),
+// so our pass (poses, the interface) goes on meanwhile. tick() only says which ped asked.
+Ped g_carMe;
+
 void carStep(Ped me) {
     if (!g_carAsk) return;
     uint64_t model = g_carAsk;
@@ -2521,6 +2525,13 @@ void carStep(Ped me) {
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
     vh::invoke<void>(0x61E3F9C208A4F29Dull, me, v, -1);  // SET_PED_INTO_VEHICLE, driver
     logf("car command: 0x%016llX made in %llu ms, we drive it", (unsigned long long)model, (unsigned long long)(nowMs() - t0));
+}
+
+void carWorker() {
+    while (true) {
+        if (g_carAsk && g_carMe.valid()) carStep(g_carMe);
+        WAIT(0);
+    }
 }
 
 // ---- ents: what this game makes of the others' entities ---------------------------------------------------
@@ -3813,7 +3824,7 @@ void tickBody() {
     freeroam::step(me, now);
     phone::step(me, now);
     population::step(me, now);
-    carStep(me);
+    g_carMe = me;  // carWorker makes the car
     scripts::tick();
     voiceFrame(me, now, gameInFront());
 
@@ -4019,6 +4030,7 @@ void scriptMain() {
             sendMsg(w);
         }
     }).detach();
+    scriptRegister(g_self, carWorker);  // /car on a fiber of its own
     while (true) {
         tick();
         WAIT(0);
