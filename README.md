@@ -43,6 +43,10 @@ tools\install.cmd C:\larp C:\vicehook
 `install.cmd` copies `ViceHook.dll`, `vimp.asi` and `vimp.ini` into `<larp>\mods\`. To take VI:MP out, delete
 those three files.
 
+`vimp.exe` does this by itself: when its window opens, and again before Connect, it puts `ViceHook.dll` and
+`vimp.asi` (the ones beside it) into `<larp>\mods\` if they are missing or another version. If it cannot (the files
+are not beside it, or an open game holds an older copy), it says why before the game starts.
+
 ## The window
 
 Open `target\release\vimp.exe` (double click, or `vimp window` from a terminal). It lists your saved servers, the

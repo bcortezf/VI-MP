@@ -190,28 +190,108 @@ fn copy_if_changed(from: &Path, to: &Path) -> Result<Copied, String> {
     }
 }
 
-/// Copies the client into larp\mods. Ok(notes) says what happened to each file.
-fn install(ctx: &Ctx, larp: &Path) -> Result<Vec<String>, String> {
-    let asi = ctx.asi().ok_or("vimp.asi not found (build it with tools\\build.cmd, or set `vimp config asi <file>`)")?;
-    let vh = ctx.vicehook().ok_or("ViceHook.dll not found (set `vimp config vicehook <file>`)")?;
+/// One file of the client and what install() did with it.
+#[derive(PartialEq, Debug)]
+enum Part {
+    /// The one in larp\mods is the same as ours.
+    Same,
+    /// It was missing or another version: ours is there now.
+    Copied,
+    /// It is another version, but a running game holds it: the old one stays.
+    InUse,
+    /// We have none to copy; the one already in larp\mods stays.
+    Kept,
+}
+
+/// The client files: ViceHook.dll first (vimp.asi needs it), then vimp.asi.
+fn client_files(ctx: &Ctx) -> [(&'static str, Option<PathBuf>); 2] {
+    [("ViceHook.dll", ctx.vicehook()), ("vimp.asi", ctx.asi())]
+}
+
+/// What the client in larp\mods looks like, without changing anything: one word per file for people
+/// (`ready`, `missing`, `other version`, `installed`), and whether Connect can fix what is wrong.
+fn client_state(ctx: &Ctx, larp: &Path) -> Vec<(&'static str, &'static str, bool)> {
+    client_files(ctx)
+        .into_iter()
+        .map(|(name, src)| {
+            let dst = larp.join("mods").join(name);
+            match (src, dst.is_file()) {
+                (Some(s), true) if same_file(&s, &dst) => (name, "ready", true),
+                (Some(_), true) => (name, "other version", true),
+                (Some(_), false) => (name, "missing", true),
+                (None, true) => (name, "installed", true),
+                (None, false) => (name, "missing", false),
+            }
+        })
+        .collect()
+}
+
+fn missing_source(name: &str) -> String {
+    match name {
+        "ViceHook.dll" => "ViceHook.dll is missing: VI:MP brings it beside vimp.exe (it is in the zip). Put it back \
+                           there, or point `vimp config vicehook <file>` at one"
+            .into(),
+        _ => "vimp.asi is missing: VI:MP brings it beside vimp.exe (it is in the zip). Put it back there, or point \
+              `vimp config asi <file>` at one"
+            .into(),
+    }
+}
+
+/// Puts ViceHook.dll and vimp.asi into larp\mods when they are missing or another version (and vimp.ini once).
+/// With `strict` (before starting the game), a running game that holds an old copy is an error: the new game
+/// would load the old one.
+fn install_parts(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<(&'static str, Part)>, String> {
     let mods = larp.join("mods");
     std::fs::create_dir_all(&mods).map_err(|e| format!("cannot make {}: {e}", mods.display()))?;
-    let mut notes = Vec::new();
-    for (from, name) in [(&vh, "ViceHook.dll"), (&asi, "vimp.asi")] {
-        notes.push(match copy_if_changed(from, &mods.join(name))? {
-            Copied::Same => format!("{name}: up to date"),
-            Copied::Copied => format!("{name}: copied from {}", from.display()),
-            Copied::InUse => format!("{name}: a running game holds it; the installed one stays"),
-        });
+    let mut parts = Vec::new();
+    for (name, src) in client_files(ctx) {
+        let dst = mods.join(name);
+        let part = match src {
+            Some(src) => match copy_if_changed(&src, &dst) {
+                Ok(Copied::Same) => Part::Same,
+                Ok(Copied::Copied) => Part::Copied,
+                Ok(Copied::InUse) => Part::InUse,
+                Err(_) if !dst.exists() || std::fs::metadata(&dst).is_ok_and(|m| m.permissions().readonly()) => {
+                    return Err(format!(
+                        "cannot put {name} in {}: Windows refused (a read-only file or a protected folder?). Copy it \
+                         there yourself from {}",
+                        mods.display(),
+                        src.display()
+                    ))
+                }
+                Err(e) => return Err(e),
+            },
+            None if dst.is_file() => Part::Kept,
+            None => return Err(missing_source(name)),
+        };
+        if strict && part == Part::InUse {
+            return Err(format!(
+                "a game that is still open holds an older {name} in {}: close it, then connect again",
+                mods.display()
+            ));
+        }
+        parts.push((name, part));
     }
     let ini = mods.join("vimp.ini");
     if !ini.exists() {
         if let Some(ex) = ctx.ini_example() {
             std::fs::copy(&ex, &ini).map_err(|e| format!("cannot copy vimp.ini: {e}"))?;
-            notes.push("vimp.ini: made from vimp.ini.example".into());
         }
     }
-    Ok(notes)
+    Ok(parts)
+}
+
+/// install_parts() as lines for people.
+fn install(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<String>, String> {
+    Ok(install_parts(ctx, larp, strict)?
+        .into_iter()
+        .map(|(name, part)| match part {
+            Part::Same => format!("{name}: up to date"),
+            Part::Copied => format!("{name}: installed"),
+            Part::InUse => format!("{name}: a running game holds it; the installed one stays"),
+            Part::Kept => format!("{name}: none beside vimp.exe; the one in mods stays"),
+        })
+        .collect())
 }
 
 fn cmd_install(ctx: &Ctx, a: &mut Args) -> ExitCode {
@@ -220,7 +300,7 @@ fn cmd_install(ctx: &Ctx, a: &mut Args) -> ExitCode {
         Err(e) => return fail(e),
     };
     a.done();
-    match install(ctx, &larp) {
+    match install(ctx, &larp, false) {
         Ok(notes) => {
             println!("VI:MP in {}", larp.join("mods").display());
             notes.iter().for_each(|n| println!("  {n}"));
@@ -638,7 +718,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !no_install {
-        match install(ctx, &larp) {
+        match install(ctx, &larp, true) {
             Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
             Err(e) => return fail(e),
         }
@@ -934,6 +1014,41 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_puts_vicehook_in_when_missing_or_different() {
+        let root = std::env::temp_dir().join(format!("vimp-install-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, larp) = (root.join("src"), root.join("larp"));
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"").unwrap();
+        std::fs::write(src.join("ViceHook.dll"), b"vicehook 2").unwrap();
+        std::fs::write(src.join("vimp.asi"), b"vimp").unwrap();
+        let cfg = format!("[vimp]\nvicehook={}\nasi={}\n", src.join("ViceHook.dll").display(), src.join("vimp.asi").display());
+        let ctx = Ctx { cfg: Ini::parse(&cfg), cfg_path: PathBuf::new() };
+        let mods = larp.join("mods");
+
+        assert_eq!(client_state(&ctx, &larp)[0], ("ViceHook.dll", "missing", true));
+        let parts = install_parts(&ctx, &larp, true).unwrap();
+        assert_eq!(parts, vec![("ViceHook.dll", Part::Copied), ("vimp.asi", Part::Copied)]);
+        assert_eq!(std::fs::read(mods.join("ViceHook.dll")).unwrap(), b"vicehook 2");
+        assert_eq!(install_parts(&ctx, &larp, true).unwrap()[0], ("ViceHook.dll", Part::Same));
+
+        // Another version in mods: replaced.
+        std::fs::write(mods.join("ViceHook.dll"), b"vicehook 1").unwrap();
+        assert_eq!(client_state(&ctx, &larp)[0], ("ViceHook.dll", "other version", true));
+        assert_eq!(install_parts(&ctx, &larp, true).unwrap()[0], ("ViceHook.dll", Part::Copied));
+        assert_eq!(client_state(&ctx, &larp)[0], ("ViceHook.dll", "ready", true));
+
+        // None beside vimp.exe: the installed one stays; with none at all, a clear error.
+        std::fs::remove_file(src.join("ViceHook.dll")).unwrap();
+        assert_eq!(install_parts(&ctx, &larp, true).unwrap()[0], ("ViceHook.dll", Part::Kept));
+        std::fs::remove_file(mods.join("ViceHook.dll")).unwrap();
+        assert_eq!(client_state(&ctx, &larp)[0], ("ViceHook.dll", "missing", false));
+        assert!(install_parts(&ctx, &larp, true).unwrap_err().starts_with("ViceHook.dll is missing"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn args(s: &str) -> Args {
         Args(s.split_whitespace().map(str::to_string).collect())

@@ -262,7 +262,7 @@
     $('#av').textContent = (i.profile || '?').trim().charAt(0).toUpperCase();
     $('#footer').innerHTML = `
       <span><i class="p" style="${i.game ? '' : 'background:var(--danger)'}"></i>${i.game ? `Game found · <b>${esc(i.game)}</b>` : 'Game not found: pick the larp folder in Settings'}</span>
-      ${i.client ? `<span>Client <b>${esc(i.client)}</b></span>` : ''}${i.vicehook ? `<span>ViceHook <b>${esc(i.vicehook)}</b></span>` : ''}
+      ${i.client ? `<span>Client <b>${esc(i.client)}</b></span>` : ''}${i.vicehook ? `<span ${/^missing:/.test(i.vicehook) ? 'style="color:var(--danger)"' : ''}>ViceHook <b>${esc(i.vicehook)}</b></span>` : ''}
       <span class="end">Fan project, not affiliated with Rockstar Games or Take-Two</span>`;
   }
 

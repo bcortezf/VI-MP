@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::WindowBuilder;
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+use tao::window::{Icon, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Request, Response};
 use wry::{WebContext, WebViewBuilder};
 
@@ -233,8 +234,23 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
         },
         Err(_) => None,
     };
-    let client = ctx.asi().map(|_| "vimp.asi found".to_string());
-    let vicehook = ctx.vicehook().map(|_| "found".to_string());
+    // The client in larp\mods, as Connect will find it.
+    let (client, vicehook) = match ctx.larp(None) {
+        Ok(larp) => {
+            let st = crate::client_state(ctx, &larp);
+            let word = |i: usize| -> String {
+                let (_, w, fixable) = st[i];
+                match (w, fixable) {
+                    ("other version", _) => "other version, updates on Connect".into(),
+                    ("missing", true) => "missing, installs on Connect".into(),
+                    ("missing", false) => "missing: not beside vimp.exe".into(),
+                    (w, _) => w.into(),
+                }
+            };
+            (Some(format!("vimp.asi {}", word(1))), Some(word(0)))
+        }
+        Err(_) => (None, None),
+    };
     let opt = |o: Option<String>| o.map(|s| jstr(&s)).unwrap_or_else(|| "null".into());
     format!(
         "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"host\":{},\"hosting\":{hosting},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
@@ -583,6 +599,26 @@ impl Host {
         }
     }
 
+    /// On opening: ViceHook.dll and vimp.asi go into larp\mods if they are missing or another version, so
+    /// Connect finds them ready. Says so when it copied something or cannot.
+    fn check_client(&self) {
+        let ctx = Ctx::load();
+        let Ok(larp) = ctx.larp(None) else { return };
+        match crate::install_parts(&ctx, &larp, false) {
+            Ok(parts) => {
+                let copied: Vec<&str> = parts.iter().filter(|(_, p)| *p == crate::Part::Copied).map(|(n, _)| *n).collect();
+                let held: Vec<&str> = parts.iter().filter(|(_, p)| *p == crate::Part::InUse).map(|(n, _)| *n).collect();
+                if !copied.is_empty() {
+                    self.notice("ok", &format!("Installed {} in {}.", copied.join(" and "), larp.join("mods").display()));
+                }
+                if !held.is_empty() {
+                    self.notice("bad", &format!("An open game holds an older {}. Close it before you connect; VI:MP updates it then.", held.join(" and ")));
+                }
+            }
+            Err(e) => self.notice("bad", &e),
+        }
+    }
+
     /// `vimp play <addr> --name <profile>`: our own CLI, so the window and the command line start the game
     /// the same way. It returns once the game is on its way.
     fn play(self: &Arc<Self>, addr: String, password: Option<String>) {
@@ -875,6 +911,8 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         .with_decorations(false)
         .with_inner_size(LogicalSize::new(1440.0, 860.0))
         .with_min_inner_size(LogicalSize::new(1100.0, 640.0))
+        .with_window_icon(Icon::from_resource(1, None).ok())
+        .with_taskbar_icon(Icon::from_resource(1, None).ok())
         .build(&event_loop)
         .map_err(|e| format!("cannot open the window: {e}"))?;
 
@@ -886,12 +924,17 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         let host = host.clone();
         // VIMP_UI_EVAL: a script run once after the first list, to drive the page in tests.
         let mut test = std::env::var("VIMP_UI_EVAL").ok();
+        let mut checked = false;
         std::thread::spawn(move || loop {
             match wake.recv_timeout(Duration::from_secs(4)) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             while wake.try_recv().is_ok() {}
+            if !checked {
+                checked = true;
+                host.check_client();
+            }
             let state = state_json(&Ctx::load(), &host.hosting_json());
             host.eval(format!("window.vimp&&window.vimp.state({state})"));
             if let Some(js) = test.take() {
