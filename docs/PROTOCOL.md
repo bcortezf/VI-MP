@@ -93,6 +93,10 @@ blob, takes part; an older client or server ignores the blob and everything stay
   sees the vehicle), or to the asker alone 1 taken (by player), 2 too far (over 12 m), 3 no such vehicle.
   A seat asked for is held 10 s for the player's VEHICLE node to say they sit there; the VEHICLE node
   also fills and frees seats. Asking for the wheel of a vehicle with no driver hands it over.
+- Joining again (a new session, a new id): the game's client asks for each of its vehicles back under its
+  old entity (the wheel, when the server keeps it; it is the same car: same model, within 25 m) and claims
+  one anew only if that entity does not come back within 4 s (an older server) or is refused. If someone
+  else drives it by then, it is theirs: the car in our game becomes their copy and we get out of it.
 
 Blobs (`proto/src/blob.rs`) carry what does not fit in one item: resource files and script events.
 The lane is in order, so the receiver appends pieces until one has `more` 0. Strings inside a blob are a
@@ -133,6 +137,7 @@ say <text> typed into the server's console sends one.
   repeats another number (one for an earlier start, late). An older client sends none and is answered as
   before; an older server reads the key and the password where they always were and nothing after them (a
   client with no password then hears "wrong password" from an older locked server, not "needs a password").
+  A HELLO with the same install key and name from another address drops the old session too.
 - The server never simulates anything. It keeps the latest pose and the newest nodes of each entity,
   and forwards events.
 

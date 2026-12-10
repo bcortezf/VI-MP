@@ -712,6 +712,47 @@ struct SeatAsk {
     uint64_t refusedAt = 0;
 } g_seatAsk;
 uint16_t g_nextLocal = 1;
+// Our vehicles of the session before (we joined again: a new id). The server may still hold each under its old
+// entity (kept, or handed to someone near). We ask for it back before claiming our car anew, or everyone would see
+// two: old entity -> our local number, and when we started waiting (after RECLAIM_MS a CLAIM, as before).
+uint32_t renderTime(const Remote& rm, uint64_t now);
+bool poseAt(const Remote& rm, uint32_t t, Pose& out);
+
+struct Reclaim {
+    uint16_t local = 0;
+    uint64_t since = 0;
+};
+std::map<uint16_t, Reclaim> g_reclaim;
+constexpr uint64_t RECLAIM_MS = 4000;
+
+void claimAnew(uint16_t local) {
+    Item c;
+    c.kind = ITEM_CLAIM;
+    c.local = local;
+    c.entityKind = ENTITY_VEHICLE;
+    g_relSend.push(c);
+}
+
+void askWheel(uint16_t net) {
+    std::vector<uint8_t> body{static_cast<uint8_t>(net & 0xFF), static_cast<uint8_t>(net >> 8), static_cast<uint8_t>(-1), 1};
+    sendBlob(12, body);  // KIND_SEAT_REQUEST: the wheel, taking the car
+}
+
+// Entities that never came back (an older server, or it was removed): claimed anew.
+void reclaimStep(uint64_t now) {
+    for (auto it = g_reclaim.begin(); it != g_reclaim.end();) {
+        if (now - it->second.since < RECLAIM_MS) {
+            ++it;
+            continue;
+        }
+        if (g_myVehicles.count(it->second.local)) {
+            logf("our vehicle %u: entity %u did not come back in %llu ms: claimed anew", it->second.local, it->first,
+                 (unsigned long long)RECLAIM_MS);
+            claimAnew(it->second.local);
+        }
+        it = g_reclaim.erase(it);
+    }
+}
 
 const char* ownerReason(uint8_t r) {
     switch (r) {
@@ -744,6 +785,49 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
     if (changed || reason)
         logf("owner: vehicle %u -> %s (epoch %u: %s)", net, owner ? ("#" + std::to_string(owner)).c_str() : "the server", epoch,
              ownerReason(reason));
+    if (auto rc = g_reclaim.find(net); rc != g_reclaim.end()) {
+        uint16_t local = rc->second.local;
+        g_reclaim.erase(rc);
+        auto mvit = g_myVehicles.find(local);
+        if (mvit != g_myVehicles.end() && ENTITY::DOES_ENTITY_EXIST(mvit->second.veh)) {
+            MyVehicle& mv = mvit->second;
+            // The same car: its model, and where the server has it (near ours), when we know them.
+            auto f = g_remotes.find(net);
+            const char* notOurs = nullptr;
+            if (f != g_remotes.end() && f->second.haveInfo && f->second.model && f->second.model != mv.model) notOurs = "another model";
+            Pose p;
+            if (!notOurs && f != g_remotes.end() && poseAt(f->second, renderTime(f->second, now), p)) {
+                Vector3 c = ENTITY::GET_ENTITY_COORDS(mv.veh, FALSE);
+                float dx = c.x - p.pos[0], dy = c.y - p.pos[1], dz = c.z - p.pos[2];
+                if (dx * dx + dy * dy + dz * dz > 25.f * 25.f) notOurs = "more than 25 m from ours";
+            }
+            if (notOurs) {
+                logf("our vehicle %u: entity %u is not it (%s): claimed anew", local, net, notOurs);
+                claimAnew(local);
+            } else {
+                if (f != g_remotes.end()) {  // its copy, if one was made (spotTaken should have stopped it)
+                    if (f->second.spawned && f->second.ped != mv.veh) deletePed(f->second);
+                    g_remotes.erase(f);
+                }
+                mv.net = net;
+                mv.modelSent = true;  // the server has its model
+                mv.epoch = epoch;
+                if (owner == static_cast<uint16_t>(g_myId)) {
+                    logf("our vehicle %u is entity %u again (ours, epoch %u)", local, net, epoch);
+                } else if (owner == 0) {
+                    logf("our vehicle %u is entity %u again: the server keeps it, we ask for the wheel", local, net);
+                    askWheel(net);
+                    return;  // ours once the server says so (OWNER to us); until then our poses of it are dropped
+                } else {
+                    // Someone took it while we were away: it is theirs, we do not take it back. Our car becomes
+                    // their copy (below) and we get out of it: one car for everyone, the one the server says.
+                    logf("our vehicle %u was entity %u, which #%u drives now: it is theirs, we get out", local, net, owner);
+                    Ped me = PLAYER::PLAYER_PED_ID();
+                    if (PED::IS_PED_IN_VEHICLE(me, mv.veh, FALSE, FALSE, FALSE)) vh::invoke<void>(0xC090DDB8AFB2AB20ull, me, 0, 0);  // TASK_LEAVE_ANY_VEHICLE
+                }
+            }
+        }
+    }
     MyVehicle* mine = nullptr;
     uint16_t mineLocal = 0;
     for (auto& [l, mv] : g_myVehicles)
@@ -807,6 +891,15 @@ void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t
             g_seatAsk.refused = true;
             g_seatAsk.refusedAt = now;
         }
+        if (seat == -1)
+            for (auto& [l, mv] : g_myVehicles)
+                if (mv.net == net && g_vehInfo[net].owner != static_cast<uint16_t>(g_myId)) {
+                    // Our car of the session before, which we asked back: refused (too far, or someone sits there).
+                    logf("our vehicle %u: entity %u refused us: claimed anew", l, net);
+                    mv.net = 0;
+                    mv.modelSent = false;
+                    claimAnew(l);
+                }
         char b[96];
         snprintf(b, sizeof b, "that seat is %s", why);
         kit::chatLine("seat", b, kit::kSun);
@@ -1136,14 +1229,17 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_sentVeh = -1;
             g_sentWeapon = ~0ull;
             g_sentHealth = INT32_MIN;
-            for (auto& [local, mv] : g_myVehicles) {  // and ask again for ids for our vehicles
+            g_reclaim.clear();
+            for (auto& [local, mv] : g_myVehicles) {  // and our vehicles: back under their old entity, else anew
+                uint16_t was = mv.net;
                 mv.net = 0;
                 mv.modelSent = false;
-                Item c;
-                c.kind = ITEM_CLAIM;
-                c.local = local;
-                c.entityKind = ENTITY_VEHICLE;
-                g_relSend.push(c);
+                if (was && was < 0xFF00) {
+                    g_reclaim[was] = Reclaim{local, now};
+                    logf("our vehicle %u was entity %u: asking for it back before claiming it anew", local, was);
+                    continue;
+                }
+                claimAnew(local);
             }
             logf("welcome: we are player %u", id);
         }
@@ -3026,6 +3122,7 @@ void sendStage2(Ped me, uint64_t now) {
         }
     }
 
+    reclaimStep(now);
     // Our vehicles: their pose while near us; forgotten when gone or left 30 s behind.
     Vector3 mine = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     for (auto it = g_myVehicles.begin(); it != g_myVehicles.end();) {

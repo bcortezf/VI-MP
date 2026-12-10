@@ -900,6 +900,82 @@ mod handover {
         }
     }
 
+    /// VI:MP starts over in the same game (same address, a new session) while its car is out there. It asks for
+    /// its old entity back (as the game's client does: the wheel, when the server keeps it) instead of claiming
+    /// its car anew: everyone sees one car, its owner the new session, epoch up. If someone took the car
+    /// meanwhile, it stays theirs: the one coming back claims nothing.
+    #[test]
+    fn starting_over_in_the_same_game_takes_the_old_car_back_unless_someone_took_it() {
+        for (seed, loss, bx, b_takes) in [(31, 0.0, 200.0f32, false), (32, 0.10, 200.0, false), (33, 0.0, 4.0, true), (34, 0.10, 4.0, true)] {
+            let mut w = World::new(Conditions::bad(loss), seed);
+            let a = w.add("Ana");
+            let b = w.add("Bea");
+            w.cl[a].hello_vehicles();
+            w.cl[b].hello_vehicles();
+            w.cl[a].claim(1, ENTITY_VEHICLE);
+            w.run(2000, |w| {
+                w.walk(a, at(0.0));
+                w.walk(b, at(bx));
+            });
+            let car = w.cl[a].mine[&1];
+            let (ida, idb) = (w.id(a), w.id(b));
+            w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(car, -1));
+            w.run(1500, |w| tick(w, &[a, b], &[0.0, bx], car, 1.0, &[]));
+            assert_eq!(w.core.vehicle_owner(car), Some((ida, 0)), "seed {seed}");
+
+            // Starts over: same address, fresh lanes, no id. The game's car is still there (at x 1).
+            w.cl[a] = Client::new("Ana");
+            for _ in 0..3000 {
+                if w.cl[a].id.is_some() {
+                    break;
+                }
+                w.frame();
+            }
+            let ida2 = w.id(a);
+            assert_ne!(ida2, ida, "seed {seed}");
+            w.cl[a].hello_vehicles();
+            let mut asked = false;
+            w.run(3000, |w| {
+                w.walk(a, at(0.0));
+                w.walk(b, at(bx));
+                if b_takes && w.now % 50 == 0 {
+                    if w.cl[b].driving.contains_key(&car) && !w.cl[b].seats.contains_key(&(car, -1)) {
+                        w.cl[b].request_seat(car, -1, true);
+                    }
+                    if w.cl[b].driving.contains_key(&car) {
+                        let l = w.local(b);
+                        w.cl[b].send_vehicle_move(car, at(4.0), l);
+                    }
+                }
+                // The game's client: its old entity, kept by the server, is asked back; someone else's is left.
+                if !asked && w.cl[a].owners.get(&car).is_some_and(|o| o.0 == 0) {
+                    w.cl[a].request_seat(car, -1, true);
+                    asked = true;
+                }
+                if w.now % 50 == 0 && w.cl[a].driving.contains_key(&car) {
+                    let l = w.local(a);
+                    w.cl[a].send_vehicle_move(car, at(1.0), l);
+                }
+            });
+            let ids: Vec<u16> = w.cl[b].remotes.keys().copied().collect();
+            if b_takes {
+                assert_eq!(w.core.vehicle_owner(car), Some((idb, 1)), "seed {seed}: B keeps it: {:?}", w.core.log);
+                assert!(!asked, "seed {seed}");
+                assert!(w.cl[a].remotes.contains_key(&car), "seed {seed}: A sees B's car");
+                assert_eq!(ids, vec![ida2], "seed {seed}: B sees A and drives the one car");
+            } else {
+                assert_eq!(w.core.vehicle_owner(car), Some((ida2, 2)), "seed {seed}: {:?}", w.core.log);
+                assert_eq!(w.cl[a].driving.get(&car), Some(&2));
+                let mut want = vec![ida2, car];
+                want.sort();
+                assert_eq!(ids, want, "seed {seed}: B sees A and one car");
+                let r = &w.cl[b].remotes[&car];
+                assert_eq!(r.timeline.at(r.timeline.last_t().unwrap()).unwrap().pos[0], 1.0, "seed {seed}");
+            }
+            assert!(w.cl[a].mine.is_empty(), "seed {seed}: nothing claimed anew");
+        }
+    }
+
     #[test]
     fn seats_are_given_once_and_only_near() {
         let xs = [0.0, 4.0, 6.0, 100.0];
