@@ -11,7 +11,7 @@ from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` genera
 
 | Area | Today | Verdict |
 |---|---|---|
-| Lua (server and client) | Runs pma-voice unchanged | Fully possible. FiveM's own syntax (`+=`, `?.`) and native vectors are missing |
+| Lua (server and client) | CfxLua, FiveM's own Lua: its syntax and native vectors. Runs pma-voice unchanged | Done. Matrices and the `glm` library are left out |
 | JavaScript | None | Possible, expensive. It blocks the most resources (oxmysql, txAdmin) |
 | C# | None | Possible in theory. Not for now |
 | Events | The basics | Fully possible. Missing: `playerConnecting` with deferrals, resource and game events |
@@ -50,7 +50,7 @@ copied.
 
 ### Lua
 
-**Exists.** Lua 5.4 on the server (mlua) and in `vimp.asi`, one state per resource, with the same prelude
+**Exists.** CfxLua (FiveM's Lua 5.4) on the server (mlua) and in `vimp.asi`, one state per resource, with the same prelude
 (`server/src/prelude.lua`). Threads (`CreateThread`, `Wait`, `SetTimeout`), basic promises, `Citizen.Await`,
 `Citizen.InvokeNative` with its result markers, `msgpack`, `json`, vectors as tables, `` `hash` `` literals and
 `debug`.
@@ -62,17 +62,23 @@ copied.
 - `source` as in FiveM: a number in network events, an empty string in local ones.
 - Errors shaped `SCRIPT ERROR: ...` with a traceback, which is what people look for in the console.
 
-**Possible, needs research.** FiveM does not use standard Lua but CfxLua, a variant with extra syntax: compound
-operators (`+=`, `-=`, `..=`), safe navigation (`a?.b`), unpacking with `in`, and vectors and quaternions as native
-types (`type(v) == 'vector3'`, `#v`, `v.xy`). Modern resources with `lua54 'yes'` (ox_lib, ox_inventory) use that
-syntax and do not compile in VI:MP today. Two paths:
+**Done: VI:MP's Lua is CfxLua.** FiveM does not use standard Lua but CfxLua, a variant with extra syntax: compound
+operators (`+=`, `-=`, `..=`), safe navigation (`a?.b`), unpacking with `in`, `/* */` comments, hashes between
+backticks, and vectors and quaternions as native types. Modern resources with `lua54 'yes'` (ox_lib, ox_inventory)
+use that syntax. Decided 2026-12-10; this is how it was done:
 
-1. Build VI:MP against CfxLua (`citizenfx/lua`, branch `luaglm-dev-cfx`, MIT like Lua). Exact compatibility. It
-   needs checking whether mlua accepts an external Lua and what it costs in `vimp.asi`.
-2. Keep standard Lua and rewrite the syntax before compiling, as is already done for hash literals. Cheap for `+=`,
-   fragile for `?.`, and vectors would stay tables.
+- `third_party/cfxlua`: branch `luaglm-548` of `citizenfx/lua`, commit 4b086dc, the one FiveM pins as a submodule.
+  MIT (Lua, LuaGLM and GLM). Built with the same options FiveM uses (`code/vendor/lua.lua`), minus the `glm` library
+  and the serialization ones.
+- Server: `third_party/mlua-sys` is mlua-sys 0.14.0 with two changes: it builds CfxLua instead of the Lua of
+  `lua-src`, and the type numbers are CfxLua's (the vector is type 4 and the others shift).
+- Client: `vimp.asi` links the same CfxLua (`client/CMakeLists.txt`).
 
-Path 1 is the recommended one.
+**Native vectors: done.** `vector2`, `vector3`, `vector4` and `quat` are CfxLua's own type, as in FiveM:
+`type(v) == 'vector3'`, `#v`, `v.xy`, arithmetic. They travel through events, state bags and exports (msgpack
+extensions 20 to 23), `json.encode` writes them as an `{x, y, z}` object, and the client's natives take and return
+them. mlua does not know the type, so the server asks the prelude for the numbers (`__vimp_vecparts`). Matrices and
+the `glm` library are left out.
 
 ### JavaScript
 
@@ -264,9 +270,8 @@ There are 388 that do not depend on GTA V, and VI:MP has 122. The missing ones f
   from `cfx-server-data`. Their licence has to be checked. Several resources require them as a dependency
   (`spawnmanager` above all), so VI:MP needs its own versions.
 
-**Open decision.** `GetGameName()` answers `fivem` and the `gamename` convar answers `gta5` in FiveM. Many
-resources check it. The proposal is to answer the same as FiveM by default and add our own function, `IsVimp()`,
-for those who want to tell the difference.
+**Decided (2026-12-10).** `GetGameName()` answers `fivem`, as in FiveM, so that resources that check it run
+unchanged. `IsVimp()` answers `true` for those who want to tell the difference.
 
 ## 7. NUI
 
@@ -388,10 +393,10 @@ serve server lists and bots. Real txAdmin is evaluated once JavaScript and NUI e
 ## 12. What does not apply: Cfx.re services
 
 - **Identifiers.** `license:`, `license2:`, `steam:`, `discord:`, `fivem:`, `xbl:` and `live:` are certified by the
-  Cfx.re platform. VI:MP does not have them. ESX and QBCore store everything by `license:`. **Open decision:** the
-  proposal is that the launcher generates a key per install and the server gives `license:<hash of the key>`. It
-  does not stop someone from making another identity, but it is stable and makes the frameworks work. A verified
-  identity (Discord or an account of our own) would be a separate service.
+  Cfx.re platform. VI:MP does not have them. ESX and QBCore store everything by `license:`. **Done:** `vimp.asi` makes a key
+  per install and the server gives `license:<hash of the key>` (see "What is implemented"). It does not stop
+  someone from making another identity, but it is stable and makes the frameworks work. A verified identity
+  (Discord or an account of our own) would be a separate service.
 - The server licence key, the public server list, `cfx.re/join`, Tebex and the commerce functions.
 - Game builds (`sv_enforceGameBuild`) and GTA V's DLCs.
 
@@ -404,6 +409,9 @@ serve server lists and bots. Real txAdmin is evaluated once JavaScript and NUI e
   raw state bags, `AddConvarChangeListener`, `GetRegisteredCommands`, `ClearTimeout`, identifiers by type, and the
   FiveM functions that do not apply (commerce, tokens) answering their neutral value.
 - `tools/compat_report.py` and `docs/FIVEM-NATIVES.md`: the coverage count.
+- `server/src/ident.rs`, `proto` and `client/vimp.cpp`: a per-install `license:` identifier. The key goes at the end
+  of HELLO, so an older server or client keeps working.
+- `third_party/cfxlua` and `third_party/mlua-sys`: the server's and the client's Lua is CfxLua, with native vectors.
 - `server/src/http.rs`: `/info.json`, `/players.json` and `/dynamic.json` in FXServer's format, on the TCP port
   with the same number as the game's UDP port. It only publishes variables set with `sets`; those from `set` are
   left out, because they may hold secrets. It does not reveal player addresses.
@@ -414,19 +422,26 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 ## Proposed order
 
 1. Manifest as real Lua, hot stop of resources, `@resource/file`.
-2. `playerConnecting` with deferrals, and the `license:` identifier.
+2. `playerConnecting` with deferrals (the `license:` identifier is done).
 3. The server's entity registry, network identifiers and routing buckets.
-4. CfxLua (syntax and native vectors), for ox_lib.
+4. CfxLua with native vectors: done.
 5. Native `oxmysql` and `PerformHttpRequest`.
 6. NUI with WebView2.
 7. Emulated natives in batches: entity creation, blips, text and markers, controls.
 8. JavaScript with Node. Then, txAdmin.
 
-## Open decisions
+## Decisions taken
 
-1. NUI: start with WebView2 (fast, light) or go straight to CEF (same as FiveM, heavy).
-2. Identity: a per-install key as `license:`, or wait for a verified account.
-3. Population: a world without traffic or pedestrians, or invest in sharing them.
-4. JavaScript: only a native `oxmysql` for now, or full Node.
-5. `GetGameName()`: answer `fivem` as proposed, or a name of our own.
-6. Lua: build against CfxLua, or stay on standard Lua.
+2026-12-10:
+
+1. **NUI: WebView2 for now.** Technical debt noted: move to CEF as FiveM does, for resources that depend on CEF's
+   details.
+2. **Identity: a per-install `license:`.** Done. `vimp.asi` makes a key once (`%LOCALAPPDATA%\VIMP\license.key`)
+   and says it in HELLO; the server publishes only its SHA-256 cut to 40 hex digits, as `license:` and `license2:`,
+   and uses it in ACE (`identifier.license:<hash>`). It tells installs apart; it does not prove who somebody is.
+3. **Population: a world with players only.** No shared traffic or pedestrians.
+4. **JavaScript: a native `oxmysql`.** The plan is an `oxmysql` resource of our own, written in Rust, with the same
+   exports (`query`, `single`, `scalar`, `insert`, `update`, `prepare`, `transaction` and their `_async` variants,
+   plus `MySQL.*`). Not built yet. Technical debt noted: full Node, for txAdmin and server resources in JavaScript.
+5. **`GetGameName()` answers `fivem`.** Done, with `IsVimp()`.
+6. **Lua: CfxLua.** Done, with native vectors; see section 1.
