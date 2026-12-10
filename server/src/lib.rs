@@ -134,6 +134,9 @@ struct Player {
     /// It said it takes vehicles handed over and asks for seats (HELLO_VEHICLES): it is sent KIND_OWNER and
     /// KIND_SEAT, and vehicles may be handed to it. An older client keeps its vehicles and is handed none.
     vehicles: bool,
+    /// The session number its HELLO carried (a random number per start of the client): a HELLO from the same
+    /// address with another one is a client that started over. None: an older client.
+    session: Option<u64>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -406,18 +409,27 @@ impl Core {
         }
         match (m, id) {
             (Msg::Hello { name, .. }, None) => {
-                if self.cfg.locked() && Msg::hello_password(b).as_deref() != self.cfg.password.as_deref() {
-                    let why = if Msg::hello_password(b).is_some() { "wrong password" } else { "this server needs a password" };
+                // An empty one is none: a client that sends its session number sends a password field always.
+                let pw = Msg::hello_password(b).filter(|p| !p.is_empty());
+                if self.cfg.locked() && pw.as_deref() != self.cfg.password.as_deref() {
+                    let why = if pw.is_some() { "wrong password" } else { "this server needs a password" };
                     self.log.push(format!("refused {from} ({name}): {why}"));
                     self.send(from, &Msg::Refuse { reason: why.into() });
                     return;
                 }
-                self.join(from, name, key, now)
+                self.join(from, name, key, Msg::hello_session(b), now)
             }
             // Our welcome was lost: say it again.
-            (Msg::Hello { .. }, Some(id)) => {
-                self.send(from, &Msg::Welcome { id, tick_hz: self.cfg.tick_hz, server_ms: now })
+            // Another start of the client from the same address (its reliable lanes begin again at 1): what this
+            // session sent and was told means nothing to it. A new session, as from a new address.
+            (Msg::Hello { name, .. }, Some(id))
+                if Msg::hello_session(b).is_some_and(|n| self.players[&id].session != Some(n)) =>
+            {
+                self.drop_player(id, RECONNECTED);
+                self.join(from, name, key, Msg::hello_session(b), now)
             }
+            // Our WELCOME was lost, or a repeated HELLO of this start came late: say it again.
+            (Msg::Hello { .. }, Some(id)) => self.welcome(from, id, now),
             (Msg::Ping { t }, _) => self.send(from, &Msg::Pong { t, server_ms: now }),
             (Msg::Move { net, seq, t, pose }, Some(id)) => {
                 let epoch = Msg::move_epoch(b);
@@ -532,7 +544,16 @@ impl Core {
         }
     }
 
-    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, now: u64) {
+    /// WELCOME, repeating the session number of the player's HELLO (an older client sent none: none back).
+    fn welcome(&mut self, to: SocketAddr, id: u16, now: u64) {
+        let (tick_hz, session) = (self.cfg.tick_hz, self.players.get(&id).and_then(|p| p.session));
+        match session {
+            Some(n) => self.out.push((to, Msg::welcome_with_session(id, tick_hz, now, n))),
+            None => self.send(to, &Msg::Welcome { id, tick_hz, server_ms: now }),
+        }
+    }
+
+    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, session: Option<u64>, now: u64) {
         let license = key.map(|k| ident::license(&k));
         // Coming back after a crash or a lost connection: the old session would linger until it times
         // out (TIMEOUT_MS), as a frozen copy that also takes a slot. FiveM drops it at once
@@ -581,12 +602,13 @@ impl Core {
                 voice_ack_at: 0,
                 license,
                 vehicles: false,
+                session,
             },
         );
         self.say(&format!("{name} joined"));
         self.script_in.push(ScriptIn::Joined { id, name });
         self.by_addr.insert(from, id);
-        self.send(from, &Msg::Welcome { id, tick_hz: self.cfg.tick_hz, server_ms: now });
+        self.welcome(from, id, now);
     }
 
     /// Something to every player who sees entity `net`, but its owner.

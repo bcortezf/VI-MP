@@ -30,12 +30,12 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 
 | Type | Name | Body | Direction, when |
 |---|---|---|---|
-| 1 | HELLO | u16 version (2), string name | client: every 1 s until WELCOME or REFUSE |
+| 1 | HELLO | u16 version (2), string name; then (each optional, in this order) u8 + install key, u8 + password, u64 session number | client: every 1 s until WELCOME or REFUSE |
 | 2 | MOVE | u16 net, u32 seq, u32 t, pose | client: 20 Hz, for each entity it owns; the server drops a seq not newer than the last |
 | 3 | BYE | (none) | client, on leaving |
 | 4 | PING | u64 client time (ms) | client: every 1 s (from its own thread: also keeps it alive) |
 | 5 | PONG | u64 the PING's time, u64 server ms | server, answer to PING |
-| 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms | server, answer to HELLO (again if HELLO repeats) |
+| 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms; u64 session number, when the HELLO had one | server, answer to HELLO (again if HELLO repeats) |
 | 11 | REFUSE | string reason | server: wrong version, server full |
 | 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram |
 | 6 | INFO | u64 asker's time | anyone, no HELLO needed: the server list (`vimp servers`) and freeroam |
@@ -125,6 +125,14 @@ say <text> typed into the server's console sends one.
   sends GONE.
 - A player who sends nothing for 20 s is dropped, with all its entities. A client that hears nothing
   from the server for 8 s joins again. A client that gets no pose of an entity for 5 s removes it.
+- Session number: a random u64 per start of the client (it starts over when it joins again: its reliable lanes
+  begin at 1 again), after the password in HELLO; the key and the password fields then always go, empty when
+  there is none (the server takes an empty password as none). The server repeats it in WELCOME. A HELLO from
+  a player's address with the same number (a lost WELCOME, a repeated or late HELLO) gets the WELCOME again; with
+  another number the old session goes ("reconnecting") and a new one begins. A client takes no WELCOME that
+  repeats another number (one for an earlier start, late). An older client sends none and is answered as
+  before; an older server reads the key and the password where they always were and nothing after them (a
+  client with no password then hears "wrong password" from an older locked server, not "needs a password").
 - The server never simulates anything. It keeps the latest pose and the newest nodes of each entity,
   and forwards events.
 

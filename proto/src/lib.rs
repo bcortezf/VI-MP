@@ -576,6 +576,45 @@ impl Msg {
     }
 }
 
+
+impl Msg {
+    /// A HELLO with everything after the name: the install's key (may be empty), the password (may be empty) and
+    /// the client's session number (`session`, random per start: a client that starts over picks a new one).
+    /// An older server reads the key and the password where they always were and nothing after them.
+    pub fn hello_with_session(name: &str, key: &str, password: &str, session: u64) -> Vec<u8> {
+        let mut b = Self::hello_with_password(name, key, password);
+        b.extend_from_slice(&session.to_le_bytes());
+        b
+    }
+
+    /// The session number a HELLO carries after the password, if any (older clients send none).
+    pub fn hello_session(b: &[u8]) -> Option<u64> {
+        Self::hello_version(b)?;
+        let at = 6 + *b.get(5)? as usize;
+        let at = at + 1 + *b.get(at)? as usize;
+        let at = at + 1 + *b.get(at)? as usize;
+        let s = b.get(at..at + 8)?;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    }
+
+    /// A WELCOME that repeats the session number of the HELLO it answers (an older client reads no further than
+    /// the server's clock).
+    pub fn welcome_with_session(id: u16, tick_hz: u16, server_ms: u64, session: u64) -> Vec<u8> {
+        let mut b = Msg::Welcome { id, tick_hz, server_ms }.encode();
+        b.extend_from_slice(&session.to_le_bytes());
+        b
+    }
+
+    /// The session number a WELCOME repeats, if any (an older server sends none).
+    pub fn welcome_session(b: &[u8]) -> Option<u64> {
+        const AT: usize = 3 + 2 + 2 + 8;
+        if b.len() < AT + 8 || b[..2] != MAGIC || b[2] != WELCOME {
+            return None;
+        }
+        Some(u64::from_le_bytes(b[AT..AT + 8].try_into().ok()?))
+    }
+}
+
 // ---- server info (the server list and freeroam spawn) ------------------------------------------
 
 /// What a server says about itself to anyone who asks with INFO (the `vimp servers` list, and the

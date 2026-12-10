@@ -24,6 +24,8 @@ pub struct Client {
     pub name: String,
     /// The install's key, said in HELLO (the server makes the `license:` identifier of it).
     pub key: Option<String>,
+    /// This start's session number, said in HELLO and repeated in WELCOME (0: an older client, sends none).
+    pub session: u64,
     pub id: Option<u16>,
     pub refused: Option<String>,
     pub clock: ClockSync,
@@ -55,6 +57,18 @@ pub struct Client {
     out: Vec<Vec<u8>>,
 }
 
+/// A session number for a new start: never 0, different for each start in this process.
+fn new_session(name: &str) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ STARTS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    for c in name.bytes() {
+        h = (h ^ c as u64).wrapping_mul(0x0100_0000_01B3);
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    (h ^ t).max(1)
+}
+
 impl Client {
     pub fn new(name: &str) -> Client {
         Client {
@@ -77,6 +91,7 @@ impl Client {
             my_nodes: HashMap::new(),
             last_hello: None,
             key: None,
+            session: new_session(name),
             last_ping: None,
             pings: 0,
             move_seq: 0,
@@ -87,6 +102,8 @@ impl Client {
     pub fn on_datagram(&mut self, b: &[u8], now: u64) {
         let Some(m) = Msg::decode(b) else { return };
         match m {
+            // A WELCOME for another start of ours (it came late) is not ours.
+            Msg::Welcome { .. } if Msg::welcome_session(b).is_some_and(|s| self.session != 0 && s != self.session) => {}
             Msg::Welcome { id, server_ms, .. } if self.id.is_none() => {
                 self.id = Some(id);
                 if self.clock.offset.is_none() {
@@ -253,9 +270,10 @@ impl Client {
     pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
         if self.id.is_none() {
             if self.refused.is_none() && self.last_hello.is_none_or(|t| now.saturating_sub(t) >= 1000) {
-                self.out.push(match &self.key {
-                    Some(k) => Msg::hello_with_key(&self.name, k),
-                    None => Msg::Hello { version: VERSION, name: self.name.clone() }.encode(),
+                self.out.push(match (&self.key, self.session) {
+                    (k, s) if s != 0 => Msg::hello_with_session(&self.name, k.as_deref().unwrap_or(""), "", s),
+                    (Some(k), _) => Msg::hello_with_key(&self.name, k),
+                    (None, _) => Msg::Hello { version: VERSION, name: self.name.clone() }.encode(),
                 });
                 self.last_hello = Some(now);
             }

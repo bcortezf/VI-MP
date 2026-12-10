@@ -594,6 +594,18 @@ std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
 std::map<uint16_t, Remote> g_remotes;
 uint64_t g_lastHello = 0, g_lastPose = 0, g_lastPong = 0;
+// This start's session number, in HELLO and repeated in WELCOME: a new one each time we start over (our reliable
+// lanes begin again), so the server opens a new session, and a WELCOME of an earlier start is not taken.
+uint64_t g_session = 0;
+uint64_t newSession() {
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    uint64_t h = static_cast<uint64_t>(c.QuadPart) ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^ GetTickCount64();
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    return h ? h : 1;
+}
 uint32_t g_seq = 0;
 RelSend g_relSend;
 RelRecv g_relRecv;
@@ -1097,6 +1109,13 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         r.get<uint16_t>();  // tick rate
         uint64_t serverMs = r.get<uint64_t>();
         if (!r.ok) break;
+        if (r.n >= 8) {  // the session number of the HELLO it answers (an older server sends none)
+            uint64_t session = r.get<uint64_t>();
+            if (session != g_session) {
+                logf("welcome: for an earlier start of ours (id %u): not taken", id);
+                break;
+            }
+        }
         g_lastFromServer = now;
         if (g_myId != id) {
             g_myId = id;
@@ -3998,6 +4017,7 @@ void tickBody() {
         }
         g_myId = -1;
         g_lastFromServer = 0;
+        g_session = newSession();  // our lanes start over: a new session on the server too
         g_relSend = RelSend{};
         g_relRecv = RelRecv{};
     }
@@ -4005,15 +4025,16 @@ void tickBody() {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);
-        if (!g_installKey.empty() || !g_cfg.password.empty()) {  // after the name: an older server does not read it
-            w.put<uint8_t>(static_cast<uint8_t>(g_installKey.size()));
-            for (char c : g_installKey) w.put<uint8_t>(static_cast<uint8_t>(c));
-        }
-        if (!g_cfg.password.empty()) {  // then the server's password (sv_password), after the key
-            size_t n = g_cfg.password.size() < 64 ? g_cfg.password.size() : 64;
-            w.put<uint8_t>(static_cast<uint8_t>(n));
-            for (size_t i = 0; i < n; i++) w.put<uint8_t>(static_cast<uint8_t>(g_cfg.password[i]));
-        }
+        // After the name, always: the install's key (may be empty), the server's password (sv_password, may be
+        // empty), then this start's session number. An older server reads the key and the password where they
+        // always were, and nothing after them.
+        w.put<uint8_t>(static_cast<uint8_t>(g_installKey.size()));
+        for (char c : g_installKey) w.put<uint8_t>(static_cast<uint8_t>(c));
+        size_t n = g_cfg.password.size() < 64 ? g_cfg.password.size() : 64;
+        w.put<uint8_t>(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; i++) w.put<uint8_t>(static_cast<uint8_t>(g_cfg.password[i]));
+        if (!g_session) g_session = newSession();
+        w.put<uint64_t>(g_session);
         sendMsg(w);
         g_lastHello = now;
     }

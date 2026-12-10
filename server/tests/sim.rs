@@ -954,6 +954,170 @@ mod handover {
     }
 }
 
+/// The WELCOMEs a core sent to `to` (id, the session number it repeats).
+fn welcomes(core: &mut Core, to: SocketAddr) -> Vec<(u16, Option<u64>)> {
+    core.take_out()
+        .iter()
+        .filter(|o| o.0 == to)
+        .filter_map(|o| match Msg::decode(&o.1) {
+            Some(Msg::Welcome { id, .. }) => Some((id, Msg::welcome_session(&o.1))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// (a) The WELCOME is lost; the game's client keeps sending PINGs (from its own thread, welcomed or not) and says
+/// HELLO again with the same session number: the same session, the same id, nobody dropped.
+/// (b) A HELLO of this start that comes late (a duplicate, or reordered after MOVEs and reliable items): the
+/// session goes on.
+#[test]
+fn a_lost_welcome_or_a_late_hello_of_the_same_start_keeps_the_session() {
+    let mut core = Core::new(Config::default());
+    let hello = Msg::hello_with_session("Ana", "", "", 0xABCD);
+    core.on_datagram(addr(1), &hello, 0);
+    let first = welcomes(&mut core, addr(1));
+    assert_eq!(first.len(), 1);
+    let (id, echo) = first[0];
+    assert_eq!(echo, Some(0xABCD), "the WELCOME repeats the session number");
+    // (a) lost: PINGs, then HELLO again.
+    core.on_datagram(addr(1), &Msg::Ping { t: 1 }.encode(), 500);
+    core.on_datagram(addr(1), &hello, 1000);
+    assert_eq!(welcomes(&mut core, addr(1)), vec![(id, Some(0xABCD))]);
+    // (b) traffic of the session, then a late copy of the HELLO.
+    core.on_datagram(addr(1), &Msg::Move { net: id, seq: 1, t: 1000, pose: at(1.0) }.encode(), 1100);
+    let claim = Msg::Rel { seq: 1, item: vimp_proto::Item::Claim { local: 1, kind: ENTITY_VEHICLE } }.encode();
+    core.on_datagram(addr(1), &claim, 1150);
+    core.on_datagram(addr(1), &hello, 1200);
+    assert_eq!(welcomes(&mut core, addr(1)), vec![(id, Some(0xABCD))]);
+    assert_eq!(core.player_names().len(), 1);
+    assert!(!core.log.iter().any(|l| l.contains("reconnecting")), "{:?}", core.log);
+    // Its next reliable item is still heard (the lane goes on: seq 2).
+    let claim2 = Msg::Rel { seq: 2, item: vimp_proto::Item::Claim { local: 2, kind: ENTITY_VEHICLE } }.encode();
+    core.on_datagram(addr(1), &claim2, 1300);
+    core.step(1300);
+    let entities = core.take_out().iter().filter(|o| o.0 == addr(1)).count();
+    assert!(entities > 0);
+    assert_eq!(core.entity_count(), 3, "its player and both claims");
+}
+
+/// (d) An older client (no session number): a HELLO from its address is answered with the WELCOME again, as before,
+/// and with no number in it.
+#[test]
+fn an_older_client_without_a_session_number_is_welcomed_again() {
+    let mut core = Core::new(Config::default());
+    let hello = Msg::Hello { version: vimp_proto::VERSION, name: "Old".into() }.encode();
+    core.on_datagram(addr(1), &hello, 0);
+    let w = welcomes(&mut core, addr(1));
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].1, None);
+    core.on_datagram(addr(1), &Msg::Ping { t: 1 }.encode(), 100);
+    core.on_datagram(addr(1), &hello, 200);
+    assert_eq!(welcomes(&mut core, addr(1)), vec![(w[0].0, None)]);
+    assert!(!core.log.iter().any(|l| l.contains("reconnecting")));
+    // A HELLO with a key and the old layout still gives the key (a 0.2.x server reads the same bytes).
+    let keyed = Msg::hello_with_session("Ana", "0123456789abcdef0123", "pw", 7);
+    assert_eq!(Msg::hello_key(&keyed).as_deref(), Some("0123456789abcdef0123"));
+    assert_eq!(Msg::hello_password(&keyed).as_deref(), Some("pw"));
+    assert_eq!(Msg::hello_session(&keyed), Some(7));
+    assert_eq!(Msg::hello_session(&Msg::hello_with_password("Ana", "", "pw")), None);
+}
+
+/// (a), (b) and (c) over a bad network (loss, delay, duplicates, reordering): clients that never start over are
+/// never dropped as "reconnecting", whatever copies of their HELLO arrive late.
+#[test]
+fn repeated_hellos_over_a_bad_network_drop_no_one() {
+    for (seed, loss) in [(41, 0.0), (42, 0.10), (43, 0.30)] {
+        let mut w = World::new(Conditions::bad(loss), seed);
+        let a = w.add("Ana");
+        let b = w.add("Bea");
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.cl[a].claim(1, ENTITY_VEHICLE);
+        w.run(10_000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+        });
+        assert!(!w.core.log.iter().any(|l| l.contains("reconnecting")), "seed {seed}: {:?}", w.core.log);
+        assert_eq!((w.id(a), w.id(b)), (ida, idb));
+        assert!(w.cl[a].mine.contains_key(&1), "seed {seed}");
+    }
+}
+
+/// (e) A WELCOME of an earlier start that arrives late at the client that started over is not taken: the client
+/// waits for its own (an id that is not its session's would leave it invisible).
+#[test]
+fn a_late_welcome_of_an_earlier_start_is_not_taken() {
+    for (seed, loss) in [(51, 0.0), (52, 0.10)] {
+        let mut w = World::new(Conditions::bad(loss), seed);
+        let a = w.add("Ana");
+        let b = w.add("Bea");
+        let ida = w.id(a);
+        let old_session = w.cl[a].session;
+        w.run(1000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+        });
+        w.cl[a] = Client::new("Ana");
+        assert_ne!(w.cl[a].session, old_session);
+        // The old start's WELCOME, late, before anything else.
+        let late = Msg::welcome_with_session(ida, 20, 5, old_session);
+        let l = w.local(a);
+        w.cl[a].on_datagram(&late, l);
+        assert_eq!(w.cl[a].id, None, "seed {seed}: not ours");
+        for _ in 0..3000 {
+            if w.cl[a].id.is_some() {
+                break;
+            }
+            w.frame();
+        }
+        let ida2 = w.id(a);
+        assert_ne!(ida2, ida, "seed {seed}");
+        w.run(2000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+        });
+        assert!(w.cl[b].remotes.contains_key(&ida2), "seed {seed}: Bea sees Ana's new session");
+        assert!(w.cl[a].remotes.contains_key(&w.id(b)), "seed {seed}: Ana sees Bea");
+    }
+}
+
+/// (c)
+/// VI:MP in the game starts over from the same socket (the client after 8 s with nothing from the server, while
+/// the server still holds its session): its reliable lanes start again at 1. Its reliable items must get through.
+#[test]
+fn a_client_that_starts_over_from_the_same_address_is_heard_again() {
+    for (seed, loss) in [(21, 0.0), (22, 0.10)] {
+        let mut w = World::new(Conditions::bad(loss), seed);
+        let a = w.add("Ana");
+        let b = w.add("Bea");
+        let ida = w.id(a);
+        w.cl[a].claim(1, ENTITY_VEHICLE);
+        w.run(1500, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+        });
+        assert!(w.cl[a].mine.contains_key(&1), "seed {seed}");
+        w.cl[a] = Client::new("Ana");
+        for _ in 0..3000 {
+            if w.cl[a].id.is_some() {
+                break;
+            }
+            w.frame();
+        }
+        let ida2 = w.id(a);
+        w.cl[a].claim(2, ENTITY_VEHICLE);
+        w.run(2000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+        });
+        assert!(w.cl[a].mine.contains_key(&2), "seed {seed}: the server never heard the new claim: {:?}", w.core.log);
+        assert_eq!(w.cl[a].unacked(), 0, "seed {seed}");
+        assert!(w.cl[a].remotes.contains_key(&w.id(b)), "seed {seed}: it is told of the others again");
+        assert_ne!(ida2, ida, "seed {seed}: a new session");
+        assert!(w.cl[b].remotes.contains_key(&ida2), "seed {seed}");
+        assert!(w.core.log.iter().any(|l| l.contains(&format!("(id {ida}): reconnecting"))), "seed {seed}");
+    }
+}
+
 #[test]
 fn coming_back_from_a_new_address_drops_the_old_session_at_once() {
     use vimp_server::{ScriptIn, RECONNECTED};
