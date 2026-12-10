@@ -460,6 +460,71 @@ void onChat(const std::vector<uint8_t>& b) {
     kit::chatLine(from ? name : "", line, from == static_cast<uint16_t>(g_myId) ? kit::kSun : kit::nameColour(from));
 }
 
+// ---- interaction prompts of the scripts -------------------------------------------------------------------
+// AddInteractionPrompt and DrawPrompt3D / DrawText3D (scripts.cpp) as the game shows its own prompts: the key and
+// the action by the point, a dot while in sight but not near. Of the prompts near enough, the one nearest the
+// middle of the screen takes its key; the key is read, not taken from the game, and not while the chat or the
+// menu has the keyboard. Only drawing and the key here: nothing moves a ped.
+std::map<int, bool> g_promptKeys;  // virtual key -> down last frame
+
+bool gameHasFocus() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+void scriptPrompts(const Cam& cam, Vector3 mePos) {
+    std::vector<scripts::Prompt> list = scripts::prompts();
+    std::map<int, bool> keysNow;
+    struct Shown { kit::PromptView v; int id, vk; float centre; };
+    std::vector<Shown> shown;
+    int best = -1;
+    for (auto& p : list) {
+        float dx = p.pos.x - mePos.x, dy = p.pos.y - mePos.y, dz = p.pos.z - mePos.z;
+        float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (p.id && d > p.range) continue;
+        float sx, sy;
+        // Hidden behind the camera and off the screen (projectWith says no for both).
+        if (!projectWith(reading(), p.pos, cam.pos, cam.rot, cam.fov, sx, sy)) continue;
+        Shown sh{};
+        sh.id = p.id;
+        sh.vk = p.vk;
+        sh.v.key = p.key;
+        sh.v.text = p.text;
+        sh.v.sx = sx * kit::W;
+        sh.v.sy = sy * kit::H;
+        sh.centre = (sx - 0.5f) * (sx - 0.5f) + (sy - 0.5f) * (sy - 0.5f);
+        if (p.id) {
+            bool isNear = d <= p.distance;
+            sh.v.dot = !isNear;
+            // Past the distance it fades in over the last 30 % of the range.
+            sh.v.fade = isNear ? 1.0f : std::clamp((p.range - d) / std::max(0.5f, p.range * 0.3f), 0.0f, 1.0f);
+            if (isNear && p.vk && (best < 0 || sh.centre < shown[best].centre)) best = static_cast<int>(shown.size());
+        } else {
+            // Drawn for this frame (DrawText3D, DrawPrompt3D): the script picks the distance; past 20 m it fades.
+            sh.v.fade = std::clamp((30.0f - d) / 10.0f, 0.0f, 1.0f);
+        }
+        shown.push_back(sh);
+    }
+    // Near prompts that do not take the key are dimmer.
+    for (int i = 0; i < static_cast<int>(shown.size()); ++i)
+        if (shown[i].id && !shown[i].v.dot && i != best) shown[i].v.fade = 0.55f;
+    // Far ones first, so the one with the key is on top.
+    for (int i = 0; i < static_cast<int>(shown.size()); ++i)
+        if (i != best) kit::prompt(shown[i].v);
+    if (best >= 0) {
+        kit::prompt(shown[best].v);
+        int vk = shown[best].vk;
+        bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (down && !g_promptKeys[vk] && !g_typing && !g_menuOpen && gameHasFocus()) scripts::promptPressed(shown[best].id);
+        keysNow[vk] = down;
+    }
+    // A key held while walking up to a prompt does not press it: every prompt key is followed every frame.
+    for (auto& p : list)
+        if (p.vk && !keysNow.count(p.vk)) keysNow[p.vk] = (GetAsyncKeyState(p.vk) & 0x8000) != 0;
+    g_promptKeys = keysNow;
+}
+
 // ---- every frame ---------------------------------------------------------------------------------------
 // Draws the tags, the list and the badge; returns how many players are near (shown as peds).
 int draw(Ped me, bool meValid, uint64_t now) {
@@ -523,9 +588,11 @@ int draw(Ped me, bool meValid, uint64_t now) {
         for (auto& o : order) still = still || o.second == it->first;
         it = still ? std::next(it) : g_heads.erase(it);
     }
-    if (g_cfg.tags && meValid) {
+    if (meValid) {
         Cam cam = frameCamera();
-        for (auto& [d2, id] : order) tag(id, g_remotes[id], mePos, cam, now);
+        if (g_cfg.tags)
+            for (auto& [d2, id] : order) tag(id, g_remotes[id], mePos, cam, now);
+        scriptPrompts(cam, mePos);
     }
 
     playerList(rows, meValid);

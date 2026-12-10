@@ -40,4 +40,20 @@ void reset();
 size_t running();
 std::string lastError();
 
+// Interaction prompts and 3D text of the scripts (AddInteractionPrompt, DrawPrompt3D, DrawText3D), with their
+// place in the world worked out for this frame. ui.h draws them (the game's UI_PROMPT natives draw nothing)
+// and says when the player pressed a prompt's key.
+struct Prompt {
+    int id = 0;               // 0: drawn this frame only (DrawPrompt3D, DrawText3D); it takes no key
+    Vector3 pos{};
+    std::string key, text;    // key "": text only
+    int vk = 0;               // the virtual key that presses it (0: none)
+    float distance = 2.0f;    // nearer than this: the whole prompt, and the key works
+    float range = 10.0f;      // nearer than this: seen (a dot past `distance`)
+};
+std::vector<Prompt> prompts();
+// The player pressed prompt `id`'s key: the next tick() runs its onPress, raises vimp:promptPressed and
+// makes IsInteractionPromptJustPressed true for that tick.
+void promptPressed(int id);
+
 }  // namespace scripts

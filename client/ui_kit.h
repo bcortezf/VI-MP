@@ -286,6 +286,7 @@ inline float lean(float h) { return std::round(h * 0.2126f); }
 inline std::map<uint64_t, int> g_shapes;
 
 // kind 0: a parallelogram w x h. kind 1: the slanted right end of a plate (a triangle lean(h) wide).
+// kind 2: a rectangle with round corners (radius about a quarter of h). kind 3: an ellipse (a circle if w == h).
 inline int shapeTex(int kind, int w, int h, uint32_t rgb) {
     uint64_t k = (static_cast<uint64_t>(kind) << 60) | (static_cast<uint64_t>(w & 0xFFFF) << 40) |
                  (static_cast<uint64_t>(h & 0xFFFF) << 24) | rgb;
@@ -302,6 +303,17 @@ inline int shapeTex(int kind, int w, int h, uint32_t rgb) {
     if (kind == 0) {
         Gdiplus::PointF p[4] = {{l, 0}, {fw, 0}, {fw - l, fh}, {0, fh}};
         g.FillPolygon(&ink, p, 4);
+    } else if (kind == 2) {
+        Gdiplus::REAL r = std::max<Gdiplus::REAL>(2, std::round(fh * 0.24f)), d = 2 * r;
+        Gdiplus::GraphicsPath path;
+        path.AddArc(0.0f, 0.0f, d, d, 180, 90);
+        path.AddArc(fw - d, 0.0f, d, d, 270, 90);
+        path.AddArc(fw - d, fh - d, d, d, 0, 90);
+        path.AddArc(0.0f, fh - d, d, d, 90, 90);
+        path.CloseFigure();
+        g.FillPath(&ink, &path);
+    } else if (kind == 3) {
+        g.FillEllipse(&ink, 0.0f, 0.0f, fw, fh);
     } else {
         Gdiplus::PointF p[3] = {{0, 0}, {fw, 0}, {0, fh}};
         g.FillPolygon(&ink, p, 3);
@@ -326,6 +338,15 @@ inline void plate(float x, float y, float w, float h, uint32_t rgb, float a) {
     if (id < 0) { rect(x, y, w, h, rgb, a); return; }
     rect(x, y, w - l, h, rgb, a);
     drawImage(id, (x + w - l) / W, y / H, l / W, h / H, a);
+}
+
+// A rounded box (kind 2) or an ellipse (kind 3) whose box is (x, y, w, h).
+inline void rounded(int kind, float x, float y, float w, float h, uint32_t rgb, float a = 1.0f) {
+    int iw = static_cast<int>(std::round(w)), ih = static_cast<int>(std::round(h));
+    int id = shapeTex(kind, iw, ih, rgb);
+    x = std::round(x); y = std::round(y);
+    if (id >= 0) drawImage(id, x / W, y / H, static_cast<float>(iw) / W, static_cast<float>(ih) / H, a);
+    else rect(x, y, static_cast<float>(iw), static_cast<float>(ih), rgb, a);
 }
 
 // The brand's stripe: three slanted bands, flamingo, sunset and aqua (5 : 2 : 1).
@@ -696,6 +717,45 @@ inline void chat(bool typing, const std::string& entry) {
         else plain(it->body, tx, ty + u(1), bodySize, kSand, a);
         y -= lineH;
     }
+}
+
+// An interaction prompt, as the game draws its own ("F  EXAMINE" by a magazine on a table): a white
+// rounded key with its letter in black, and the action to its right in white capitals with a soft shadow.
+// Only the game's look, not the brand's: it belongs to the world, not to VI:MP's panels.
+struct PromptView {
+    std::string key, text;       // key "": text only, centred on the point (DrawText3D)
+    float sx = 0, sy = 0;        // the point, in window pixels: the key's centre
+    float fade = 1;              // opacity
+    bool dot = false;            // in sight but not near enough: a small white dot only
+};
+
+inline void prompt(const PromptView& v) {
+    float a = v.fade;
+    if (a <= 0.01f) return;
+    if (v.dot) {
+        float d = u(9);
+        rounded(3, v.sx - d / 2 - u(1), v.sy - d / 2 + u(1), d + u(2), d + u(2), 0x000000, 0.35f * a);
+        rounded(3, v.sx - d / 2, v.sy - d / 2, d, d, 0xFFFFFF, 0.9f * a);
+        return;
+    }
+    float size = u(21), boxH = u(30);
+    if (v.key.empty()) {
+        // 3D text: what scripts draw every frame, often with numbers that change, so ViceHook's own face
+        // (a new string with `text` would cost a texture that is never freed).
+        float w = plainMeasure(v.text, size);
+        plain(v.text, v.sx - w / 2, v.sy - size * 0.66f, size, 0xFFFFFF, a);
+        return;
+    }
+    std::string key = upper(v.key);
+    float keySize = u(18);
+    float boxW = std::max(boxH, measure(key, keySize, XBOLD) + u(14));
+    float bx = std::round(v.sx - boxW / 2), by = std::round(v.sy - boxH / 2);
+    // A soft shadow under the key, then the key.
+    rounded(2, bx - u(1), by + u(1), boxW + u(2), boxH + u(2), 0x000000, 0.32f * a);
+    rounded(2, bx, by, boxW, boxH, 0xFFFFFF, 0.96f * a);
+    text(key, bx + boxW / 2, by + (boxH - keySize * 1.2f) / 2 + u(1), keySize, XBOLD, 0x111111, a, 1, false);
+    if (!v.text.empty())
+        text(upper(v.text), bx + boxW + u(11), by + (boxH - size * 1.2f) / 2 + u(1), size, BOLD, 0xFFFFFF, a, 0, true, 40);
 }
 
 // A level meter, segments lit from the left: green, then amber, then red; `mark` is a tick (-1: none).

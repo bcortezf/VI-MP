@@ -26,6 +26,9 @@ UI, and images, so `ui_kit.h` draws each string in Barlow Condensed into a textu
   or open microphone, volume, microphone gain). Up and down choose a row, left and right or Enter change it, Esc or F2
   close it; a pad's D-pad, A and B work too. While it is open the game gets no keyboard. A change shows at once and is
   written to `vimp.ini` (code: `client/settings.h`).
+- **Interaction prompts** of the scripts, anchored to a place, an entity or a player: a white rounded key with its
+  letter in black and the action in white capitals, as the game draws its own; a small dot while in sight but not
+  near. The API is in `docs/RESOURCES.md`.
 
 `vimp.ini` is watched while playing: when another program changes one of the menu's keys (the launcher's Settings,
 whose *In game* section has the same rows, or an editor), the game applies it within a second and says so in a notice.
@@ -53,7 +56,7 @@ without a native that is not tested yet.
 ## Trying it without the game
 
 `build\client\Release\ui_preview.exe <background.jpg> <out.png>` draws every part with sample players over an image;
-scene 4 (`ui_preview <in> <out> 1920 1080 4`) draws the settings menu.
+scene 4 (`ui_preview <in> <out> 1920 1080 4`) draws the settings menu, scene 8 the scripts' interaction prompts.
 `vimp-bot --names Lucia,Mateo,Sofia --showcase` puts three bots on a server to look at in game: one loses health and
 goes down for 4 s out of every 30, one has a pistol and aims half the time, and one is healthy.
 
