@@ -1,8 +1,9 @@
 # Builds the release folder and zip from built binaries:
 #   tools\package-release.ps1 -Version 0.2.5 -ViceHook C:\vicehook [-Out dist]
 # Expects target\release\{vimp,vimp-server,vimp-bot}.exe, build\client\Release\vimp.asi, a ViceHook build
-# with the overlay patch (third_party\vicehook-patches) in <ViceHook>\build\Release\ViceHook.dll, and
-# libopus in third_party\opus. Writes <Out>\VI-MP-v<Version>-windows-x64\ and its .zip, and prints the
+# with the overlay patch (third_party\vicehook-patches) in <ViceHook>\build\Release\ViceHook.dll, its loader
+# (target ViceHookLoader) in <ViceHook>\build\Release\xinput1_4.dll, and libopus in third_party\opus.
+# Writes <Out>\VI-MP-v<Version>-windows-x64\ and its .zip, and prints the
 # SHA-256 of the zip and of every file in it (also saved as <Out>\SHA256SUMS.txt).
 # The auto-updater (cli/src/update.rs) needs exactly this: one *-windows-x64.zip with vimp.exe inside one folder.
 param(
@@ -18,7 +19,7 @@ $dir = Join-Path $Out $name
 $zip = "$dir.zip"
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 if (Test-Path $zip) { Remove-Item -Force $zip }
-New-Item -ItemType Directory -Force $dir, "$dir\licenses", "$dir\server\resources" | Out-Null
+New-Item -ItemType Directory -Force $dir, "$dir\licenses", "$dir\loader", "$dir\server\resources" | Out-Null
 
 function Copy-Need($from, $to) {
   if (-not (Test-Path $from)) { throw "missing: $from" }
@@ -31,6 +32,9 @@ Copy-Need "$root\target\release\vimp-server.exe" $dir
 Copy-Need "$root\target\release\vimp-bot.exe" $dir
 Copy-Need "$root\build\client\Release\vimp.asi" $dir
 Copy-Need "$ViceHook\build\Release\ViceHook.dll" $dir
+# ViceHook's loader, in its own folder: an xinput1_4.dll beside vimp.exe would be loaded by anything started from
+# there. vimp.exe copies it beside the program of a layer that loads no mods by itself (docs/RUNTIMES.md).
+Copy-Need "$ViceHook\build\Release\xinput1_4.dll" "$dir\loader"
 
 # Settings and docs (text files with Windows line endings, as people open them in Notepad)
 function Write-Crlf($from, $to, [hashtable]$replace = @{}) {

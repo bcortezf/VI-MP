@@ -7,7 +7,8 @@ What you need
 -------------
 - Windows 10 or 11, 64-bit.
 - A working larp setup that already starts GTA VI on your PC (larp folder with bin\larp.exe).
-  VI:MP does not include the game or larp.
+  larp forks (larp-amd...), VIctory forks (Raptor...) and Darner work too, untested: see docs/RUNTIMES.md
+  in the source. VI:MP does not include the game or any of them.
 - Microsoft Edge WebView2 Runtime for the VI:MP window (already part of Windows 10/11).
 - Nothing else: the programs are built with the C runtime inside (no VC++ redistributable needed).
 
@@ -16,6 +17,8 @@ What is in this zip
   vimp.exe          the VI:MP window and command line (installs the client, hosts, starts the game connected)
   vimp.asi          the VI:MP client, a ViceHook plugin loaded by the game
   ViceHook.dll      ViceHook (MIT, https://github.com/ACDevkit/vicehook, branch larp-support), needed by vimp.asi
+  loader\           ViceHook's loader (xinput1_4.dll), only for game layers that load no mods by themselves,
+                    such as VIctory forks (Raptor); vimp.exe puts it beside that layer's program
   vimp.ini.example  client settings; copied to larp\mods\vimp.ini on the first install
   vimp-server.exe   the server (the window's "Host server" runs it for you)
   vimp-bot.exe      test players for a server
