@@ -25,6 +25,9 @@ debug_key=F11
 
 ; Interface (client\ui.h). Name tags show up to tag_range metres away, smaller and fainter further off.
 tag_range=150
+; Name tag timing in ms (-200 to 200). Turning the camera, tags that trail their players need more, tags that
+; run ahead less; 0 draws them with the camera as the game reports it. The settings menu changes it live.
+tag_lead_ms=33
 ; The player list, top right (1/0), and the key that shows and hides it.
 players_list=1
 players_key=F3
