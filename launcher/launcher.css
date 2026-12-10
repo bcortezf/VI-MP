@@ -231,3 +231,22 @@ main.only-host .list, main.only-host .detail { display: none; }
 .host-status .log span { display: block; } .host-status .log span:last-child { color: var(--sand); }
 .host-status .enter .btn2.stop:hover { border-color: var(--danger); color: var(--danger); }
 .host-status .enter .btn2 { flex: 1; justify-content: center; }
+
+/* ---- updates: the card under the title bar, and the footer link ---- */
+footer a.upd { color: var(--mist); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+footer a.upd:hover { color: var(--sand); }
+footer a.upd.new { color: var(--flamingo); font-weight: 600; }
+#updbar { position: fixed; top: 52px; right: 18px; width: 380px; z-index: 9; background: var(--night-2); border: 1px solid var(--night-3);
+  border-top: 4px solid var(--flamingo); padding: 16px 18px; box-shadow: 0 12px 32px rgba(0,0,0,.5); animation: toast-in .18s ease-out; }
+#updbar[hidden] { display: none; }
+#updbar .upd-head { display: flex; align-items: baseline; gap: 10px; }
+#updbar .upd-head b { font-family: var(--display); font-weight: 900; font-style: italic; font-size: 24px; text-transform: uppercase; color: var(--sand); }
+#updbar .upd-head span { color: var(--mist); font-size: 13px; }
+#updbar ul { margin: 10px 0 0; padding-left: 18px; color: var(--mist); font-size: 13px; line-height: 1.5; }
+#updbar .upd-err { margin-top: 10px; color: var(--danger); font-size: 13px; }
+#updbar .upd-btns { display: flex; gap: 8px; margin-top: 14px; }
+#updbar .upd-btns .connect { flex: 1; height: 40px; font-size: 20px; display: flex; align-items: center; justify-content: center; }
+#updbar .upd-btns .btn2 { height: 40px; color: var(--mist); }
+#updbar .upd-foot { margin-top: 10px; color: var(--mist-2); font-size: 12px; }
+#updbar .upd-bar { margin-top: 12px; height: 6px; background: rgba(255,255,255,.08); }
+#updbar .upd-bar i { display: block; height: 100%; background: var(--flamingo); transition: width .2s; }

@@ -6,6 +6,8 @@
 //!   mode (freeroam by default) for the client. A launcher passes its own graphics as LARP_* variables
 //!   (they are kept) or as flags; `vimp` adds the multiplayer part.
 //! - `vimp host` / `bots`: vimp-server and vimp-bot, beside vimp.exe.
+//! - `vimp update`: the latest release from GitHub, put beside vimp.exe (update.rs). The window checks on
+//!   opening (config `auto_update`: auto, notify or off).
 //!
 //! Settings are in config.ini (`vimp config` says where). Std only.
 
@@ -13,6 +15,7 @@
 mod audio;
 mod hostcfg;
 mod ini;
+mod update;
 #[cfg(windows)]
 mod window;
 
@@ -41,6 +44,9 @@ vimp: VI:MP for larp (GTA VI multiplayer)
                                          run vimp-server here (--cfg: a server.cfg, e.g. the window's Host server one)
   vimp bots [vimp-bot options]           run vimp-bot here (test players)
   vimp config [key [value]]              show or change config.ini ([vimp] section)
+  vimp update [--check] [--force]        install the latest release from GitHub over this one (--check: only
+                                         say if there is one). The window checks when it opens:
+                                         `vimp config auto_update auto|notify|off` (default auto)
 
 play options:
   server               a saved name, host or host:port (default: config server, else 127.0.0.1:7788)
@@ -974,6 +980,61 @@ fn cmd_host(a: &mut Args) -> ExitCode {
     run_beside("vimp-server.exe", &args)
 }
 
+// ---- update -------------------------------------------------------------------------------------
+
+fn cmd_update(a: &mut Args) -> ExitCode {
+    let check = a.flag("--check");
+    let force = a.flag("--force");
+    a.done();
+    let dir = exe_dir();
+    let cur = update::current();
+    if update::dev_build(&dir) && !force {
+        return fail(format!(
+            "this vimp.exe was built from the repo ({}), so it does not update itself (--force installs the release over it)",
+            dir.display()
+        ));
+    }
+    println!("VI:MP {cur}: asking GitHub ({}) for the latest release...", update::REPO);
+    let rel = match update::latest() {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    if !update::newer(&rel.tag, &cur) && !force {
+        println!("{} is the latest: up to date.", rel.tag);
+        return ExitCode::SUCCESS;
+    }
+    if check {
+        println!("{} is out: {}\nRun `vimp update` to install it.", rel.tag, rel.page);
+        return ExitCode::SUCCESS;
+    }
+    let mut shown = 0;
+    let done = update::update(&rel, &dir, |s| println!("{s}"), |d, t| {
+        let pct = if t > 0 { d * 100 / t } else { 0 };
+        if pct >= shown + 10 || d == t {
+            shown = pct;
+            println!("  {pct}%  {:.1} of {:.1} MB", d as f64 / 1e6, t as f64 / 1e6);
+        }
+    });
+    match done {
+        Ok(done) => {
+            println!("Updated to {} in {}: {} replaced, {} new.", rel.tag, dir.display(), done.replaced.len(), done.added.len());
+            if !done.kept.is_empty() {
+                println!("Yours, kept as they are: {}", done.kept.join(", "));
+            }
+            // The new client goes into larp's mods now (vimp.ini there stays as it is).
+            let ctx = Ctx::load();
+            if let Ok(larp) = ctx.larp(None) {
+                match install(&ctx, &larp, false) {
+                    Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
+                    Err(e) => println!("  larp's mods: {e}"),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 // ---- config -------------------------------------------------------------------------------------
 
 fn cmd_config(ctx: &mut Ctx, a: &mut Args) -> ExitCode {
@@ -1090,6 +1151,10 @@ fn open_window(_: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // What a past update moved aside (vimp.exe.old...) can go now that it is not running.
+    if !update::dev_build(&exe_dir()) {
+        update::clean_old(&exe_dir());
+    }
     let mut a = Args(std::env::args().skip(1).collect());
     let Some(cmd) = (!a.0.is_empty()).then(|| a.0.remove(0)) else {
         // No command: the window (a double click in Explorer lands here).
@@ -1106,6 +1171,7 @@ fn main() -> ExitCode {
         "host" => cmd_host(&mut a),
         "bots" => run_beside("vimp-bot.exe", &a.0.clone()),
         "config" => cmd_config(&mut ctx, &mut a),
+        "update" | "upgrade" => cmd_update(&mut a),
         "window" | "ui" => {
             a.done();
             open_window(false)
