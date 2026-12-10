@@ -19,6 +19,9 @@
 //   Microphone and speakers (Settings): { cmd: 'audio_devices' } -> window.vimp.audio({ inputs, outputs: [{ id, name, default }] })
 //                    { cmd: 'mic_test', on, input, output, monitor, gain } -> window.vimp.level(0..1) 25 times a second (-1: failed)
 //                    { cmd: 'sound_test', output }   a two-note chime on those speakers
+//   Updates (GitHub releases): { cmd: 'update_check' } | { cmd: 'update_install' }
+//                    -> window.vimp.update({ status, current, latest, page, notes, progress, error, mode })
+//                    status: checking|current|available|downloading|installing|restarting|error|off|dev
 (() => {
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -31,7 +34,7 @@
     ['races', 'Racing', (s) => s.mode === 'races'], ['room', 'Has room', (s) => s.players < s.slots],
     ['open', 'No password', (s) => !s.locked],
   ];
-  const st = { servers: [], sel: null, view: 'all', filter: 'all', q: '', info: {} };
+  const st = { servers: [], sel: null, view: 'all', filter: 'all', q: '', info: {}, update: null, updHidden: false };
 
   const pingClass = (p) => (p == null ? '' : p < 80 ? 'p-ok' : p < 160 ? 'p-warn' : 'p-bad');
   const alive = (s) => s.ping != null;
@@ -103,6 +106,7 @@
     quality: [['', "larp's default"], ['native', 'Native'], ['quality', 'Quality'], ['balanced', 'Balanced'], ['performance', 'Performance'], ['ultra-performance', 'Ultra performance']],
     fg: [['', "larp's default"], ['off', 'Off'], ['2x', '2×'], ['3x', '3×'], ['4x', '4×']],
     controls: [['', "larp's default"], ['mnk', 'Mouse and keyboard'], ['pad', 'Controller']],
+    auto_update: [['auto', 'Install automatically'], ['notify', 'Tell me first'], ['off', 'Never check']],
   };
   // In game (the client's vimp.ini; the game's F2 menu has the same rows and picks a change up while playing).
   const ONOFF = [['1', 'On'], ['0', 'Off']];
@@ -133,13 +137,15 @@
       <label class="field"><input id="s-${k}" value="${esc(v[k])}" spellcheck="false"></label>${browse ? `<div class="btn2" data-browse="${k}">Browse</div>` : '<span></span>'}
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     const pick = (k, label, hint) => `<div class="row"><label for="s-${k}">${label}</label>
-      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || '') === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
+      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || (k === 'auto_update' ? 'auto' : '')) === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     $('#settings').innerHTML = `<h1>Settings</h1>
       <h2>Profile</h2>${text('name', 'Name', 'Shown over your head and in the player list.')}
       <h2>Game</h2>${text('larp', 'larp folder', 'The folder with bin\\larp.exe.', true)}${text('game', 'Game', 'game_scarlett_master.exe. Empty: the one larp knows (game-dir.txt).', true)}
       <h2>Graphics and controls</h2>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}
       ${pick('fg', 'Frame generation', 'Needs DLSS or FSR.')}${pick('controls', 'Controls')}
+      <h2>Updates</h2>${pick('auto_update', 'New versions', 'VI:MP looks for a new release on GitHub when it opens. Your config.ini, vimp.ini and server.cfg are never touched.')}
+      <div class="row"><label>Version</label><span class="note" id="upd-note">${esc(updNote())}</span><div class="btn2" id="upd-check2">Check now</div></div>
       <h2>In game</h2>${v.ingame ? '<div class="hint">Also in the game: F2. Saving here changes a running game within a second.</div>' + GAME.map((r) => gamePick(v.ingame, r)).join('') + audioRows(v.ingame) : '<div class="hint">Pick the larp folder first: these live in its mods\\vimp.ini.</div>'}
       <div class="save"><div class="connect" id="s-save"><span>Save</span></div></div>`;
   }
@@ -180,7 +186,7 @@
 
   const saveSettings = () => {
     const m = { cmd: 'settings' };
-    ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
+    ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls', 'auto_update'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
     document.querySelectorAll('[data-game]').forEach((el) => { m[el.id.slice(2)] = el.value; });
     send(m);
   };
@@ -351,7 +357,41 @@
     $('#footer').innerHTML = `
       <span><i class="p" style="${i.game ? '' : 'background:var(--danger)'}"></i>${i.game ? `Game found · <b>${esc(i.game)}</b>` : 'Game not found: pick the larp folder in Settings'}</span>
       ${i.client ? `<span>Client <b>${esc(i.client)}</b></span>` : ''}${i.vicehook ? `<span ${/^missing:/.test(i.vicehook) ? 'style="color:var(--danger)"' : ''}>ViceHook <b>${esc(i.vicehook)}</b></span>` : ''}
-      <span class="end">Fan project, not affiliated with Rockstar Games or Take-Two</span>`;
+      ${updFooter()}<span class="end">Fan project, not affiliated with Rockstar Games or Take-Two</span>`;
+  }
+
+  // ---- updates ----
+  const pct = (p) => `${Math.round((p || 0) * 100)}%`;
+  function updNote() {
+    const u = st.update; if (!u) return '';
+    const cur = `You have v${u.current}.`;
+    return {
+      checking: `${cur} Checking GitHub...`, current: `${cur} It is the latest.`, available: `${cur} v${u.latest} is out.`,
+      downloading: `Downloading v${u.latest}: ${pct(u.progress)}`, installing: `Installing v${u.latest}...`, restarting: 'Restarting...',
+      error: `${cur} Could not check: ${u.error || 'no answer'}`, off: `${cur} Checking is off.`, dev: `${cur} A build from the repo: it does not update itself.`,
+    }[u.status] || cur;
+  }
+  function updFooter() {
+    const u = st.update; if (!u) return '';
+    const link = u.status === 'available' ? `<a class="upd new" id="upd-install">Update to v${esc(u.latest)}</a>`
+      : u.status === 'downloading' ? `<a class="upd">Downloading ${pct(u.progress)}</a>`
+      : u.status === 'installing' || u.status === 'restarting' ? `<a class="upd">${u.status === 'installing' ? 'Installing...' : 'Restarting...'}</a>`
+      : u.status === 'checking' ? '<a class="upd">Checking...</a>' : u.status === 'dev' ? '<a class="upd">Dev build</a>' : '<a class="upd" id="upd-check">Check for updates</a>';
+    return `<span>VI:MP <b>v${esc(u.current)}</b> · ${link}</span>`;
+  }
+  function drawUpdate() {
+    const u = st.update || {}, bar = $('#updbar');
+    const busy = ['downloading', 'installing', 'restarting'].includes(u.status);
+    if (!(busy || (u.status === 'available' && !st.updHidden))) { bar.hidden = true; return; }
+    // The release notes: their first lines, as text.
+    const notes = String(u.notes || '').split(/\r?\n/).map((l) => l.replace(/^[#>*\-\s]+/, '').trim()).filter(Boolean).slice(0, 4);
+    bar.hidden = false;
+    bar.innerHTML = `<div class="upd-head"><b>VI:MP v${esc(u.latest)}</b><span>${busy ? esc(updNote()) : `is out · you have v${esc(u.current)}`}</span></div>
+      ${busy ? `<div class="upd-bar"><i style="width:${u.status === 'downloading' ? pct(u.progress) : '100%'}"></i></div>`
+        : `${notes.length ? `<ul>${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+        ${u.error ? `<div class="upd-err">${esc(u.error)}</div>` : ''}
+        <div class="upd-btns"><div class="connect" id="upd-install2"><span>Update now</span></div><div class="btn2 ghost" id="upd-later">Later</div></div>
+        <div class="upd-foot">VI:MP restarts to finish${st.info.hosting && st.info.hosting.running ? ', and the server you host stops' : ''}. Your settings stay.</div>`}`;
   }
 
   const connect = () => {
@@ -422,6 +462,9 @@
       if (t.closest('[data-cvrm]')) { syncConvars(); f.convars.splice([...document.querySelectorAll('#h-convars .cv')].indexOf(t.closest('.cv')), 1); return drawConvars(); }
       if (t.closest('[data-browse="res"]')) return send({ cmd: 'browse', what: 'resources' });
     }
+    if (t.closest('#upd-check') || t.closest('#upd-check2')) { st.updHidden = false; return send({ cmd: 'update_check' }); }
+    if (t.closest('#upd-install') || t.closest('#upd-install2')) { st.updHidden = false; return send({ cmd: 'update_install' }); }
+    if (t.closest('#upd-later')) { st.updHidden = true; return drawUpdate(); }
     if (t.closest('#s-save')) return saveSettings();
     if (t.closest('#a-mic')) return micTest(!st.micOn);
     if (t.closest('#a-play')) return send({ cmd: 'sound_test', output: ($('#g-voice_output_device') || {}).value || '' });
@@ -521,12 +564,21 @@
       $('#toasts').appendChild(el);
       setTimeout(() => { el.classList.add('gone'); setTimeout(() => el.remove(), 450); }, n.kind === 'bad' ? 9000 : 5000);
     },
+    update(u) {
+      const was = st.update && st.update.status;
+      st.update = u;
+      if (u.status === 'available' && was !== 'available' && was !== 'checking') st.updHidden = false;
+      drawFooter(); drawUpdate();
+      const n = $('#upd-note'); if (n) n.textContent = updNote();
+    },
     server(s) { const i = st.servers.findIndex((x) => x.id === s.id); if (i < 0) st.servers.push(s); else Object.assign(st.servers[i], s); drawList(); },
   };
 
   if (webview) { webview.addEventListener('message', (e) => { const m = e.data; if (m && window.vimp[m.fn]) window.vimp[m.fn](m.arg); }); send({ cmd: 'ready' }); }
   else {
     // Sample data.
+    window.vimp.update({ status: 'available', current: '0.2.1', latest: '0.2.2', mode: 'auto', page: 'https://github.com/bcortezf/VI-MP/releases/tag/v0.2.2',
+      notes: "## What's new\n- Updates itself from GitHub\n- Voice: mic test in Settings\n- Fixes for the server list" });
     window.vimp.audio({ inputs: [{ id: 'mic-1', name: 'Headset Microphone (Arctis 7 Chat)', default: true }, { id: 'mic-2', name: 'Microphone (Realtek(R) Audio)' }],
       outputs: [{ id: 'spk-1', name: 'Speakers (Realtek(R) Audio)', default: true }, { id: 'spk-2', name: 'Headphones (Arctis 7 Game)' }] });
     window.vimp.state({ profile: 'Alex', settings: { name: 'Alex', ingame: { debug: '0', tags: '1', tag_range: '150', players_list: '1', notices: '1', chat: '1', ui_scale: '1', voice: '1', voice_mode: 'ptt', voice_volume: '1', mic_gain: '1', voice_input_device: 'mic-2', voice_output_device: '' } },

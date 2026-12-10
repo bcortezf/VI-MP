@@ -74,6 +74,17 @@ server's spawn point. `--save` starts freeroam from your save, `--story` plays y
 launcher can call it with `--wait` and its own `LARP_*` variables, which are kept. `vimp host --lan --name Home --spawn x,y,z` runs the
 server here; the spawn point is where freeroam players start.
 
+## Updates
+
+A release of VI:MP updates itself from this repo's [GitHub releases](https://github.com/bcortezf/VI-MP/releases).
+When the window opens it asks for the latest release; if it is newer, it downloads its `*-windows-x64.zip`
+(checking GitHub's SHA-256), puts the new files beside `vimp.exe` and restarts. Your `config.ini`, the
+client's `vimp.ini` and the files already in the `server` folder (`server.cfg`, resources) are never
+replaced. Settings > Updates (or `vimp config auto_update auto|notify|off`) picks whether it installs on
+its own, only tells you, or never checks; "Check for updates" in the footer asks at any time. From a terminal:
+`vimp update --check` says if there is a new one, `vimp update` installs it. A `vimp.exe` built from the
+repo (`target\release`) does not update itself. It uses Windows' own `curl.exe`, `tar.exe` and `certutil.exe`.
+
 ## Test on one PC
 
 ```

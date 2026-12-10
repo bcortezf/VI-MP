@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ use wry::{WebContext, WebViewBuilder};
 
 use crate::hostcfg::{self, HostCfg};
 use crate::ini::Ini;
+use crate::update::{self, Release};
 use crate::{exe_dir, game_exe, host_cfg_path, jstr, now_ms, resolve, Ctx};
 use vimp_proto::{
     info_request, ServerInfo, DEFAULT_PORT, DEFAULT_RANGE, DEFAULT_TICK_HZ, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, VERSION,
@@ -417,7 +419,7 @@ fn host_cfg_from(msg: &str, base: HostCfg) -> (HostCfg, Vec<String>) {
 // ---- settings and profiles ------------------------------------------------------------------------
 
 /// The keys of config.ini the Settings screen edits. The graphics ones are passed to `vimp play`.
-const SETTINGS: [&str; 8] = ["name", "larp", "game", "resolution", "upscaler", "quality", "fg", "controls"];
+const SETTINGS: [&str; 9] = ["name", "larp", "game", "resolution", "upscaler", "quality", "fg", "controls", "auto_update"];
 const PLAY_OPTIONS: [(&str, &str); 5] =
     [("resolution", "--resolution"), ("upscaler", "--upscaler"), ("quality", "--quality"), ("fg", "--fg"), ("controls", "--controls")];
 
@@ -516,6 +518,9 @@ fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
         "quality" => one_of(&["native", "quality", "balanced", "performance", "ultra-performance"]),
         "fg" => one_of(&["off", "2x", "3x", "4x"]),
         "controls" => one_of(&["mnk", "pad"]),
+        // auto is the default: no key.
+        "auto_update" if v == "auto" => Ok(None),
+        "auto_update" => one_of(&["notify", "off"]),
         _ => Err(format!("unknown setting {key}")),
     }
 }
@@ -581,6 +586,11 @@ struct Host {
     hosted: Mutex<Option<Hosted>>,
     /// The microphone, while Settings tests it.
     mic: Mutex<Option<crate::audio::MicTest>>,
+    /// The page's `update` (JSON), sent again when the page (re)loads.
+    update: Mutex<String>,
+    /// The newer release the last check found.
+    release: Mutex<Option<Release>>,
+    updating: AtomicBool,
 }
 
 impl Host {
@@ -597,6 +607,18 @@ impl Host {
         match cmd.as_str() {
             "ready" => {
                 let _ = self.refresh.send(());
+                let u = self.update.lock().unwrap().clone();
+                if !u.is_empty() {
+                    self.eval(format!("window.vimp.update&&window.vimp.update({u})"));
+                }
+            }
+            "update_check" => {
+                let me = self.clone();
+                std::thread::spawn(move || me.check_update(true));
+            }
+            "update_install" => {
+                let me = self.clone();
+                std::thread::spawn(move || me.install_update());
             }
             "play" | "direct" => {
                 let Some(addr) = field(msg, if cmd == "play" { "id" } else { "addr" }) else { return };
@@ -833,6 +855,126 @@ impl Host {
         }
     }
 
+    /// The page's `update`: { status, current, latest, page, notes, progress, error, mode }. status: checking,
+    /// current, available, downloading, installing, restarting, error, off (auto_update=off) or dev (a build
+    /// from the repo, which does not update itself).
+    fn set_update(&self, status: &str, extra: &[(&str, String)]) {
+        let mut f = vec![
+            format!("\"status\":{}", jstr(status)),
+            format!("\"current\":{}", jstr(&update::current())),
+            format!("\"mode\":{}", jstr(update::mode(Ctx::load().get("auto_update")))),
+        ];
+        if let Some(r) = self.release.lock().unwrap().as_ref() {
+            f.push(format!("\"latest\":{},\"page\":{}", jstr(r.tag.trim_start_matches('v')), jstr(&r.page)));
+            let notes: String = r.notes.chars().take(1200).collect();
+            f.push(format!("\"notes\":{}", jstr(&notes)));
+        }
+        f.extend(extra.iter().map(|(k, v)| format!("{}:{v}", jstr(k))));
+        let json = format!("{{{}}}", f.join(","));
+        *self.update.lock().unwrap() = json.clone();
+        self.eval(format!("window.vimp.update&&window.vimp.update({json})"));
+    }
+
+    /// Asks GitHub for the latest release. On opening (`manual` false) only when auto_update is not off, and
+    /// with auto, installs it at once.
+    fn check_update(self: &Arc<Self>, manual: bool) {
+        if self.updating.load(Ordering::SeqCst) {
+            return;
+        }
+        if update::dev_build(&exe_dir()) {
+            self.set_update("dev", &[]);
+            if manual {
+                self.notice("info", "This vimp.exe was built from the repo, so it does not update itself. Releases do.");
+            }
+            return;
+        }
+        let mode = update::mode(Ctx::load().get("auto_update"));
+        if !manual && mode == "off" {
+            return self.set_update("off", &[]);
+        }
+        self.set_update("checking", &[]);
+        let cur = update::current();
+        match update::latest() {
+            Err(e) => {
+                self.set_update("error", &[("error", jstr(&e))]);
+                if manual {
+                    self.notice("bad", &format!("Cannot check for updates: {e}"));
+                }
+            }
+            Ok(rel) if update::newer(&rel.tag, &cur) => {
+                let tag = rel.tag.clone();
+                *self.release.lock().unwrap() = Some(rel);
+                self.set_update("available", &[]);
+                if !manual && mode == "auto" {
+                    self.notice("info", &format!("VI:MP {tag} is out: updating..."));
+                    self.install_update();
+                }
+            }
+            Ok(rel) => {
+                *self.release.lock().unwrap() = None;
+                self.set_update("current", &[]);
+                if manual {
+                    self.notice("ok", &format!("VI:MP {cur} is the latest ({} on GitHub).", rel.tag));
+                }
+            }
+        }
+    }
+
+    /// Downloads and installs the release the check found, then opens the new vimp.exe and closes this one.
+    fn install_update(self: &Arc<Self>) {
+        let Some(rel) = self.release.lock().unwrap().clone() else { return self.check_update(true) };
+        if self.updating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let dir = exe_dir();
+        let last = Mutex::new(Instant::now());
+        let result = update::update(
+            &rel,
+            &dir,
+            |step| {
+                if step.starts_with("Installing") {
+                    self.set_update("installing", &[]);
+                }
+            },
+            |done, total| {
+                let mut l = last.lock().unwrap();
+                if l.elapsed() >= Duration::from_millis(200) || done == total {
+                    *l = Instant::now();
+                    let p = if total > 0 { done as f64 / total as f64 } else { 0.0 };
+                    self.set_update("downloading", &[("progress", format!("{p:.3}"))]);
+                }
+            },
+        );
+        match result {
+            Ok(_) => {
+                self.set_update("restarting", &[]);
+                let exe = dir.join("vimp.exe");
+                let started = Command::new(&exe)
+                    .env("VIMP_UPDATED_FROM", update::current())
+                    .env("VIMP_WAIT_PID", std::process::id().to_string())
+                    .env_remove("VIMP_FAKE_VERSION")
+                    .stdin(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+                match started {
+                    // The new one waits for this one to be gone (VIMP_WAIT_PID).
+                    Ok(_) => {
+                        let _ = self.proxy.send_event(UserEvent::Win("close".into()));
+                    }
+                    Err(e) => {
+                        self.updating.store(false, Ordering::SeqCst);
+                        self.notice("ok", &format!("Updated to {}. Open VI:MP again to use it ({e}).", rel.tag));
+                    }
+                }
+            }
+            Err(e) => {
+                self.updating.store(false, Ordering::SeqCst);
+                self.set_update("available", &[("error", jstr(&e))]);
+                self.notice("bad", &format!("The update failed: {e}"));
+            }
+        }
+    }
+
     /// On opening: ViceHook.dll and vimp.asi go into larp\mods if they are missing or another version, so
     /// Connect finds them ready. Says so when it copied something or cannot.
     fn check_client(&self) {
@@ -976,6 +1118,22 @@ extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
     fn GlobalLock(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GlobalUnlock(h: *mut core::ffi::c_void) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+    fn WaitForSingleObject(h: *mut core::ffi::c_void, ms: u32) -> u32;
+    fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+}
+
+/// After an update, the old vimp.exe closes as the new one opens: wait (5 s at most) until it is gone, so
+/// the two never share the window's WebView2 folder.
+fn wait_for_old(pid: u32) {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if !h.is_null() {
+        unsafe {
+            WaitForSingleObject(h, 5000);
+            CloseHandle(h);
+        }
+    }
 }
 
 #[link(name = "user32")]
@@ -1138,6 +1296,13 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
     if from_explorer {
         drop_own_console();
     }
+    if let Some(pid) = std::env::var("VIMP_WAIT_PID").ok().and_then(|p| p.parse().ok()) {
+        wait_for_old(pid);
+    }
+    // Set by the vimp.exe that installed this one; not for the programs we start.
+    let updated_from = std::env::var("VIMP_UPDATED_FROM").ok();
+    std::env::remove_var("VIMP_UPDATED_FROM");
+    std::env::remove_var("VIMP_WAIT_PID");
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -1151,7 +1316,15 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot open the window: {e}"))?;
 
     let (refresh, wake) = channel::<()>();
-    let host = Arc::new(Host { proxy: proxy.clone(), refresh, hosted: Mutex::new(None), mic: Mutex::new(None) });
+    let host = Arc::new(Host {
+        proxy: proxy.clone(),
+        refresh,
+        hosted: Mutex::new(None),
+        mic: Mutex::new(None),
+        update: Mutex::new(String::new()),
+        release: Mutex::new(None),
+        updating: AtomicBool::new(false),
+    });
 
     // The server list, every few seconds or when something changed.
     {
@@ -1159,6 +1332,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         // VIMP_UI_EVAL: a script run once after the first list, to drive the page in tests.
         let mut test = std::env::var("VIMP_UI_EVAL").ok();
         let mut checked = false;
+        let mut updated_from = updated_from;
         std::thread::spawn(move || loop {
             match wake.recv_timeout(Duration::from_secs(4)) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -1168,6 +1342,11 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
             if !checked {
                 checked = true;
                 host.check_client();
+                if let Some(from) = updated_from.take() {
+                    host.notice("ok", &format!("Updated: VI:MP {from} to {}.", update::current()));
+                }
+                let h = host.clone();
+                std::thread::spawn(move || h.check_update(false));
             }
             let state = state_json(&Ctx::load(), &host.hosting_json());
             host.eval(format!("window.vimp&&window.vimp.state({state})"));
@@ -1260,6 +1439,9 @@ mod tests {
         assert_eq!(check_setting("upscaler", ""), Ok(None));
         assert_eq!(check_setting("name", "  Lu[c]ia=  "), Ok(Some("Lucia".into())));
         assert!(check_setting("larp", "C:\\nowhere").is_err());
+        assert_eq!(check_setting("auto_update", "auto"), Ok(None));
+        assert_eq!(check_setting("auto_update", "off"), Ok(Some("off".into())));
+        assert!(check_setting("auto_update", "sometimes").is_err());
     }
 
     #[test]
