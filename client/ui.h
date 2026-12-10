@@ -340,7 +340,10 @@ std::wstring compose(wchar_t dead, wchar_t c) {
 // game got (the chat then made no / or ? on a Spanish keyboard, 2026-12-10), so both are asked.
 bool g_modDown[256] = {};
 
-bool modHeld(int vk) { return g_modDown[vk] || (GetAsyncKeyState(vk) & 0x8000); }
+bool g_capsOn = false;  // Caps Lock as the key events toggled it (GetKeyState's toggle may be stale too)
+bool g_capsSeen = false;
+
+bool modHeld(int vk) { return g_modDown[vk] || (GetAsyncKeyState(vk) & 0x8000) || (GetKeyState(vk) & 0x8000); }
 
 // The keyboard layout to read keys with: the foreground window's (what the player types with), else the
 // game window's, else ours.
@@ -358,7 +361,7 @@ std::wstring keyChars(DWORD vk, BYTE scan, bool& dead) {
     if (shift) st[VK_SHIFT] = st[VK_LSHIFT] = 0x80;
     if (ctrl) st[VK_CONTROL] = st[VK_LCONTROL] = 0x80;
     if (alt) st[VK_MENU] = st[VK_RMENU] = 0x80;
-    if (GetKeyState(VK_CAPITAL) & 1) st[VK_CAPITAL] = 1;
+    if (g_capsSeen ? g_capsOn : (GetKeyState(VK_CAPITAL) & 1)) st[VK_CAPITAL] = 1;
     // Ctrl alone makes control characters; AltGr (Ctrl+Alt) makes @, # and the like.
     if (ctrl && !alt) return L"";
     if (vk == VK_DIVIDE) return L"/";  // the keypad's /, whatever the layout
@@ -384,7 +387,19 @@ void onKey(DWORD key, WORD, BYTE scan, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
     switch (key) {
     case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
     case VK_MENU: case VK_LMENU: case VK_RMENU:
+        if (!isUp && !g_modDown[key]) {
+            static int seen = 0;
+            if (seen++ < 2) logf("chat: modifier 0x%02X seen by the key handler", (unsigned)key);
+        }
         g_modDown[key] = !isUp;
+        // Shift alone: the plain and the sided codes go up together (a release may come as either one).
+        if (isUp && (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT)) g_modDown[VK_SHIFT] = g_modDown[VK_LSHIFT] = g_modDown[VK_RSHIFT] = false;
+        return;
+    case VK_CAPITAL:
+        if (!isUp && !wasDown) {
+            g_capsOn = g_capsSeen ? !g_capsOn : !(GetKeyState(VK_CAPITAL) & 1);
+            g_capsSeen = true;
+        }
         return;
     }
     if (!g_chatOn || isUp || g_menuOpen) return;
