@@ -26,6 +26,8 @@ use vimp_proto::{
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
 /// Long enough for a game that stalls while it loads or makes a ped (the client pings from its own thread).
 pub const TIMEOUT_MS: u64 = 20_000;
+/// The drop reason of a session replaced by the same player joining again (FiveM: "Reconnecting").
+pub const RECONNECTED: &str = "reconnecting";
 /// Entries per snapshot datagram (43 bytes each: under 1200 bytes).
 pub const PER_PACKET: usize = 27;
 /// Entities a player may claim besides its own.
@@ -498,6 +500,23 @@ impl Core {
     }
 
     fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, now: u64) {
+        let license = key.map(|k| ident::license(&k));
+        // Coming back after a crash or a lost connection: the old session would linger until it times
+        // out (TIMEOUT_MS), as a frozen copy that also takes a slot. FiveM drops it at once
+        // ("Reconnecting"); so do we. Same install key AND same name, so two games on one PC (one
+        // install, two names) do not throw each other out.
+        if let Some(lic) = license.as_deref() {
+            let trimmed = name.trim();
+            let old: Vec<u16> = self
+                .players
+                .iter()
+                .filter(|(_, p)| p.addr != from && p.license.as_deref() == Some(lic) && p.name.eq_ignore_ascii_case(trimmed))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in old {
+                self.drop_player(id, RECONNECTED);
+            }
+        }
         if self.players.len() >= self.cfg.max {
             self.send(from, &Msg::Refuse { reason: "server full".into() });
             return;
@@ -527,7 +546,7 @@ impl Core {
                 voice_window: (0, 0),
                 voice_muted: false,
                 voice_ack_at: 0,
-                license: key.map(|k| ident::license(&k)),
+                license,
                 vehicles: false,
             },
         );
@@ -690,7 +709,9 @@ impl Core {
         let Some(p) = self.players.remove(&id) else { return };
         self.by_addr.remove(&p.addr);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
-        self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
+        if why != RECONNECTED {
+            self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
+        }
         self.script_in.push(ScriptIn::Dropped { id, reason: why.to_string() });
         // Its seats go free.
         let mut freed = Vec::new();
