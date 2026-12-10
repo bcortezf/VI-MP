@@ -64,6 +64,10 @@ car_command=1
 car_fallback=0xAB8A9425D879B1C4
 ; Metres of the game's own cars cleared where a remote player's car appears (0: off).
 car_clear=4
+; How a remote car's copy is turned: rad (pitch, roll and heading as sent, radians in this build), deg (the
+; same as degrees, if the log's "car N: rot sent ... vs shown ..." says SET_ENTITY_ROTATION wants them) or flat
+; (heading only, its wheels on our ground do the rest).
+car_rot=rad
 ; Text chat (1/0) and the key that opens it: Enter (default), a letter, a digit or F1-F24.
 chat=1
 chat_key=Enter

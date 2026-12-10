@@ -94,6 +94,7 @@ struct Settings {
     float mirrorOffset[2] = {2.0f, 0.0f};
     float mirrorVehOffset[2] = {5.0f, 0.0f};  // the mirror's copy of our car: further aside
     bool record = false;                     // record=1: our state at 20 Hz into vimp-rec-<name>.csv
+    int carRot = 0;                          // car_rot: 0 rad, 1 deg, 2 flat (heading only)
     int jumpMode = 5;                        // jump_mode=5 (follow the sender's height: 3 of 3 in game), test, or 0..5
     bool placeClear = false;                 // place_clear=1: clear the walk order before placing from far
     bool aimFace = true;                     // aim_face=0: the copy does not turn to the aim point
@@ -252,6 +253,13 @@ void loadSettings() {
     std::string jm = iniString("jump_mode", "5");
     g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 15);  // 0-12, see kJumpWayCount
     g_cfg.debug = iniString("debug", "0") == "1";
+    {
+        // car_rot: how a remote car's copy is turned. rad (default): SET_ENTITY_ROTATION gets the pose's pitch, roll
+        // and heading as they come (radians in this build); deg: the same times 57.3, in case SET_ENTITY_ROTATION
+        // wants degrees; flat: heading only (SET_ENTITY_HEADING), pitch and roll left to its wheels on our ground.
+        std::string cr = iniString("car_rot", "rad");
+        g_cfg.carRot = cr == "deg" ? 1 : cr == "flat" ? 2 : 0;
+    }
     {
         std::string dp = iniString("disable_phone", "1");
         g_phoneOff = dp != "0";
@@ -496,7 +504,7 @@ struct MyVehicle {
     bool modelSent = false;
     uint64_t lastNear = 0;
     float prev[3] = {0, 0, 0};
-    uint64_t prevT = 0;
+    uint64_t prevT = 0, rotSaid = 0;
     uint16_t epoch = 0;   // the server's count of hand-overs (KIND_OWNER): our MOVEs of it carry it
     bool handed = false;  // the server handed it to us (it was someone else's copy)
 };
@@ -1144,9 +1152,12 @@ void receiveAll(uint64_t now) {
 }
 
 // ---- interpolation ------------------------------------------------------------------------------
+// Angles are radians in this build (headings, and the rotations GET_ENTITY_ROTATION gives). This used to wrap in
+// degrees: a slightly negative pitch (-0.02) came out as 359.98, which SET_ENTITY_ROTATION took as 359.98 rad =
+// 1.84 rad (105 degrees): a remote car stood on its tail whenever its pitch was below zero (2026-12-10, 19:58).
 float angleLerp(float a, float b, float t) {
-    float d = std::fmod(b - a + 540.0f, 360.0f) - 180.0f;
-    return std::fmod(a + d * t + 360.0f, 360.0f);
+    float d = std::remainder(b - a, 6.2831853f);  // the short way round, in (-pi, pi]
+    return a + d * t;
 }
 
 // Where the remote is drawn now on its timeline: `delay_ms` behind the shared clock
@@ -1619,7 +1630,12 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         if (rm.carPlaced) ++rm.car.snaps;
         rm.carPlaced = true;
     }
-    vh::invoke<void>(0x0121BBE16337CEB2ull, rm.ped, vec(p.rot[0], p.rot[1], p.heading), 2, TRUE);  // SET_ENTITY_ROTATION
+    if (g_cfg.carRot == 2) {
+        ENTITY::SET_ENTITY_HEADING(rm.ped, p.heading);
+    } else {
+        float k = g_cfg.carRot == 1 ? 57.29578f : 1.0f;
+        vh::invoke<void>(0x0121BBE16337CEB2ull, rm.ped, vec(p.rot[0] * k, p.rot[1] * k, p.heading * k), 2, TRUE);  // SET_ENTITY_ROTATION
+    }
     float vx = p.vel[0], vy = p.vel[1], vz = p.vel[2];
     if (!snap) {
         float pull = g_cfg.carPull, cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
@@ -1646,6 +1662,12 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     cs.speedSum += std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
     if (!rm.carSince) rm.carSince = now;
     if (now - rm.carSince >= 1000 && cs.n) {
+        {
+            Vector3 r = vh::invoke<Vector3>(0x3CD34B701F635079ull, rm.ped, 2);  // GET_ENTITY_ROTATION
+            logf("car %u: rot sent p/r/y %.3f/%.3f/%.3f vs shown %.3f/%.3f/%.3f (heading %.3f, car_rot=%s)", id, p.rot[0],
+                 p.rot[1], p.heading, r.x, r.y, r.z, ENTITY::GET_ENTITY_HEADING(rm.ped),
+                 g_cfg.carRot == 1 ? "deg" : g_cfg.carRot == 2 ? "flat" : "rad");
+        }
         double speed = cs.speedSum / cs.n;
         if (speed > 0.5 || cs.snaps || cs.errMax > 0.5 || g_cfg.observe)
             logf("car %u: off its pose %.2f m (max %.2f) across, %.2f m above our ground (max %.2f), its pose %.2f m; "
@@ -2975,6 +2997,10 @@ void sendStage2(Ped me, uint64_t now) {
         Vector3 r = vh::invoke<Vector3>(0x3CD34B701F635079ull, mv.veh, 2);  // GET_ENTITY_ROTATION
         vp.rot[0] = r.x;
         vp.rot[1] = r.y;
+        if (now - mv.rotSaid >= 1000 && mv.net) {
+            mv.rotSaid = now;
+            logf("our car %u: rot sent p/r/y %.3f/%.3f/%.3f (GET_ENTITY_ROTATION z %.3f)", mv.net, r.x, r.y, vp.heading, r.z);
+        }
         if (mv.prevT && now > mv.prevT) {
             float dt = static_cast<float>(now - mv.prevT) / 1000.0f;
             for (int k = 0; k < 3; ++k) vp.vel[k] = (vp.pos[k] - mv.prev[k]) / dt;
