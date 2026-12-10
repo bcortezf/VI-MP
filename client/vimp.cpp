@@ -159,6 +159,7 @@ int keyByName(std::string k) {
 }
 namespace phone { bool command(const std::string& line); }
 namespace clearworld { bool command(const std::string& line); }
+namespace actionprobe { bool command(const std::string& line); }
 
 FILE* g_log = nullptr;
 const char* g_step = "";   // what tick() is doing now, for the "pause:" line
@@ -2979,7 +2980,7 @@ void markStep(Ped me) {
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
-    if (entsCommand(line) || markCommand(line) || phone::command(line) || clearworld::command(line) || gamescripts::command(line)) return;
+    if (entsCommand(line) || markCommand(line) || phone::command(line) || clearworld::command(line) || actionprobe::command(line) || gamescripts::command(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
     logf("chat: sent %zu bytes", line.size());
 }
@@ -4085,6 +4086,7 @@ void observeStep(Ped me, uint64_t now) {
 #include "freeroam.h"
 #include "population.h"
 #include "clearworld.h"
+#include "actionprobe.h"
 #include "phone.h"
 
 void tickBody();
@@ -4105,6 +4107,7 @@ void tickBody() {
     phone::step(me, now);
     population::step(me, now);
     clearworld::step(me, now);
+    actionprobe::step(me, now);
     gamescripts::step(me, now);
     g_carMe = me;  // spawnWorker makes the car
     scripts::tick();
