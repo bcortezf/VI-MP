@@ -20,7 +20,7 @@
 //                    { cmd: 'mic_test', on, input, output, monitor, gain } -> window.vimp.level(0..1) 25 times a second (-1: failed)
 //                    { cmd: 'sound_test', output }   a two-note chime on those speakers
 //   Updates (GitHub releases): { cmd: 'update_check' } | { cmd: 'update_install' }
-//                    -> window.vimp.update({ status, current, latest, page, notes, progress, error, mode })
+//                    -> window.vimp.update({ status, current, latest, beta, page, notes, progress, error, mode, channel })
 //                    status: checking|current|available|downloading|installing|restarting|error|off|dev
 (() => {
   const $ = (s) => document.querySelector(s);
@@ -107,6 +107,7 @@
     fg: [['', "larp's default"], ['off', 'Off'], ['2x', '2×'], ['3x', '3×'], ['4x', '4×']],
     controls: [['', "larp's default"], ['mnk', 'Mouse and keyboard'], ['pad', 'Controller']],
     auto_update: [['auto', 'Install automatically'], ['notify', 'Tell me first'], ['off', 'Never check']],
+    update_channel: [['stable', 'Stable'], ['beta', 'Beta (test versions)']],
   };
   // In game (the client's vimp.ini; the game's F2 menu has the same rows and picks a change up while playing).
   const ONOFF = [['1', 'On'], ['0', 'Off']];
@@ -137,7 +138,7 @@
       <label class="field"><input id="s-${k}" value="${esc(v[k])}" spellcheck="false"></label>${browse ? `<div class="btn2" data-browse="${k}">Browse</div>` : '<span></span>'}
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     const pick = (k, label, hint) => `<div class="row"><label for="s-${k}">${label}</label>
-      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || (k === 'auto_update' ? 'auto' : '')) === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
+      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || ({ auto_update: 'auto', update_channel: 'stable' }[k] || '')) === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     $('#settings').innerHTML = `<h1>Settings</h1>
       <h2>Profile</h2>${text('name', 'Name', 'Shown over your head and in the player list.')}
@@ -145,6 +146,7 @@
       <h2>Graphics and controls</h2>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}
       ${pick('fg', 'Frame generation', 'Needs DLSS or FSR.')}${pick('controls', 'Controls')}
       <h2>Updates</h2>${pick('auto_update', 'New versions', 'VI:MP looks for a new release on GitHub when it opens. Your config.ini, vimp.ini and server.cfg are never touched.')}
+      ${pick('update_channel', 'Channel', 'Stable: the releases everyone plays. Beta: test versions from the develop branch before they reach Stable; they can break. Going back to Stable waits for the next stable version.')}
       <div class="row"><label>Version</label><span class="note" id="upd-note">${esc(updNote())}</span><div class="btn2" id="upd-check2">Check now</div></div>
       <h2>In game</h2>${v.ingame ? '<div class="hint">Also in the game: F2. Saving here changes a running game within a second.</div>' + GAME.map((r) => gamePick(v.ingame, r)).join('') + audioRows(v.ingame) : '<div class="hint">Pick the larp folder first: these live in its mods\\vimp.ini.</div>'}
       <div class="save"><div class="connect" id="s-save"><span>Save</span></div></div>`;
@@ -186,7 +188,7 @@
 
   const saveSettings = () => {
     const m = { cmd: 'settings' };
-    ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls', 'auto_update'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
+    ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls', 'auto_update', 'update_channel'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
     document.querySelectorAll('[data-game]').forEach((el) => { m[el.id.slice(2)] = el.value; });
     send(m);
   };
@@ -377,16 +379,16 @@
       : u.status === 'downloading' ? `<a class="upd">Downloading ${pct(u.progress)}</a>`
       : u.status === 'installing' || u.status === 'restarting' ? `<a class="upd">${u.status === 'installing' ? 'Installing...' : 'Restarting...'}</a>`
       : u.status === 'checking' ? '<a class="upd">Checking...</a>' : u.status === 'dev' ? '<a class="upd">Dev build</a>' : '<a class="upd" id="upd-check">Check for updates</a>';
-    return `<span>VI:MP <b>v${esc(u.current)}</b> · ${link}</span>`;
+    return `<span>VI:MP <b>v${esc(u.current)}</b>${u.channel === 'beta' ? ' <em class="beta">Beta</em>' : ''} · ${link}</span>`;
   }
   function drawUpdate() {
     const u = st.update || {}, bar = $('#updbar');
     const busy = ['downloading', 'installing', 'restarting'].includes(u.status);
     if (!(busy || (u.status === 'available' && !st.updHidden))) { bar.hidden = true; return; }
     // The release notes: their first lines, as text.
-    const notes = String(u.notes || '').split(/\r?\n/).map((l) => l.replace(/^[#>*\-\s]+/, '').trim()).filter(Boolean).slice(0, 4);
+    const notes = String(u.notes || '').split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/^[#>*\-\s]+/, '').trim()).filter(Boolean).slice(0, 4);
     bar.hidden = false;
-    bar.innerHTML = `<div class="upd-head"><b>VI:MP v${esc(u.latest)}</b><span>${busy ? esc(updNote()) : `is out · you have v${esc(u.current)}`}</span></div>
+    bar.innerHTML = `<div class="upd-head"><b>VI:MP v${esc(u.latest)}</b>${u.beta ? '<em class="beta">Beta</em>' : ''}<span>${busy ? esc(updNote()) : `is out · you have v${esc(u.current)}`}</span></div>
       ${busy ? `<div class="upd-bar"><i style="width:${u.status === 'downloading' ? pct(u.progress) : '100%'}"></i></div>`
         : `${notes.length ? `<ul>${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
         ${u.error ? `<div class="upd-err">${esc(u.error)}</div>` : ''}
