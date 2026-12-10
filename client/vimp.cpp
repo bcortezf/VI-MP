@@ -2087,9 +2087,11 @@ void drawDebug(Ped me, uint64_t now) {
 const uint64_t kCarModels[] = {0xAB8A9425D879B1C4ull, 0xC90B5928E300DA7Full, 0x6CA96923A869BA29ull, 0xC6046E50D9AAB079ull};
 uint64_t g_carAsk = 0;
 
+// "/car", "/car 2", "/car 0x..." and the same without the slash (a keyboard whose / the chat missed).
 bool carCommand(const std::string& line) {
-    if (!g_cfg.carCommand || line.rfind("/car", 0) != 0 || (line.size() > 4 && line[4] != ' ')) return false;
-    std::string arg = line.size() > 5 ? line.substr(5) : "";
+    size_t at = line.rfind("/car", 0) == 0 ? 4 : line.rfind("car", 0) == 0 ? 3 : 0;
+    if (!g_cfg.carCommand || !at || (line.size() > at && line[at] != ' ')) return false;
+    std::string arg = line.size() > at + 1 ? line.substr(at + 1) : "";
     while (!arg.empty() && arg[0] == ' ') arg.erase(0, 1);
     uint64_t model = kCarModels[0];
     if (arg.rfind("0x", 0) == 0 || arg.rfind("0X", 0) == 0) model = std::strtoull(arg.c_str(), nullptr, 16);
