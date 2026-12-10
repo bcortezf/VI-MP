@@ -6,6 +6,10 @@
 # -Scene settings instead opens the settings menu (F2), changes the debug panel there, then changes vimp.ini through the
 # launcher's Settings while the game runs. mods\vimp.ini is put back afterwards too.
 #
+# -Scene voice: the game talks a test tone 3 s of every 5 (dev=1, voice_test_tone=1) and a voice_test player talks to
+# everyone, so the voice chip (TALKING, HEARD BY), the talking players and the tags show without a person; then the
+# F2 menu's microphone rows (level, hear yourself, test sound) and the launcher's microphone test.
+#
 #   powershell -ExecutionPolicy Bypass -File tools\ui-test.ps1 [-Minutes 3] [-Say "hello everyone"] [-Scene chat|settings]
 param(
     [int]$Minutes = 3,
@@ -13,8 +17,9 @@ param(
     [string]$Name = 'Player',
     [string]$Say = 'hello everyone, heading to the port',
     [string]$Extra = '',
-    [ValidateSet('chat', 'settings')][string]$Scene = 'chat',
-    [double]$Ahead = 4.5
+    [ValidateSet('chat', 'settings', 'voice')][string]$Scene = 'chat',
+    [double]$Ahead = 4.5,
+    [string]$Who = 'ui-test'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -70,7 +75,7 @@ while ((Test-Path $lock) -or (Test-Path ($lock -replace '\.txt$', '2.txt')) -or 
     Start-Sleep 15; $waited += 15
     if ($waited -ge 2400) { Note 'Still busy after 40 min: not testing.'; exit 2 }
 }
-"VI:MP UI test (text chat thread) - started $(Get-Date -Format s), up to ~15 min" | Set-Content $lock
+"VI:MP UI test ($Scene, $Who) - started $(Get-Date -Format s), up to ~15 min" | Set-Content $lock
 Note 'Lock taken.'
 
 $cfg = Get-Content "$env:LOCALAPPDATA\AmericasLauncher\instances.json" -Raw | ConvertFrom-Json
@@ -187,6 +192,46 @@ try {
         if (-not $center) { Note 'The camera did not get behind the player: bots next to them.' }
         StartBots $center
         Start-Sleep 14   # the bots join and say their first lines
+        if ($Scene -eq 'voice') {
+            $ta = @('--talk', '127.0.0.1:7799', '300'); if ($center) { $ta += $center }
+            $script:procs += Start-Process "$root\build\client\Release\voice_test.exe" -ArgumentList $ta -PassThru -WindowStyle Hidden `
+                -RedirectStandardOutput "$out\talker.txt" -RedirectStandardError "$out\talker-err.txt"
+            Note 'A voice_test player talks to everyone (two notes).'
+            Start-Sleep 4
+            for ($k = 1; $k -le 8; $k++) { Front | Out-Null; [U]::Turn(2, 1); Start-Sleep -Milliseconds 1300; Shot ('voice-{0:D2}' -f $k) }
+            # The menu: F2, then down to the microphone level (row 14), hear yourself, test the speakers.
+            Front | Out-Null; [U]::TapVk(0x71); Start-Sleep 2
+            for ($k = 0; $k -lt 13; $k++) { [U]::TapVk(0x28) }
+            Start-Sleep 1; Shot 'voice-menu-01-level'
+            Start-Sleep 2; Shot 'voice-menu-02-level'
+            [U]::TapVk(0x28); [U]::TapVk(0x27); Start-Sleep 1; Shot 'voice-menu-03-hear-yourself'
+            [U]::TapVk(0x28); [U]::TapVk(0x0D); Start-Sleep 0.3; Shot 'voice-menu-04-test-sound'
+            [U]::TapVk(0x26); [U]::TapVk(0x26); [U]::TapVk(0x26); Start-Sleep 1; Shot 'voice-menu-05-devices'
+            [U]::TapVk(0x1B); Start-Sleep 2; Shot 'voice-menu-06-closed'
+            # The launcher's microphone test (its own config, pointing at this larp); nothing is saved.
+            $cfgDir = "$out\launcher"; New-Item -ItemType Directory -Force $cfgDir | Out-Null
+            "[vimp]`r`nlarp=$runner`r`nname=$Name`r`n" | Set-Content "$cfgDir\config.ini" -Encoding ASCII
+            $eval = "setTimeout(function(){document.querySelector('[data-view=settings]').click();setTimeout(function(){" +
+                "document.querySelector('#a-meter').scrollIntoView({block:'center'});document.querySelector('#a-mic').click();" +
+                "document.querySelector('#a-play').click();},1500);},500)"
+            $li = New-Object System.Diagnostics.ProcessStartInfo "$root\target\release\vimp.exe"
+            $li.UseShellExecute = $false; $li.EnvironmentVariables['VIMP_CONFIG'] = "$cfgDir\config.ini"; $li.EnvironmentVariables['VIMP_UI_EVAL'] = $eval
+            $launcher = [System.Diagnostics.Process]::Start($li); $procs += $launcher
+            Start-Sleep 6
+            $lw = $null; for ($k = 0; $k -lt 10 -and -not $lw; $k++) { $launcher.Refresh(); if ($launcher.MainWindowHandle -ne 0) { $lw = $launcher.MainWindowHandle } else { Start-Sleep 1 } }
+            if ($lw) {
+                [U]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [U]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); [U]::SetForegroundWindow($lw) | Out-Null; Start-Sleep 1
+                $r = New-Object U+RECT; [U]::GetClientRect($lw, [ref]$r) | Out-Null
+                $pt = New-Object U+POINT; [U]::ClientToScreen($lw, [ref]$pt) | Out-Null
+                $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+                $gr = [System.Drawing.Graphics]::FromImage($bmp); $gr.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size)
+                $bmp.Save("$out\voice-launcher.png", [System.Drawing.Imaging.ImageFormat]::Png); $gr.Dispose(); $bmp.Dispose()
+                Note 'Screenshot voice-launcher'
+            } else { Note 'The launcher window did not show.' }
+            try { $launcher.Kill() } catch {}
+            Select-String "$mods\$vlog" -Pattern 'voice:|settings:' | Select-Object -Last 30 | ForEach-Object { Note $_.Line }
+            return
+        }
         if ($Scene -eq 'settings') {
             # The menu: F2 opens it on the first row (debug panel, off in tests); Right turns it on; Esc closes.
             Front | Out-Null; [U]::Turn(2, 1)
