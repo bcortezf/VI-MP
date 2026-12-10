@@ -73,8 +73,26 @@ SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit).
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone
-else's vehicle only says so in its VEHICLE node. The owner stays the owner: there is no handing over
-yet.
+else's vehicle only says so in its VEHICLE node.
+
+Vehicles handed over (the idea comes from SixM's server-side vehicle owner and seats; no code was taken).
+A client that sends blob HELLO_VEHICLES (10) after WELCOME, to a server that answers it with the same
+blob, takes part; an older client or server ignores the blob and everything stays as above.
+- The server decides whose game drives (simulates and reports) each vehicle: whoever sits at the wheel;
+  when the driver gets out, the nearest player within 150 m; when the owner leaves, the nearest, else the
+  server keeps it still (owner 0) for up to 5 minutes. An older client keeps its own vehicles and is
+  handed none.
+- Each hand-over raises the vehicle's epoch and is told with blob OWNER (11): u16 vehicle, u16 owner (0:
+  the server), u16 epoch, u8 reason (1 new driver, 2 nearest after the driver got out, 3 owner left,
+  4 the last owner sent no pose; 0 the state as it is, when the vehicle comes into range). A client that
+  takes part puts the epoch after the pose of its vehicle MOVEs (u16; an older server does not read it),
+  and the server drops a MOVE with another epoch. A new owner that sends no pose of it within 2 s loses
+  it to the next nearest, or to the server.
+- Seats: SEAT_REQUEST (12, client): u16 vehicle, i8 seat, u8 1 take / 0 leave. SEAT (13, server): u16
+  vehicle, i8 seat, u16 player (0: free), u8 result: 0 the seat's state (to everyone who takes part and
+  sees the vehicle), or to the asker alone 1 taken (by player), 2 too far (over 12 m), 3 no such vehicle.
+  A seat asked for is held 10 s for the player's VEHICLE node to say they sit there; the VEHICLE node
+  also fills and frees seats. Asking for the wheel of a vehicle with no driver hands it over.
 
 Blobs (`proto/src/blob.rs`) carry what does not fit in one item: resource files and script events.
 The lane is in order, so the receiver appends pieces until one has `more` 0. Strings inside a blob are a
@@ -89,6 +107,10 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 5 | STOP | resource name | server: stop it |
 | 8 | CHAT | client: the line (UTF-8). Server: u16 sender's player id (0: the server), string name, string line | both ways: text chat (below) |
 | 9 | HELLO_CHAT | (none) | client: I show chat. Until then the server sends this client no CHAT |
+| 10 | HELLO_VEHICLES | (none) | both ways: I take part in vehicles handed over (below) |
+| 11 | OWNER | u16 vehicle, u16 owner, u16 epoch, u8 reason | server |
+| 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take | client |
+| 13 | SEAT | u16 vehicle, i8 seat, u16 player, u8 result | server |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
