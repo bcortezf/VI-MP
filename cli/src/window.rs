@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -623,6 +623,10 @@ impl Host {
                 let me = self.clone();
                 std::thread::spawn(move || me.install_update());
             }
+            "update_restart" => {
+                let me = self.clone();
+                std::thread::spawn(move || me.restart());
+            }
             "play" | "direct" => {
                 let Some(addr) = field(msg, if cmd == "play" { "id" } else { "addr" }) else { return };
                 let addr = addr.trim().to_string();
@@ -932,6 +936,22 @@ impl Host {
     }
 
     /// Downloads and installs the release the check found, then opens the new vimp.exe and closes this one.
+    /// After an update: opens the new vimp.exe, which waits for this one to be gone (VIMP_WAIT_PID), and
+    /// closes this window. When Windows will not start it, the page shows "updated" with a Restart now
+    /// button (`update_restart`) instead.
+    fn restart(self: &Arc<Self>) {
+        self.set_update("restarting", &[]);
+        match relaunch(&exe_dir().join("vimp.exe")) {
+            Ok(()) => {
+                let _ = self.proxy.send_event(UserEvent::Win("close".into()));
+            }
+            Err(e) => {
+                eprintln!("restart after the update: {e}");
+                self.set_update("updated", &[("error", jstr(&e))]);
+            }
+        }
+    }
+
     fn install_update(self: &Arc<Self>) {
         let Some(rel) = self.release.lock().unwrap().clone() else { return self.check_update(true) };
         if self.updating.swap(true, Ordering::SeqCst) {
@@ -957,27 +977,8 @@ impl Host {
             },
         );
         match result {
-            Ok(_) => {
-                self.set_update("restarting", &[]);
-                let exe = dir.join("vimp.exe");
-                let started = Command::new(&exe)
-                    .env("VIMP_UPDATED_FROM", update::current())
-                    .env("VIMP_WAIT_PID", std::process::id().to_string())
-                    .env_remove("VIMP_FAKE_VERSION")
-                    .stdin(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
-                match started {
-                    // The new one waits for this one to be gone (VIMP_WAIT_PID).
-                    Ok(_) => {
-                        let _ = self.proxy.send_event(UserEvent::Win("close".into()));
-                    }
-                    Err(e) => {
-                        self.updating.store(false, Ordering::SeqCst);
-                        self.notice("ok", &format!("Updated to {}. Open VI:MP again to use it ({e}).", rel.tag));
-                    }
-                }
-            }
+            // `updating` stays set: this process is the old version now, and must not check or install again.
+            Ok(_) => self.restart(),
             Err(e) => {
                 self.updating.store(false, Ordering::SeqCst);
                 self.set_update("available", &[("error", jstr(&e))]);
@@ -1126,6 +1127,7 @@ impl Host {
 extern "system" {
     fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
     fn FreeConsole() -> i32;
+    fn SetStdHandle(which: u32, h: *mut core::ffi::c_void) -> i32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
     fn GlobalLock(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GlobalUnlock(h: *mut core::ffi::c_void) -> i32;
@@ -1136,6 +1138,33 @@ extern "system" {
 
 /// After an update, the old vimp.exe closes as the new one opens: wait (5 s at most) until it is gone, so
 /// the two never share the window's WebView2 folder.
+/// Starts the vimp.exe an update put in place, detached from this one. Nothing is inherited: a window
+/// opened from Explorer has no console to hand on (see drop_own_console). If Windows refuses that, Explorer
+/// opens it instead (without VIMP_WAIT_PID: the new one then finds this one still closing, which is fine).
+fn relaunch(exe: &Path) -> Result<(), String> {
+    let direct = Command::new(exe)
+        .env("VIMP_UPDATED_FROM", update::current())
+        .env("VIMP_WAIT_PID", std::process::id().to_string())
+        .env_remove("VIMP_FAKE_VERSION")
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let e1 = match direct {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    let explorer = std::env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("explorer.exe"))
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    match Command::new(explorer).arg(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(_) => Ok(()),
+        Err(e2) => Err(format!("{e1}; through Explorer: {e2}")),
+    }
+}
+
 fn wait_for_old(pid: u32) {
     const SYNCHRONIZE: u32 = 0x0010_0000;
     let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
@@ -1156,10 +1185,16 @@ extern "system" {
 }
 
 /// Started from Explorer, the console that came with us is ours alone: let it go, so only the window shows.
+/// Our standard handles still name that console afterwards; a program started with them inherited fails
+/// with "The request is not supported" (os error 50), so they are cleared as well.
 fn drop_own_console() {
     let mut ids = [0u32; 4];
     if unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 4) } == 1 {
         unsafe { FreeConsole() };
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+        for which in [-10i32 as u32, -11i32 as u32, -12i32 as u32] {
+            unsafe { SetStdHandle(which, std::ptr::null_mut()) };
+        }
     }
 }
 
