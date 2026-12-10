@@ -9,6 +9,10 @@
 //! Std only: Windows' own curl.exe and tar.exe download and unzip, certutil.exe checks the SHA-256 that
 //! GitHub gives for the file. `auto_update` in config.ini: auto (default: install on opening the window),
 //! notify (only say so) or off.
+//!
+//! Two channels (`update_channel` in config.ini, docs/UPDATES.md): stable (default) takes GitHub's latest
+//! release, which is never a pre-release (built from main); beta takes the newest release of all,
+//! pre-releases included (built from develop, tagged like v0.2.3-beta.1).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +23,14 @@ pub const REPO: &str = "bcortezf/VI-MP";
 /// The version of this vimp.exe. VIMP_FAKE_VERSION pretends another one (to test updates).
 pub fn current() -> String {
     std::env::var("VIMP_FAKE_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// What `update_channel` says: "stable" or "beta".
+pub fn channel(value: Option<String>) -> &'static str {
+    match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "beta" | "staging" | "pre" | "prerelease" | "develop" => "beta",
+        _ => "stable",
+    }
 }
 
 /// What `auto_update` says: "auto", "notify" or "off".
@@ -39,20 +51,58 @@ pub fn dev_build(exe_dir: &Path) -> bool {
 
 // ---- versions -----------------------------------------------------------------------------------
 
-/// "v0.2.10-beta" -> [0, 2, 10]. A pre-release counts as its version.
-fn parts(v: &str) -> Vec<u64> {
+/// A version as semver orders it: "v0.2.3-beta.1" -> ([0, 2, 3], ["beta", "1"]). Build metadata (+...) does
+/// not count.
+fn parse_version(v: &str) -> (Vec<u64>, Vec<String>) {
     let v = v.trim().trim_start_matches(['v', 'V']);
-    let v = v.split(['-', '+', ' ']).next().unwrap_or("");
-    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    let v = v.split('+').next().unwrap_or("");
+    let (core, pre) = v.split_once('-').unwrap_or((v, ""));
+    let mut nums: Vec<u64> = core.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect();
+    while nums.len() > 1 && nums.last() == Some(&0) {
+        nums.pop();
+    }
+    let pre = if pre.is_empty() { Vec::new() } else { pre.split('.').map(|s| s.trim().to_ascii_lowercase()).collect() };
+    (nums, pre)
+}
+
+fn cmp_pre_part(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// Semver order: 0.2.3-beta.1 < 0.2.3-beta.2 < 0.2.3-rc.1 < 0.2.3 < 0.2.4-beta.1.
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let ((mut an, ap), (mut bn, bp)) = (parse_version(a), parse_version(b));
+    let n = an.len().max(bn.len());
+    an.resize(n, 0);
+    bn.resize(n, 0);
+    match an.cmp(&bn) {
+        Equal => {}
+        o => return o,
+    }
+    match (ap.is_empty(), bp.is_empty()) {
+        (true, true) => return Equal,
+        (true, false) => return Greater,
+        (false, true) => return Less,
+        _ => {}
+    }
+    for (x, y) in ap.iter().zip(&bp) {
+        match cmp_pre_part(x, y) {
+            Equal => {}
+            o => return o,
+        }
+    }
+    ap.len().cmp(&bp.len())
 }
 
 /// Is `latest` newer than `current`?
 pub fn newer(latest: &str, current: &str) -> bool {
-    let (mut a, mut b) = (parts(latest), parts(current));
-    let n = a.len().max(b.len());
-    a.resize(n, 0);
-    b.resize(n, 0);
-    a > b
+    compare(latest, current) == std::cmp::Ordering::Greater
 }
 
 // ---- a small JSON reader (the release from GitHub's API) ------------------------------------------
@@ -239,14 +289,43 @@ pub struct Release {
     pub size: u64,
     /// Lowercase hex, when GitHub gives it.
     pub sha256: Option<String>,
+    /// A GitHub pre-release (the beta channel's).
+    pub prerelease: bool,
 }
 
-/// The release in GitHub's answer, with its Windows zip. Err if there is none to install.
-pub fn release_from(json: &str) -> Result<Release, String> {
+/// The release to install from GitHub's answer: one release (/releases/latest) or a list (/releases), for
+/// a channel. Stable never takes a pre-release; beta takes the newest version of all. Err if there is none
+/// with a Windows zip.
+pub fn release_from(json: &str, channel: &str) -> Result<Release, String> {
     let j = Json::parse(json).ok_or("GitHub's answer is not JSON")?;
     if let Some(m) = j.str("message") {
         return Err(format!("GitHub: {m}"));
     }
+    let list = match &j {
+        Json::Arr(a) => a.iter().collect::<Vec<_>>(),
+        one => vec![one],
+    };
+    let mut first_err = None;
+    let mut best: Option<Release> = None;
+    for r in list {
+        if channel != "beta" && r.truthy("prerelease") {
+            continue;
+        }
+        match release_of(r) {
+            Ok(rel) => {
+                if best.as_ref().map_or(true, |b| newer(&rel.tag, &b.tag)) {
+                    best = Some(rel);
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    best.ok_or_else(|| first_err.unwrap_or_else(|| format!("{REPO} has no {channel} release yet")))
+}
+
+fn release_of(j: &Json) -> Result<Release, String> {
     let tag = j.str("tag_name").ok_or("the release has no tag")?.to_string();
     if j.truthy("draft") {
         return Err(format!("{tag} is a draft"));
@@ -272,13 +351,18 @@ pub fn release_from(json: &str) -> Result<Release, String> {
         url: zip.str("browser_download_url").ok_or("the zip has no download link")?.to_string(),
         size: zip.num("size").unwrap_or(0.0) as u64,
         sha256,
+        prerelease: j.truthy("prerelease"),
         tag,
     })
 }
 
-/// Where to ask: VIMP_UPDATE_URL (another repo, or a file:// to test), else the repo's latest release.
-fn api_url() -> String {
-    std::env::var("VIMP_UPDATE_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}/releases/latest"))
+/// Where to ask: VIMP_UPDATE_URL (another repo, or a file:// to test), else the repo's latest release
+/// (stable) or its last 30 releases, pre-releases included (beta).
+fn api_url(channel: &str) -> String {
+    std::env::var("VIMP_UPDATE_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| match channel {
+        "beta" => format!("https://api.github.com/repos/{REPO}/releases?per_page=30"),
+        _ => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+    })
 }
 
 fn tool(name: &str) -> Command {
@@ -303,9 +387,9 @@ fn curl(url: &str) -> Command {
     c
 }
 
-/// Asks GitHub for the latest release (10 s at most).
-pub fn latest() -> Result<Release, String> {
-    let out = curl(&api_url())
+/// Asks GitHub for the latest release of a channel (10 s at most).
+pub fn latest(channel: &str) -> Result<Release, String> {
+    let out = curl(&api_url(channel))
         .args(["-H", "Accept: application/vnd.github+json", "--max-time", "10"])
         .output()
         .map_err(|e| format!("cannot run curl.exe ({e}); it comes with Windows 10 and 11"))?;
@@ -313,14 +397,15 @@ pub fn latest() -> Result<Release, String> {
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.trim();
         return Err(if err.contains("404") {
-            format!("{REPO} has no release yet")
+            // /releases/latest skips pre-releases: 404 there can mean "only betas so far".
+            format!("{REPO} has no {channel} release yet")
         } else if err.contains("403") || err.contains("429") {
             "GitHub said too many checks from this network; try again in an hour".into()
         } else {
             format!("cannot reach GitHub: {}", if err.is_empty() { "no answer" } else { err })
         });
     }
-    release_from(&String::from_utf8_lossy(&out.stdout))
+    release_from(&String::from_utf8_lossy(&out.stdout), channel)
 }
 
 // ---- download -----------------------------------------------------------------------------------
@@ -569,6 +654,17 @@ mod tests {
         assert!(!newer("v0.2.1", "0.2.1.0"));
         assert!(!newer("v0.2.0", "0.2.1"));
         assert!(!newer("v0.2.1-beta", "0.2.1"));
+        assert!(newer("v0.2.3-beta.1", "0.2.2"));
+        assert!(newer("v0.2.3-beta.2", "0.2.3-beta.1"));
+        assert!(newer("v0.2.3-beta.10", "0.2.3-beta.9"));
+        assert!(newer("v0.2.3-rc.1", "0.2.3-beta.5"));
+        assert!(newer("v0.2.3", "0.2.3-beta.5"));
+        assert!(!newer("v0.2.3-beta.5", "0.2.3"));
+        assert!(newer("v0.2.3-beta.1.1", "0.2.3-beta.1"));
+        assert!(!newer("v0.2.3+build7", "0.2.3"));
+        assert_eq!(channel(None), "stable");
+        assert_eq!(channel(Some(" Beta ".into())), "beta");
+        assert_eq!(channel(Some("staging".into())), "beta");
         assert_eq!(mode(None), "auto");
         assert_eq!(mode(Some(" Off ".into())), "off");
         assert_eq!(mode(Some("0".into())), "off");
@@ -593,14 +689,44 @@ mod tests {
           "assets":[{"name":"notes.txt","size":3,"browser_download_url":"https://x/notes.txt"},
             {"name":"VI-MP-v0.2.2-windows-x64.zip","size":4020616,"digest":"sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
              "browser_download_url":"https://github.com/bcortezf/VI-MP/releases/download/v0.2.2/VI-MP-v0.2.2-windows-x64.zip"}]}"###;
-        let r = release_from(api).unwrap();
+        let r = release_from(api, "stable").unwrap();
         assert_eq!(r.tag, "v0.2.2");
         assert_eq!(r.asset, "VI-MP-v0.2.2-windows-x64.zip");
         assert_eq!(r.size, 4020616);
         assert_eq!(r.sha256.as_deref(), Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"));
         assert!(r.notes.starts_with("## What's new"));
-        assert!(release_from(r#"{"tag_name":"v1","assets":[]}"#).unwrap_err().contains("no Windows zip"));
-        assert!(release_from(r#"{"message":"Not Found"}"#).unwrap_err().contains("Not Found"));
+        assert!(!r.prerelease);
+        assert!(release_from(r#"{"tag_name":"v1","assets":[]}"#, "stable").unwrap_err().contains("no Windows zip"));
+        assert!(release_from(r#"{"message":"Not Found"}"#, "stable").unwrap_err().contains("Not Found"));
+    }
+
+    #[test]
+    fn channels_pick_their_release() {
+        let rel = |tag: &str, pre: bool| {
+            format!(
+                r#"{{"tag_name":"{tag}","prerelease":{pre},"draft":false,"html_url":"h","body":"",
+                "assets":[{{"name":"VI-MP-{tag}-windows-x64.zip","size":1,"browser_download_url":"https://x/{tag}.zip"}}]}}"#
+            )
+        };
+        // GitHub lists the newest first, but do not count on it.
+        let list = format!(
+            "[{},{},{},{},{}]",
+            rel("v0.2.3-beta.1", true),
+            rel("v0.2.3-beta.2", true),
+            rel("v0.2.2", false),
+            r#"{"tag_name":"v0.2.4-beta.1","prerelease":true,"draft":true,"assets":[]}"#,
+            rel("v0.2.1", false)
+        );
+        assert_eq!(release_from(&list, "beta").unwrap().tag, "v0.2.3-beta.2");
+        assert!(release_from(&list, "beta").unwrap().prerelease);
+        assert_eq!(release_from(&list, "stable").unwrap().tag, "v0.2.2");
+        // Beta also takes a stable release once it is the newest.
+        let list = format!("[{},{}]", rel("v0.2.3", false), rel("v0.2.3-beta.2", true));
+        assert_eq!(release_from(&list, "beta").unwrap().tag, "v0.2.3");
+        // A list with only pre-releases has nothing for stable.
+        let list = format!("[{}]", rel("v0.2.3-beta.1", true));
+        assert!(release_from(&list, "stable").unwrap_err().contains("no stable release"));
+        assert_eq!(release_from("[]", "beta").unwrap_err(), format!("{REPO} has no beta release yet"));
     }
 
     fn tmp(name: &str) -> PathBuf {
