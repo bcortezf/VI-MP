@@ -46,6 +46,8 @@ without a native that is not tested yet.
 | `tags` | 1 | 0: no tags |
 | `chat` | 1 | 0: no chat lines are shown and T does nothing |
 | `chat_key` | Enter | the key that opens the chat: Enter (the main one or the keypad's), a letter, a digit or F1 to F24 |
+| `disable_phone` | 1 | 1: the control action `phone_action` is disabled every frame, so the game's phone does not open (F2: Game phone off) |
+| `phone_action` | -1 | VI's control number for the phone; -1 (unknown) disables nothing. Type `controls` in the chat and open the phone: the log names the number |
 | `menu_key` | F2 | the key that opens the settings menu: a letter, a digit or F1 to F24 |
 | `debug` | 0 | the debug panel (`debug_key`, F11, shows and hides it) |
 | `dev` | 0 | 1: the test bench (`mirror`, `probe`, `record`, `autotest`, `observe`, `vista`, `top_cam`, `jump_mode=test`); without it those keys are ignored |

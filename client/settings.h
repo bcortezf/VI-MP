@@ -163,7 +163,10 @@ std::vector<Opt>& opts() {
                        [](bool on) { if (on) ui::g_listShown = true; }));
     o.push_back(toggle("notices", "Interface", "Notices", "When a player comes near or leaves, and when the link drops.",
                        &ui::s.notices));
-    o.push_back(toggle("chat", "Interface", "Text chat", "Off: no chat lines and T does nothing.", &ui::g_chatOn));
+    o.push_back(toggle("chat", "Interface", "Text chat", "Off: no chat lines and Enter does nothing.", &ui::g_chatOn));
+    o.push_back(toggle("disable_phone", "Interface", "Game phone off",
+                       "On: the game's phone key does nothing (needs phone_action=; type controls in the chat to find it).",
+                       &g_phoneOff));
     o.push_back(number("ui_scale", "Interface", "Interface size", "Everything VI:MP draws, bigger or smaller.", &ui::s.scale,
                        numbers({0.75f, 0.9f, 1, 1.1f, 1.25f, 1.5f}, percent)));
     o.push_back(toggle("voice", "Voice", "Voice chat", "Off: you neither hear nor are heard.", &g_cfg.voice, [](bool on) {

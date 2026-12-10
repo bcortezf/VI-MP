@@ -119,6 +119,10 @@ struct Settings {
     bool debug = false;                      // debug=1: the panel and world marks
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
 } g_cfg;
+// The game's phone (phone.h): disable_phone=1 disables control action phone_action (-1: not known yet).
+bool g_phoneOff = true;
+int g_phoneAction = -1;
+namespace phone { bool command(const std::string& line); }
 
 FILE* g_log = nullptr;
 const char* g_step = "";   // what tick() is doing now, for the "pause:" line
@@ -245,6 +249,8 @@ void loadSettings() {
     std::string jm = iniString("jump_mode", "5");
     g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 15);  // 0-12, see kJumpWayCount
     g_cfg.debug = iniString("debug", "0") == "1";
+    g_phoneOff = iniString("disable_phone", "1") != "0";
+    g_phoneAction = std::atoi(iniString("phone_action", "-1").c_str());
     g_cfg.scripts = iniString("scripts", "1") != "0";
     g_cfg.voice = iniString("voice", "1") != "0";
     {
@@ -2465,7 +2471,7 @@ void markStep(Ped me) {
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
-    if (entsCommand(line) || markCommand(line)) return;
+    if (entsCommand(line) || markCommand(line) || phone::command(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
     logf("chat: sent %zu bytes", line.size());
 }
@@ -3564,6 +3570,7 @@ void observeStep(Ped me, uint64_t now) {
 // ---- the script ---------------------------------------------------------------------------------
 #include "freeroam.h"
 #include "population.h"
+#include "phone.h"
 
 void tickBody();
 // A pass of ours over 500 ms: the game stood still for it (a copy being made waits up to 300 ticks).
@@ -3580,6 +3587,7 @@ void tickBody() {
     Ped me = PLAYER::PLAYER_PED_ID();
     receiveAll(now);
     freeroam::step(me, now);
+    phone::step(me, now);
     population::step(me, now);
     carStep(me);
     scripts::tick();
