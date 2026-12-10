@@ -47,7 +47,8 @@ without a native that is not tested yet.
 | `chat` | 1 | 0: no chat lines are shown and T does nothing |
 | `chat_key` | T | the key that opens the chat: a letter, a digit or F1 to F24 |
 | `menu_key` | F2 | the key that opens the settings menu: a letter, a digit or F1 to F24 |
-| `debug` | 1 | the debug panel (`debug_key`, F11, shows and hides it) |
+| `debug` | 0 | the debug panel (`debug_key`, F11, shows and hides it) |
+| `dev` | 0 | 1: the test bench (`mirror`, `probe`, `record`, `autotest`, `observe`, `vista`, `top_cam`, `jump_mode=test`); without it those keys are ignored |
 
 ## Trying it without the game
 

@@ -98,6 +98,7 @@ struct Settings {
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
     int leadMs = 700;                        // lead_ms: lead aims at the timeline this far ahead
     bool autotest = false;                   // autotest=1 (or VIMP_AUTOTEST=1): walk ourselves through a fixed route, measure
+    bool dev = false;                        // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
     bool debug = false;                      // debug=1: the panel and world marks
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
 } g_cfg;
@@ -278,6 +279,22 @@ void loadSettings() {
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
+    // The test bench (the mirror, the probe, the autotest...) only with dev=1 (or VIMP_DEV=1): an old vimp.ini
+    // from the tests must not put a copy of us in a normal game.
+    g_cfg.dev = iniString("dev", "0") == "1";
+    if (!g_cfg.dev) {
+        std::string off;
+        auto drop = [&](bool& on, const char* what) { if (on) { off += std::string(" ") + what; on = false; } };
+        drop(g_cfg.mirror, "mirror=1");
+        drop(g_cfg.probe, "probe=1");
+        drop(g_cfg.record, "record=1");
+        drop(g_cfg.autotest, "autotest=1");
+        drop(g_cfg.observe, "observe=1");
+        drop(g_cfg.vista, "vista=1");
+        if (g_cfg.topCam > 0) { off += " top_cam"; g_cfg.topCam = 0; }
+        if (g_cfg.jumpMode == -1) { off += " jump_mode=test"; g_cfg.jumpMode = 5; }
+        if (!off.empty()) logf("dev tools off: ignoring%s (set dev=1 to use them)", off.c_str());
+    }
     logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms", g_cfg.server.c_str(),
          g_cfg.name.c_str(), static_cast<unsigned long long>(g_cfg.model), follow::name(g_cfg.move),
          g_cfg.delayMs);

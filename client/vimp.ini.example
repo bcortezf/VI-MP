@@ -8,17 +8,6 @@ name=
 model=auto
 ; What to show a player whose model can't be created here (Jason and Lucia can't, for now).
 fallback_model=32EDCFD0174003E8
-; Test bench. probe=1: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
-probe=0
-; mirror=1: a copy of you, mirror_delay_ms behind and mirror_offset (x,y m) aside, driven as a remote player is;
-; every 10 s vimp.log says how far off it is. Works with no server and one game.
-mirror=0
-mirror_delay_ms=1500
-mirror_offset=2,0
-; and the mirror's copy of your vehicle, further aside
-mirror_vehicle_offset=5,0
-; record=1: your pose and flags at 20 Hz into vimp-rec-<name>.csv (vimp-bot --replay plays it back).
-record=0
 ; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
 move=lead
 ; Name tags over remote players (1/0) and how high above their position.
@@ -73,3 +62,24 @@ voice_vad=0.02
 voice_range=15
 voice_volume=1
 mic_gain=1
+
+; ---- Developer tools, need dev=1 (or VIMP_DEV=1) ----
+; Without dev=1 every key below is ignored, whatever it says (vimp.log names the ones it skipped), so an old
+; vimp.ini from the tests can't put a copy of you in a normal game. Leave dev=0 to play.
+dev=0
+; probe=1: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
+;probe=1
+; mirror=1: a copy of you, mirror_delay_ms behind and mirror_offset (x,y m) aside, driven as a remote player is;
+; every 10 s vimp.log says how far off it is. Works with no server and one game.
+;mirror=1
+;mirror_delay_ms=1500
+;mirror_offset=2,0
+; and the mirror's copy of your vehicle, further aside
+;mirror_vehicle_offset=5,0
+; record=1: your pose and flags at 20 Hz into vimp-rec-<name>.csv (vimp-bot --replay plays it back).
+;record=1
+; autotest=1 (with autotest_car, autotest_weapon, autotest_tp, autotest_bump, autotest_sweep, autotest_at):
+; walks you through a fixed route and measures the mirror. observe=1: goes beside a remote player and measures it.
+; vista=1 and top_cam=<m>: a camera from above for the tests. jump_mode=test: each jump way in turn.
+;autotest=1
+;observe=1

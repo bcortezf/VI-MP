@@ -46,7 +46,7 @@ take FiveM's *architecture* and drive it with what we can reach: natives through
   and in order, and a late joiner gets the full state.
 - **Interpolation and timeline, no game:** the C++ playback code moves to its own file. A small test
   exe feeds it a recorded CSV through the simulated network and checks the position error.
-- **In the game, one instance (mirror=1):** a copy of you 1.5 s behind, driven through the real
+- **In the game, one instance (dev=1 and mirror=1; every test key here needs dev=1 or VIMP_DEV=1):** a copy of you 1.5 s behind, driven through the real
   receiver. Every 10 s the log gives one number per node: position error, gait match, jumps
   reproduced N/M, vehicle and seat match, model and outfit match.
 - **Experiments that pick themselves:** where a native's arguments are unknown (TASK_JUMP...), the
