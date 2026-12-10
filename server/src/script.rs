@@ -42,6 +42,7 @@ pub struct PlayerInfo {
     pub name: String,
     pub pos: Option<[f32; 3]>,
     pub endpoint: String,
+    pub license: Option<String>,
 }
 
 struct Vm {
@@ -400,6 +401,11 @@ impl Runtime {
         )?;
         let h = host.clone();
         t.set(
+            "player_license",
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).and_then(|p| p.license.clone())))?,
+        )?;
+        let h = host.clone();
+        t.set(
             "drop_player",
             lua.create_function(move |_, (id, reason): (u16, String)| {
                 h.lock().unwrap().out.push(Out::Drop { id, reason });
@@ -502,6 +508,9 @@ impl Runtime {
         let mut v = vec![format!("player.{id}")];
         if let Some(p) = h.players.get(&id) {
             v.push(format!("identifier.vimp:{}", p.name));
+            if let Some(l) = &p.license {
+                v.push(format!("identifier.license:{l}"));
+            }
         }
         v
     }
@@ -553,12 +562,12 @@ impl Runtime {
         Self::run_command(&self.host, &self.vms, line, src, None)
     }
 
-    pub fn player_joined(&mut self, id: u16, name: &str, endpoint: &str) {
+    pub fn player_joined(&mut self, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
         self.host
             .lock()
             .unwrap()
             .players
-            .insert(id, PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string() });
+            .insert(id, PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string(), license: license.map(str::to_string) });
         // FiveM: playerJoining, source the new id, argument the old (temporary) one.
         Self::dispatch(&self.host, &self.vms, "playerJoining", &luaval_args(&id.to_string()), Some(id), false, None);
     }
@@ -721,7 +730,7 @@ mod tests {
         let mut rt = Runtime::new(conv);
         rt.start(&a).unwrap();
         rt.start(&b).unwrap();
-        rt.player_joined(7, "Ana", "127.0.0.1:1");
+        rt.player_joined(7, "Ana", "127.0.0.1:1", Some("00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"));
         let ev = {
             let lua = Lua::new();
             luaval::install(&lua).unwrap();
@@ -822,6 +831,7 @@ mod tests {
                     RegisterCommand('acl', function(src)
                         print('acl', src, IsPlayerAceAllowed(src, 'command.kick'), IsPlayerAceAllowed(src, 'vip.sala'), IsAceAllowed('vip.sala'),
                             IsPrincipalAceAllowed('group.admin', 'command.kick'), GetPlayerIdentifierByType(src, 'vimp'), DoesPlayerExist(src), DoesPlayerExist(99))
+                        print('ids', GetPlayerIdentifierByType(src, 'license'), GetPlayerIdentifier(src, 0), GetNumPlayerIdentifiers(src), GetGameName(), IsVimp())
                     end, false)
                     local n = 0
                     for _, c in ipairs(GetRegisteredCommands()) do if c.resource == 'bridge' then n = n + 1 end end
@@ -838,8 +848,8 @@ mod tests {
         assert!(rt.command("add_principal identifier.vimp:Ana group.admin", 0));
         rt.start(&a).unwrap();
         rt.start(&b).unwrap();
-        rt.player_joined(7, "Ana", "127.0.0.1:1");
-        rt.player_joined(8, "Eva", "127.0.0.1:2");
+        rt.player_joined(7, "Ana", "127.0.0.1:1", Some("00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"));
+        rt.player_joined(8, "Eva", "127.0.0.1:2", None);
         assert!(rt.command("kick eva", 0)); // the console may
         assert!(rt.command("kick eva", 7)); // Ana is an admin
         assert!(rt.command("kick ana", 8)); // Eva is not: known command, denied
@@ -867,6 +877,8 @@ mod tests {
         assert!(has("[consumer] timer ran") && !has("timer must not run"), "{p:#?}");
         assert!(has("[consumer] state 1 2 3 true 3 direct,local_only,shared"), "{p:#?}");
         assert!(has("[consumer] same object 2"), "{p:#?}");
+        assert!(has("[consumer] ids license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff 3 fivem true"), "{p:#?}");
+        assert!(has("[consumer] ids nil vimp:Eva 1 fivem true"), "{p:#?}");
         assert!(has("[bridge] convar changed voice_x = yes") && !has("convar changed other_thing"), "{p:#?}");
         assert!(has("[consumer] commands of bridge 2"), "{p:#?}");
         // A resource's ExecuteCommand runs as the resource: it may not use another's restricted command.

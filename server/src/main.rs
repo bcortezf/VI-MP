@@ -156,7 +156,8 @@ fn handle_in(rt: Option<&mut Runtime>, core: &mut Core) {
         match i {
             ScriptIn::Joined { id, name } => {
                 let ep = core.player_addr(id).map(|a| a.to_string()).unwrap_or_default();
-                rt.player_joined(id, &name, &ep);
+                let lic = core.player_license(id).map(str::to_string);
+                rt.player_joined(id, &name, &ep, lic.as_deref());
             }
             ScriptIn::Dropped { id, reason } => rt.player_dropped(id, &reason),
             ScriptIn::ScriptsReady { id } => {

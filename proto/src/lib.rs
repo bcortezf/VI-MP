@@ -488,6 +488,29 @@ impl Msg {
         }
         Some(u16::from_le_bytes([b[3], b[4]]))
     }
+
+    /// The install's key a HELLO may carry after the name (the server makes the player's
+    /// `license:` identifier of it): 16 to 64 letters and digits. Older clients send none, and
+    /// older servers do not read past the name.
+    pub fn hello_key(b: &[u8]) -> Option<String> {
+        Self::hello_version(b)?;
+        let name = *b.get(5)? as usize;
+        let at = 6 + name;
+        let n = *b.get(at)? as usize;
+        let key = b.get(at + 1..at + 1 + n)?;
+        if !(16..=64).contains(&n) || !key.iter().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(key).into_owned())
+    }
+
+    /// A HELLO with the install's key after the name.
+    pub fn hello_with_key(name: &str, key: &str) -> Vec<u8> {
+        let mut b = Msg::Hello { version: VERSION, name: name.to_string() }.encode();
+        b.push(key.len().min(64) as u8);
+        b.extend_from_slice(&key.as_bytes()[..key.len().min(64)]);
+        b
+    }
 }
 
 // ---- server info (the server list and freeroam spawn) ------------------------------------------
@@ -813,6 +836,14 @@ mod tests {
         let v1 = [b'V', b'M', HELLO, 1, 0, 1, b'a', 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(Msg::hello_version(&v1), Some(1));
         assert_eq!(Msg::hello_version(&Msg::Hello { version: VERSION, name: "x".into() }.encode()), Some(2));
+        // The install's key rides after the name, and a HELLO with it still decodes as a HELLO.
+        let plain = Msg::Hello { version: VERSION, name: "Ana".into() }.encode();
+        assert_eq!(Msg::hello_key(&plain), None);
+        let keyed = Msg::hello_with_key("Ana", "0123456789abcdef0123");
+        assert_eq!(Msg::hello_key(&keyed).as_deref(), Some("0123456789abcdef0123"));
+        assert_eq!(Msg::decode(&keyed), Some(Msg::Hello { version: VERSION, name: "Ana".into() }));
+        assert_eq!(Msg::hello_key(&Msg::hello_with_key("Ana", "short")), None);
+        assert_eq!(Msg::hello_key(&Msg::hello_with_key("Ana", "has spaces and such!")), None);
     }
 
     #[test]

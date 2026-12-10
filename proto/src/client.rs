@@ -22,6 +22,8 @@ pub type Event = (u16, u32, u8, Vec<u8>);
 #[derive(Debug)]
 pub struct Client {
     pub name: String,
+    /// The install's key, said in HELLO (the server makes the `license:` identifier of it).
+    pub key: Option<String>,
     pub id: Option<u16>,
     pub refused: Option<String>,
     pub clock: ClockSync,
@@ -59,6 +61,7 @@ impl Client {
             asm: blob::Asm::default(),
             my_nodes: HashMap::new(),
             last_hello: None,
+            key: None,
             last_ping: None,
             pings: 0,
             move_seq: 0,
@@ -183,7 +186,10 @@ impl Client {
     pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
         if self.id.is_none() {
             if self.refused.is_none() && self.last_hello.is_none_or(|t| now.saturating_sub(t) >= 1000) {
-                self.out.push(Msg::Hello { version: VERSION, name: self.name.clone() }.encode());
+                self.out.push(match &self.key {
+                    Some(k) => Msg::hello_with_key(&self.name, k),
+                    None => Msg::Hello { version: VERSION, name: self.name.clone() }.encode(),
+                });
                 self.last_hello = Some(now);
             }
         } else {

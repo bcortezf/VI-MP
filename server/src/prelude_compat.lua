@@ -224,6 +224,22 @@ end
 -- ---- players (server) --------------------------------------------------------------------------------
 if IS_SERVER then
 	function DoesPlayerExist(id) return GetPlayerName(id) ~= nil end
+	-- FiveM's order: license first. Ours is of the install's key (server/src/ident.rs), and
+	-- license2 is the same, since scripts ask for either.
+	if host.player_license then
+		local base = GetPlayerIdentifiers
+		function GetPlayerIdentifiers(id)
+			local ids = base(id)
+			local lic = host.player_license(tonumber(id) or 0)
+			if lic then
+				table.insert(ids, 1, 'license2:' .. lic)
+				table.insert(ids, 1, 'license:' .. lic)
+			end
+			return ids
+		end
+		function GetPlayerIdentifier(id, i) return GetPlayerIdentifiers(id)[(tonumber(i) or 0) + 1] end
+		function GetNumPlayerIdentifiers(id) return #GetPlayerIdentifiers(id) end
+	end
 	function GetPlayerIdentifierByType(id, kind)
 		local prefix = tostring(kind) .. ':'
 		for _, ident in ipairs(GetPlayerIdentifiers(id)) do
@@ -265,3 +281,6 @@ function GetGameBuildNumber() return 0 end
 function ProfilerIsRecording() return false end
 function ProfilerEnterScope() end
 function ProfilerExitScope() end
+
+-- GetGameName() says 'fivem' so that scripts that check it run as they are; this tells VI:MP apart.
+function IsVimp() return true end

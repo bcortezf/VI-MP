@@ -200,7 +200,12 @@ fn main() {
             let name = c.names.get(i).cloned().unwrap_or_else(|| format!("{}{}", c.prefix, i + 1));
             Bot {
                 sock,
-                cl: Client::new(&name),
+                cl: {
+                    let mut cl = Client::new(&name);
+                    // A bot's install key is of its name: the same bot is the same `license:` every run.
+                    cl.key = Some(format!("bot{}", name.bytes().map(|b| format!("{b:02x}")).collect::<String>()).chars().chain("0".repeat(16).chars()).take(64).collect());
+                    cl
+                },
                 phase,
                 prev: None,
                 model_set: false,

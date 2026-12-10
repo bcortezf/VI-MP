@@ -8,6 +8,7 @@
 
 pub mod ace;
 pub mod http;
+pub mod ident;
 pub mod luaval;
 pub mod resources;
 pub mod script;
@@ -76,6 +77,8 @@ struct Player {
     voice_window: (u64, u32),
     /// Muted by a server script (MumbleSetPlayerMuted): their voice goes to no one.
     voice_muted: bool,
+    /// What goes after `license:` in its identifiers, if its HELLO had an install's key.
+    license: Option<String>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -214,6 +217,11 @@ impl Core {
         self.players.get(&id).map(|p| p.name.as_str())
     }
 
+    /// What goes after `license:` in a player's identifiers (None: its client sent no key).
+    pub fn player_license(&self, id: u16) -> Option<&str> {
+        self.players.get(&id).and_then(|p| p.license.as_deref())
+    }
+
     pub fn player_ids(&self) -> Vec<u16> {
         self.players.keys().copied().collect()
     }
@@ -261,12 +269,13 @@ impl Core {
             }
         }
         let Some(m) = Msg::decode(b) else { return };
+        let key = Msg::hello_key(b);
         let id = self.by_addr.get(&from).copied();
         if let Some(p) = id.and_then(|id| self.players.get_mut(&id)) {
             p.last_seen = now;
         }
         match (m, id) {
-            (Msg::Hello { name, .. }, None) => self.join(from, name, now),
+            (Msg::Hello { name, .. }, None) => self.join(from, name, key, now),
             // Our welcome was lost: say it again.
             (Msg::Hello { .. }, Some(id)) => {
                 self.send(from, &Msg::Welcome { id, tick_hz: TICK_HZ, server_ms: now })
@@ -355,7 +364,7 @@ impl Core {
         }
     }
 
-    fn join(&mut self, from: SocketAddr, name: String, now: u64) {
+    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, now: u64) {
         if self.players.len() >= self.cfg.max {
             self.send(from, &Msg::Refuse { reason: "server full".into() });
             return;
@@ -384,6 +393,7 @@ impl Core {
                 voice_listens: HashSet::new(),
                 voice_window: (0, 0),
                 voice_muted: false,
+                license: key.map(|k| ident::license(&k)),
             },
         );
         self.say(&format!("{name} joined"));

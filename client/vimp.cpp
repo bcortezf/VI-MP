@@ -131,11 +131,62 @@ std::string iniString(const char* key, const std::string& def) {
     return buf;
 }
 
+// The install's key, said in HELLO: the server makes this player's `license:` identifier of it (FiveM
+// scripts save and ban by that). Made once and kept in %LOCALAPPDATA%\VIMP\license.key, so that it
+// outlives a reinstall of the mod; VIMP_LICENSE_KEY sets another one (tests). Empty: none is sent.
+extern "C" BOOLEAN NTAPI SystemFunction036(PVOID buf, ULONG len);  // RtlGenRandom, advapi32
+std::string g_installKey;
+
+bool goodKey(const std::string& k) {
+    if (k.size() < 16 || k.size() > 64) return false;
+    for (char c : k)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+    return true;
+}
+
+void loadInstallKey() {
+    char buf[MAX_PATH] = {};
+    DWORD got = GetEnvironmentVariableA("VIMP_LICENSE_KEY", buf, sizeof buf);
+    if (got > 0 && got < sizeof buf && goodKey(buf)) {
+        g_installKey = buf;
+        return;
+    }
+    got = GetEnvironmentVariableA("LOCALAPPDATA", buf, sizeof buf);
+    std::string dir = got > 0 && got < sizeof buf ? std::string(buf) + "\\VIMP\\" : g_dir;
+    CreateDirectoryA(dir.c_str(), nullptr);
+    std::string file = dir + "license.key";
+    if (FILE* f = std::fopen(file.c_str(), "rb")) {
+        char k[80] = {};
+        size_t n = std::fread(k, 1, sizeof k - 1, f);
+        std::fclose(f);
+        std::string key(k, n);
+        while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) key.pop_back();
+        if (goodKey(key)) {
+            g_installKey = key;
+            return;
+        }
+    }
+    unsigned char rnd[20];
+    if (!SystemFunction036(rnd, sizeof rnd)) return;
+    std::string key;
+    for (unsigned char c : rnd) {
+        char h[3];
+        std::snprintf(h, sizeof h, "%02x", c);
+        key += h;
+    }
+    if (FILE* f = std::fopen(file.c_str(), "wb")) {
+        std::fwrite(key.data(), 1, key.size(), f);
+        std::fclose(f);
+        g_installKey = key;  // only a key that was kept: one that changes every run identifies nobody
+    }
+}
+
 void loadSettings() {
     char path[MAX_PATH] = {};
     GetModuleFileNameA(g_self, path, MAX_PATH);
     g_dir = path;
     g_dir = g_dir.substr(0, g_dir.find_last_of("\\/") + 1);
+    loadInstallKey();
 
     char pc[64] = "player";
     DWORD n = sizeof pc;
@@ -2838,6 +2889,10 @@ void tick() {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);
+        if (!g_installKey.empty()) {  // after the name: an older server does not read it
+            w.put<uint8_t>(static_cast<uint8_t>(g_installKey.size()));
+            for (char c : g_installKey) w.put<uint8_t>(static_cast<uint8_t>(c));
+        }
         sendMsg(w);
         g_lastHello = now;
     }
