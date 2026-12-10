@@ -6,6 +6,7 @@ window is written in HTML, ready for `vimp.exe` to host.
 | What | Where |
 |---|---|
 | Brand sheet, banner and icon | `design/brand.html`, `design/banner.html`, `design/icon.html` (images in `design/screenshots`) |
+| `vimp.exe`'s icon (file, window, taskbar) | `cli/vimp.ico`: `icon.png` for 48 px and up, `icon-small.html` (only "VI:") for 16 to 40 px |
 | Colours and type for HTML | `design/vimp.css` |
 | The same colours, and the overlay drawing code | `client/ui_kit.h` |
 | The window, with data and keyboard | `launcher/index.html`, `launcher.css`, `app.js` |

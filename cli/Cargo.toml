@@ -16,3 +16,6 @@ vimp-proto = { path = "../proto" }
 [target.'cfg(windows)'.dependencies]
 wry = "0.58"
 tao = "0.38"
+
+[build-dependencies]
+embed-resource = "3"
