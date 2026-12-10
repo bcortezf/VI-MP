@@ -2462,10 +2462,12 @@ void markStep(Ped me) {
     g_markAsk.clear();
 }
 
+#include "gamescripts.h"
+
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
-    if (entsCommand(line) || markCommand(line)) return;
+    if (entsCommand(line) || markCommand(line) || gamescripts::command(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
     logf("chat: sent %zu bytes", line.size());
 }
@@ -3581,6 +3583,7 @@ void tickBody() {
     receiveAll(now);
     freeroam::step(me, now);
     population::step(me, now);
+    gamescripts::step(me, now);
     carStep(me);
     scripts::tick();
     voiceFrame(me, now, gameInFront());

@@ -54,6 +54,10 @@ freeroam_cars=
 ; players_only=1 (default): none of the game's own people or traffic (each game has its own, so the others
 ; never see them); what moves is players. 0: the game's world as it is.
 players_only=1
+; kill_scripts=<hash or name>,...: the game's own scripts to end whenever they run (the FiveM way: no story or
+; phone scripts in a multiplayer world). vimp.log lists the running ones ("game scripts:"); "scripts" in the chat
+; lists them too. Empty (default): none are ended.
+kill_scripts=
 ; /car [1-4 | 0x<model key>] in the chat: a car in front of you, you at the wheel (car_command=0: off).
 car_command=1
 ; A remote player's car that will not load here is made as this model instead (0: none; its driver is hidden).
