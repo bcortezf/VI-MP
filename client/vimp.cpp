@@ -1492,6 +1492,10 @@ const char* spotTaken(uint16_t id, const float at[3]) {
         return dx * dx + dy * dy + dz * dz < 3.0f * 3.0f;
     };
     if (near3(ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), FALSE))) return "we stand there";
+    // One of our own cars: after we joined again (a new session), the server may still hold our car under its old
+    // id (kept, or handed to someone near) while we claim it anew; a copy of the old one would be made inside it.
+    for (auto& [l, mv] : g_myVehicles)
+        if (ENTITY::DOES_ENTITY_EXIST(mv.veh) && near3(ENTITY::GET_ENTITY_COORDS(mv.veh, FALSE))) return "our own car is there";
     for (auto& [oid, o] : g_remotes) {
         if (oid == id || !o.spawned || !ENTITY::DOES_ENTITY_EXIST(o.ped)) continue;
         if (o.kind == ENTITY_PLAYER && o.vehNet == id) continue;
