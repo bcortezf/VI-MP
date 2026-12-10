@@ -336,18 +336,47 @@ std::wstring compose(wchar_t dead, wchar_t c) {
 }
 
 // The characters a key makes with the keyboard layout of the game's window and the modifiers held now.
+// The modifiers as the key handler saw them go down and up: under larp GetAsyncKeyState may not see a Shift the
+// game got (the chat then made no / or ? on a Spanish keyboard, 2026-12-10), so both are asked.
+bool g_modDown[256] = {};
+
+bool g_capsOn = false;  // Caps Lock as the key events toggled it (GetKeyState's toggle may be stale too)
+bool g_capsSeen = false;
+
+bool modHeld(int vk) { return g_modDown[vk] || (GetAsyncKeyState(vk) & 0x8000) || (GetKeyState(vk) & 0x8000); }
+
+// The keyboard layout to read keys with: the foreground window's (what the player types with), else the
+// game window's, else ours.
+HKL typingLayout() {
+    HWND fg = GetForegroundWindow();
+    if (fg) return GetKeyboardLayout(GetWindowThreadProcessId(fg, nullptr));
+    return GetKeyboardLayout(g_game ? GetWindowThreadProcessId(g_game, nullptr) : 0);
+}
+
 std::wstring keyChars(DWORD vk, BYTE scan, bool& dead) {
     BYTE st[256] = {};
-    for (int k : {VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU})
-        if (GetAsyncKeyState(k) & 0x8000) st[k] = 0x80;
-    if (GetKeyState(VK_CAPITAL) & 1) st[VK_CAPITAL] = 1;
+    bool shift = modHeld(VK_SHIFT) || modHeld(VK_LSHIFT) || modHeld(VK_RSHIFT);
+    bool ctrl = modHeld(VK_CONTROL) || modHeld(VK_LCONTROL) || modHeld(VK_RCONTROL);
+    bool alt = modHeld(VK_MENU) || modHeld(VK_LMENU) || modHeld(VK_RMENU);
+    if (shift) st[VK_SHIFT] = st[VK_LSHIFT] = 0x80;
+    if (ctrl) st[VK_CONTROL] = st[VK_LCONTROL] = 0x80;
+    if (alt) st[VK_MENU] = st[VK_RMENU] = 0x80;
+    if (g_capsSeen ? g_capsOn : (GetKeyState(VK_CAPITAL) & 1)) st[VK_CAPITAL] = 1;
     // Ctrl alone makes control characters; AltGr (Ctrl+Alt) makes @, # and the like.
-    if ((st[VK_CONTROL] & 0x80) && !(st[VK_MENU] & 0x80)) return L"";
-    HKL layout = GetKeyboardLayout(g_game ? GetWindowThreadProcessId(g_game, nullptr) : 0);
+    if (ctrl && !alt) return L"";
+    if (vk == VK_DIVIDE) return L"/";  // the keypad's /, whatever the layout
+    HKL layout = typingLayout();
+    if (!scan) scan = static_cast<BYTE>(MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout));
     wchar_t buf[8] = {};
     // Flag 4: leave the system's own dead-key state alone (the game's window keeps its own).
     int n = ToUnicodeEx(vk, scan, st, buf, 8, 4, layout);
     dead = n < 0;
+    static int quiet = 0;
+    if (n == 0 && quiet < 8 && vk >= 0x30) {
+        ++quiet;
+        logf("chat: key 0x%02X (scan 0x%02X) made nothing; shift %d ctrl %d alt %d, layout %p", (unsigned)vk, (unsigned)scan,
+             (int)shift, (int)ctrl, (int)alt, (void*)layout);
+    }
     if (n < 0) return std::wstring(1, buf[0]);
     return n > 0 ? std::wstring(buf, n) : L"";
 }
@@ -355,6 +384,24 @@ std::wstring keyChars(DWORD vk, BYTE scan, bool& dead) {
 void sendChat(const std::string& line);  // vimp.cpp
 
 void onKey(DWORD key, WORD, BYTE scan, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
+    switch (key) {
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+        if (!isUp && !g_modDown[key]) {
+            static int seen = 0;
+            if (seen++ < 2) logf("chat: modifier 0x%02X seen by the key handler", (unsigned)key);
+        }
+        g_modDown[key] = !isUp;
+        // Shift alone: the plain and the sided codes go up together (a release may come as either one).
+        if (isUp && (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT)) g_modDown[VK_SHIFT] = g_modDown[VK_LSHIFT] = g_modDown[VK_RSHIFT] = false;
+        return;
+    case VK_CAPITAL:
+        if (!isUp && !wasDown) {
+            g_capsOn = g_capsSeen ? !g_capsOn : !(GetKeyState(VK_CAPITAL) & 1);
+            g_capsSeen = true;
+        }
+        return;
+    }
     if (!g_chatOn || isUp || g_menuOpen) return;
     if (!g_typing) {
         // Only once in the world and joined, and only on a fresh press (not the key repeating).

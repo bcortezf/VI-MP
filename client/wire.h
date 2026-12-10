@@ -149,6 +149,7 @@ struct Reader {
 // again every 200 ms until an ACK covers them; the receiver hands them over once, in order.
 struct RelSend {
     uint32_t next = 1;
+    uint32_t resent = 0;  // items sent again (no ack within 200 ms), for the client's "net:" line
     std::map<uint32_t, std::pair<Item, uint64_t>> pending;  // seq -> item, when last sent (0: never)
     uint32_t push(const Item& it) {
         pending[next] = {it, 0};
@@ -159,6 +160,7 @@ struct RelSend {
         for (auto& [seq, e] : pending) {
             if (n >= max) break;
             if (e.second && now - e.second < 200) continue;
+            if (e.second) ++resent;
             e.second = now ? now : 1;
             Writer w(REL);
             w.put<uint32_t>(seq);
