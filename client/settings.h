@@ -165,7 +165,7 @@ std::vector<Opt>& opts() {
                        &ui::s.notices));
     o.push_back(toggle("chat", "Interface", "Text chat", "Off: no chat lines and Enter does nothing.", &ui::g_chatOn));
     o.push_back(toggle("disable_phone", "Interface", "Game phone off",
-                       "On: the game's phone key does nothing (needs phone_action=; type controls in the chat to find it).",
+                       "On: the game never sees phone_key (T), the key that opens its phone. A pad's d-pad up still does.",
                        &g_phoneOff));
     o.push_back(number("ui_scale", "Interface", "Interface size", "Everything VI:MP draws, bigger or smaller.", &ui::s.scale,
                        numbers({0.75f, 0.9f, 1, 1.1f, 1.25f, 1.5f}, percent)));

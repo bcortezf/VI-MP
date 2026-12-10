@@ -119,9 +119,12 @@ struct Settings {
     bool debug = false;                      // debug=1: the panel and world marks
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
 } g_cfg;
-// The game's phone (phone.h): disable_phone=1 disables control action phone_action (-1: not known yet).
+// The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
+// control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
 bool g_phoneOff = true;
+bool g_phonePutAway = false;
 int g_phoneAction = -1;
+int g_phoneKey = 'T';
 namespace phone { bool command(const std::string& line); }
 
 FILE* g_log = nullptr;
@@ -249,8 +252,18 @@ void loadSettings() {
     std::string jm = iniString("jump_mode", "5");
     g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 15);  // 0-12, see kJumpWayCount
     g_cfg.debug = iniString("debug", "0") == "1";
-    g_phoneOff = iniString("disable_phone", "1") != "0";
-    g_phoneAction = std::atoi(iniString("phone_action", "-1").c_str());
+    {
+        std::string dp = iniString("disable_phone", "1");
+        g_phoneOff = dp != "0";
+        g_phonePutAway = dp == "2";
+        g_phoneAction = std::atoi(iniString("phone_action", "-1").c_str());
+        // phone_key: a letter or a digit (T by default), F1-F24, or none.
+        std::string k = iniString("phone_key", "T");
+        if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) g_phoneKey = std::toupper(static_cast<unsigned char>(k[0]));
+        else if (k.size() > 1 && (k[0] == 'F' || k[0] == 'f') && std::atoi(k.c_str() + 1) >= 1 && std::atoi(k.c_str() + 1) <= 24)
+            g_phoneKey = VK_F1 + std::atoi(k.c_str() + 1) - 1;
+        else g_phoneKey = 0;
+    }
     g_cfg.scripts = iniString("scripts", "1") != "0";
     g_cfg.voice = iniString("voice", "1") != "0";
     {

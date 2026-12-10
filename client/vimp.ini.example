@@ -64,9 +64,12 @@ car_clear=4
 chat=1
 chat_key=Enter
 
-; The game's phone: disable_phone=1 disables the control action phone_action (VI's number is not known yet:
-; type controls in the chat, open the phone, and put the number the log shows here). -1: nothing disabled.
+; The game's phone. disable_phone=1: the game never sees phone_key (T: under larp it is the pad's d-pad up, which
+; opens the phone; none: no key kept), and control action phone_action is disabled (VI's number is not known yet:
+; type controls in the chat and open the phone; -1: nothing). disable_phone=2 also puts the phone away whenever
+; it comes out (by a pad's d-pad up or the UP arrow), untested. 0: the phone works as in the game.
 disable_phone=1
+phone_key=T
 phone_action=-1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,

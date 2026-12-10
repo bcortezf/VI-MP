@@ -1,32 +1,157 @@
 #pragma once
-// The game's phone, which VI opens with a key near the chat's old one. VI's native table has no phone natives
-// (no DESTROY_MOBILE_PHONE, CAN_PHONE_BE_SEEN_ON_SCREEN), and VI's control numbers are not known yet, so:
-// - "controls" in the chat: for 15 s, every control action the game sees pressed goes to the log and the chat
-//   ("controls: group 0 action N"). Open the phone then, and put that number in phone_action=.
-// - disable_phone=1 (the default; F2 "Game phone"): DISABLE_CONTROL_ACTION(0, phone_action) every frame. With no
-//   phone_action it disables nothing and says so once in the log.
-// - The log says when our ped starts and stops the phone task (IS_PED_RUNNING_MOBILE_PHONE_TASK), with the game's
-//   scripts at that moment, in case the phone is a script freeroam_kill= could end.
+// The game's phone. Under larp it opens with the pad's d-pad up, which larp's controls.ini binds to the keys UP and
+// T (dpad_up = UP, T). VI's native table has no phone natives (no DESTROY_MOBILE_PHONE, CAN_PHONE_BE_SEEN_ON_SCREEN)
+// and VI's control numbers are not known, so there are three ways to keep it shut:
+// - phone_key=T (with disable_phone=1, the default): the game never sees that key held, with the chat open or not.
+//   The layer reads the keyboard with GetAsyncKeyState (larp: gameinput.rs); every module of the game and the layer
+//   that imports it is pointed at keyfilter::hook below, which answers "up" for that key and asks the real one
+//   (ViceHook's hook included, so blockGameInput still works) for every other. Our own chat still gets the key:
+//   ViceHook's key handler reads the keyboard through its own copy of the original, which this does not touch.
+//   A pad's d-pad up still opens the phone (it is the same pad button the game sees), and so does the UP arrow.
+// - phone_action=N: DISABLE_CONTROL_ACTION(0, N) every frame, once "controls" has found N.
+// - disable_phone=2 also puts the phone away the moment our ped takes it out (IS_PED_RUNNING_MOBILE_PHONE_TASK), with
+//   CLEAR_PED_SECONDARY_TASK: the phone is a secondary task in V, which leaves the main one (driving, walking) alone.
+//   Not tested in VI: off unless asked for.
+// - "controls" in the chat: for 15 s, every control action the game sees go down (IS_CONTROL_JUST_PRESSED or
+//   IS_CONTROL_PRESSED, groups 0-2, actions 0-511, and the joaat of some of V's control names) goes to the log and the
+//   chat. VI's table has no IS_DISABLED_CONTROL_* natives. If none shows while our ped moved, the log says so.
+// - The log says when our ped starts and stops the phone task, with the game's scripts at that moment.
 // Every native here is guarded: their arguments come from GTAVI-Native-Database, not from a test.
+#include <psapi.h>
+
+namespace keyfilter {
+
+using KeyFn = SHORT(WINAPI*)(int);
+KeyFn g_real = nullptr;           // user32's GetAsyncKeyState (through ViceHook's hook, when it has one)
+std::atomic<int> g_vk{0};         // the key the game must not see; 0: none
+std::atomic<long> g_kept{0};      // times we answered "up" for it while it was down
+std::vector<HMODULE> g_done;      // modules already pointed at hook
+int g_entries = 0;
+uint64_t g_nextLook = 0;
+int g_looks = 0;
+
+SHORT WINAPI hook(int vk) {
+    SHORT r = g_real(vk);
+    if (vk != 0 && vk == g_vk.load(std::memory_order_relaxed) && r) {
+        g_kept.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    return r;
+}
+
+// Points every import of GetAsyncKeyState in m at hook. Returns the entries changed.
+int patch(HMODULE m) {
+    __try {
+        auto base = reinterpret_cast<uint8_t*>(m);
+        auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+        auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+        auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!dir.VirtualAddress) return 0;
+        int n = 0;
+        for (auto d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; ++d) {
+            for (auto t = reinterpret_cast<IMAGE_THUNK_DATA*>(base + d->FirstThunk); t->u1.Function; ++t) {
+                if (t->u1.Function != reinterpret_cast<ULONG_PTR>(g_real)) continue;
+                DWORD old = 0;
+                if (!VirtualProtect(&t->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &old)) continue;
+                t->u1.Function = reinterpret_cast<ULONG_PTR>(&hook);
+                VirtualProtect(&t->u1.Function, sizeof(ULONG_PTR), old, &old);
+                ++n;
+            }
+        }
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// Looks at the process's modules: the layer and the game, not Windows' own, not ViceHook, not us.
+void look() {
+    if (!g_real) g_real = reinterpret_cast<KeyFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState"));
+    if (!g_real) return;
+    HMODULE self = nullptr, vh = GetModuleHandleW(L"ViceHook.dll");
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&hook), &self);
+    wchar_t win[MAX_PATH] = {};
+    UINT wl = GetWindowsDirectoryW(win, MAX_PATH);
+    HMODULE mods[1024];
+    DWORD bytes = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes)) return;
+    for (DWORD i = 0; i < bytes / sizeof(HMODULE); ++i) {
+        HMODULE m = mods[i];
+        if (m == self || m == vh) continue;
+        if (std::find(g_done.begin(), g_done.end(), m) != g_done.end()) continue;
+        g_done.push_back(m);
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(m, path, MAX_PATH);
+        if (wl && _wcsnicmp(path, win, wl) == 0) continue;
+        int n = patch(m);
+        if (!n) continue;
+        g_entries += n;
+        const wchar_t* name = wcsrchr(path, L'\\');
+        logf("phone: the game no longer sees key 0x%02X: %d import(s) of GetAsyncKeyState in %s", g_vk.load(), n,
+             kit::narrow(name ? name + 1 : path).c_str());
+    }
+}
+
+// Every 2 s for the first minute (a layer may load more modules), then every 30 s.
+void step(int vk, uint64_t now) {
+    g_vk.store(vk, std::memory_order_relaxed);
+    if (!vk || now < g_nextLook) return;
+    g_nextLook = now + (++g_looks < 30 ? 2000 : 30000);
+    look();
+    if (g_looks == 30 && !g_entries)
+        logf("phone: no module of the game imports GetAsyncKeyState: phone_key cannot keep the key from it");
+}
+
+}  // namespace keyfilter
+
 namespace phone {
 
-constexpr int kActions = 400;  // actions probed per group (V has about 360)
+constexpr int kActions = 512;  // actions probed per group (V has about 360)
+constexpr int kGroups = 3;
 uint64_t g_probeUntil = 0;
-bool g_said = false, g_inTask = false, g_broken = false;
-uint64_t g_lastTaskCheck = 0;
-int g_lastSaidAction = -2;
+bool g_said = false, g_inTask = false, g_broken = false, g_probeMoved = false, g_putBroken = false;
+int g_probeSeen = 0;
+bool g_held[kGroups][kActions] = {};
+uint64_t g_lastTaskCheck = 0, g_lastPut = 0;
+int g_lastSaidAction = -2, g_lastSaidKey = -1;
+long g_keptSaid = 0;
+
+uint32_t joaat(const char* s) {
+    uint32_t h = 0;
+    for (; *s; ++s) {
+        h += static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(*s)));
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+const char* kNames[] = {"INPUT_PHONE", "INPUT_CELLPHONE_UP", "INPUT_CELLPHONE_SELECT", "INPUT_CELLPHONE_CANCEL",
+                        "INPUT_MOVE_UP_ONLY", "INPUT_MOVE_UD", "INPUT_SPRINT", "INPUT_JUMP", "INPUT_ENTER",
+                        "INPUT_FRONTEND_UP", "INPUT_FRONTEND_ACCEPT", "INPUT_VEH_ACCELERATE"};
+constexpr int kNameCount = sizeof kNames / sizeof kNames[0];
+bool g_nameHeld[kGroups][kNameCount] = {};
 
 bool command(const std::string& line) {
     if (line != "controls" && line != "/controls") return false;
     g_probeUntil = nowMs() + 15000;
-    logf("controls: listening for 15 s");
-    kit::chatLine("controls", "15 s: press the key (open the phone); the numbers go to " + g_logName, kit::kSun);
+    g_probeSeen = 0;
+    g_probeMoved = false;
+    std::memset(g_held, 0, sizeof g_held);
+    std::memset(g_nameHeld, 0, sizeof g_nameHeld);
+    logf("controls: listening for 15 s (IS_CONTROL_JUST_PRESSED and IS_CONTROL_PRESSED, groups 0-2, actions 0-%d and "
+         "%d of V's names)", kActions - 1, kNameCount);
+    kit::chatLine("controls", "15 s: walk a few steps, then open the phone; the numbers go to " + g_logName, kit::kSun);
     return true;
 }
 
-bool guardedPressed(int group, int action, bool& out) {
+bool guardedControl(int group, uint32_t action, bool& just, bool& held) {
     __try {
-        out = PAD::IS_CONTROL_JUST_PRESSED(group, static_cast<Hash>(action)) != 0;
+        just = PAD::IS_CONTROL_JUST_PRESSED(group, static_cast<Hash>(action)) != 0;
+        held = PAD::IS_CONTROL_PRESSED(group, static_cast<Hash>(action)) != 0;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -42,54 +167,96 @@ bool guardedPhoneTask(Ped me, bool& out) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+bool guardedPutAway(Ped me) {
+    __try {
+        TASK::CLEAR_PED_SECONDARY_TASK(me);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedSpeed(Ped me, float& out) {
+    __try {
+        out = ENTITY::GET_ENTITY_SPEED(me);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 
-void step(Ped me, uint64_t now) {
-    if (g_broken) return;
+void saw(const char* how, int group, const char* what) {
+    ++g_probeSeen;
+    logf("controls: group %d action %s %s", group, what, how);
+    char b[96];
+    snprintf(b, sizeof b, "group %d action %s %s", group, what, how);
+    kit::chatLine("controls", b, kit::kSun);
+}
+
+void probe(Ped me, uint64_t now) {
     if (g_probeUntil && now < g_probeUntil) {
-        for (int group : {0, 2})
+        float speed = 0;
+        if (me.valid() && guardedSpeed(me, speed) && speed > 1.0f) g_probeMoved = true;
+        for (int group = 0; group < kGroups && g_probeUntil; ++group) {
             for (int a = 0; a < kActions; ++a) {
-                bool on = false;
-                if (!guardedPressed(group, a, on)) {
-                    logf("controls: IS_CONTROL_JUST_PRESSED failed (group %d action %d); stopped", group, a);
+                bool just = false, held = false;
+                if (!guardedControl(group, a, just, held)) {
+                    logf("controls: IS_CONTROL_JUST_PRESSED / IS_CONTROL_PRESSED failed (group %d action %d); stopped", group, a);
                     g_probeUntil = 0;
                     break;
                 }
-                if (!on) continue;
-                logf("controls: group %d action %d just pressed", group, a);
-                char b[64];
-                snprintf(b, sizeof b, "group %d action %d", group, a);
-                kit::chatLine("controls", b, kit::kSun);
+                char what[16];
+                snprintf(what, sizeof what, "%d", a);
+                if (just) saw("just pressed", group, what);
+                else if (held && !g_held[group][a]) saw("pressed (held)", group, what);
+                g_held[group][a] = held;
             }
+            for (int i = 0; i < kNameCount && g_probeUntil; ++i) {
+                bool just = false, held = false;
+                if (!guardedControl(group, joaat(kNames[i]), just, held)) continue;
+                char what[48];
+                snprintf(what, sizeof what, "%s (0x%08X)", kNames[i], joaat(kNames[i]));
+                if (just) saw("just pressed", group, what);
+                else if (held && !g_nameHeld[group][i]) saw("pressed (held)", group, what);
+                g_nameHeld[group][i] = held;
+            }
+        }
     } else if (g_probeUntil) {
         g_probeUntil = 0;
-        logf("controls: done");
+        if (g_probeSeen) logf("controls: done, %d action(s) seen", g_probeSeen);
+        else if (g_probeMoved)
+            logf("controls: done; NO action seen in 15 s, not even while our ped moved: these natives do not see the "
+                 "game's input from here (phone_action cannot be found this way)");
+        else logf("controls: done; no action seen, and our ped did not move (walk next time, to tell)");
     }
-    if (g_phoneOff) {
-        if (g_phoneAction >= 0) {
-            if (!guardedDisable(g_phoneAction)) {
-                logf("phone: DISABLE_CONTROL_ACTION failed; the phone is left alone");
-                g_broken = true;
-                return;
-            }
-            if (g_lastSaidAction != g_phoneAction) {
-                logf("phone: action %d disabled every frame (disable_phone=1)", g_phoneAction);
-                g_lastSaidAction = g_phoneAction;
-            }
-        } else if (!g_said) {
-            logf("phone: disable_phone=1 but phone_action is not set: nothing disabled (type controls in the chat and open "
-                 "the phone to find its number)");
-            g_said = true;
+}
+
+void step(Ped me, uint64_t now) {
+    keyfilter::step(g_phoneOff ? g_phoneKey : 0, now);
+    if (g_phoneOff && g_phoneKey != g_lastSaidKey) {
+        if (g_phoneKey) logf("phone: key 0x%02X kept from the game (phone_key)", g_phoneKey);
+        g_lastSaidKey = g_phoneKey;
+    } else if (!g_phoneOff && g_lastSaidKey != 0) {
+        logf("phone: key 0x%02X reaches the game again (disable_phone=0)", g_phoneKey);
+        g_lastSaidKey = 0;
+    }
+    long kept = keyfilter::g_kept.load(std::memory_order_relaxed);
+    if (kept && kept / 200 != g_keptSaid / 200) logf("phone: the game asked for key 0x%02X while down %ld times", g_phoneKey, kept);
+    g_keptSaid = kept;
+    if (g_broken) return;
+    probe(me, now);
+    if (g_phoneOff && g_phoneAction >= 0) {
+        if (!guardedDisable(g_phoneAction)) {
+            logf("phone: DISABLE_CONTROL_ACTION failed; phone_action is left alone");
+            g_phoneAction = -1;
+        } else if (g_lastSaidAction != g_phoneAction) {
+            logf("phone: action %d disabled every frame (phone_action)", g_phoneAction);
+            g_lastSaidAction = g_phoneAction;
         }
-    } else if (g_lastSaidAction != -1) {
-        logf("phone: not disabled (disable_phone=0)");
-        g_lastSaidAction = -1;
+    } else if (g_phoneOff && !g_said && !g_phoneKey) {
+        logf("phone: disable_phone=1 but neither phone_key nor phone_action is set: nothing disabled");
+        g_said = true;
     }
-    if (me.valid() && now - g_lastTaskCheck >= 250) {
+    if (me.valid() && now - g_lastTaskCheck >= (g_phoneOff && g_phonePutAway ? 100u : 250u)) {
         g_lastTaskCheck = now;
         bool in = false;
         if (!guardedPhoneTask(me, in)) {
             logf("phone: IS_PED_RUNNING_MOBILE_PHONE_TASK failed; no longer watched");
-            g_broken = !g_phoneOff || g_phoneAction < 0;
             g_lastTaskCheck = ~0ull >> 1;
             return;
         }
@@ -102,6 +269,16 @@ void step(Ped me, uint64_t now) {
                 list += one;
             }
             logf("phone: our ped %s the phone (scripts now: %s)", in ? "took out" : "put away", list.empty() ? "-" : list.c_str());
+        }
+        // disable_phone=2: put it away, at most every half second (the task may take a moment to end).
+        if (in && g_phoneOff && g_phonePutAway && !g_putBroken && now - g_lastPut >= 500) {
+            g_lastPut = now;
+            if (!guardedPutAway(me)) {
+                logf("phone: CLEAR_PED_SECONDARY_TASK failed; the phone is no longer put away");
+                g_putBroken = true;
+            } else {
+                logf("phone: put away by VI:MP (CLEAR_PED_SECONDARY_TASK, disable_phone=2)");
+            }
         }
     }
 }
