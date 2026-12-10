@@ -43,6 +43,15 @@ tools\install.cmd C:\larp C:\vicehook
 `install.cmd` copies `ViceHook.dll`, `vimp.asi` and `vimp.ini` into `<larp>\mods\`. To take VI:MP out, delete
 those three files.
 
+## The window
+
+Open `target\release\vimp.exe` (double click, or `vimp window` from a terminal). It lists your saved servers, the
+ones running on this PC and the ones on your local network, with players and ping. Pick one and press Connect (or
+Enter, or double click): it runs `vimp play` with your name and you land in freeroam. "Host here" starts a server on
+this PC for as long as the window is open; the star saves a server; "Direct connect" takes an IP:port. First tell it
+where larp is: `vimp config larp <folder>` (and `vimp config game <game_scarlett_master.exe>` if larp has no
+`game-dir.txt`).
+
 ## Play with `vimp`
 
 ```

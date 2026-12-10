@@ -17,6 +17,8 @@ VI:MP's own code is MIT (`LICENSE`). It includes or builds on the following.
 |---|---|---|
 | ViceHook (Ethan Aldrich; `larp-support` branch by ACDevkit), https://github.com/ACDevkit/vicehook | MIT | `vimp.asi` is a ViceHook plugin; build ViceHook yourself. |
 | mlua and its dependencies (crates.io) | MIT | The server's Lua host; fetched by cargo (`Cargo.lock`). |
+| wry and tao (Tauri Programme within The Commons Conservancy), with their dependencies (crates.io) | MIT or Apache-2.0 | The `vimp.exe` window (WebView2); fetched by cargo (`Cargo.lock`). |
+| Microsoft Edge WebView2 Runtime | Microsoft's runtime licence | Part of Windows 10 and 11; the window draws with it. Not included. |
 | pma-voice (AvarianKnight), https://github.com/AvarianKnight/pma-voice | MIT | Not copied. `testdata/example/resources/pma-test` is our own test resource that calls its exports; get pma-voice from its repository. |
 
 ## Reference only, no code taken

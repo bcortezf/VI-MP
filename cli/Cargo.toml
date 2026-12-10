@@ -11,3 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 vimp-proto = { path = "../proto" }
+
+# The window (`vimp` with no command): the launcher/ page in a WebView2.
+[target.'cfg(windows)'.dependencies]
+wry = "0.58"
+tao = "0.38"

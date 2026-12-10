@@ -18,6 +18,7 @@
       <label class="field"><input id="search" placeholder="Search by name or resource" spellcheck="false"><kbd>CTRL K</kbd></label>
       <label class="field direct"><input id="direct" placeholder="IP:port" spellcheck="false"></label>
       <div class="btn2" id="btn-direct">Direct connect</div>
+      <div class="btn2" id="btn-host" title="Start a VI:MP server on this PC">Host here</div>
     </div>
     <div class="filters" id="filters"></div>
     <div class="table-wrap">
@@ -25,12 +26,13 @@
         <thead><tr><th></th><th>Server</th><th>Mode</th><th class="r">Players</th><th class="r" style="width:110px">Ping</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
-      <div class="empty" id="empty" hidden><b>Nothing here</b>Add a server by its IP in "Direct connect", or change the filter.</div>
+      <div class="empty" id="empty" hidden><b>Nothing here</b>Add a server by its IP in "Direct connect", start one on this PC with "Host here", or change the filter.</div>
     </div>
   </section>
   <aside class="detail" id="detail"></aside>
 </main>
 
 <footer id="footer"></footer>
+<div id="toasts"></div>
 <script src="app.js"></script>
 </body></html>

@@ -66,13 +66,18 @@ ViceHook as a texture. The fonts are embedded in `vimp.asi` (`ui_fonts.rc`), so 
 `launcher/` is the whole window: a list with search, filters, favorites, server detail, direct connect, and keyboard
 control (arrows, Enter, Ctrl K). It does nothing on its own: it talks to the program that shows it.
 
-- The program calls `window.vimp.state({ profile, game, client, vicehook, servers })`, and
-  `window.vimp.server({ id, ... })` when one changes. A server has: `id, name, addr, sub, mode, language, players,
-  slots, ping (null: no answer), fav, recent, locked, photo, description, resources[], who[]`.
-- The window sends `{cmd:'play', id}`, `{cmd:'direct', addr}`, `{cmd:'fav', id, on}`, `{cmd:'copy', text}`,
-  `{cmd:'win', what}` and `{cmd:'ready'}` through `chrome.webview.postMessage`.
+- The program calls `window.vimp.state({ profile, game, client, vicehook, servers })`, `window.vimp.server({ id, ... })`
+  when one changes, and `window.vimp.notice({ kind: 'ok'|'bad'|'info', text })` for a short notice. A server has:
+  `id, name, addr, sub, mode, language, players, slots, ping (null: no answer), fav, recent, local, locked, photo,
+  description, resources[], who[]`.
+- The window sends `{cmd:'play', id}`, `{cmd:'direct', addr}`, `{cmd:'fav', id, on, name}`, `{cmd:'copy', text}`,
+  `{cmd:'win', what}` (`min`, `max`, `close`, `drag`), `{cmd:'host'}`, `{cmd:'refresh'}` and `{cmd:'ready'}`, through
+  `window.ipc.postMessage(JSON)` when there is one (wry), else `chrome.webview.postMessage`.
 - Opened in a browser, it uses sample data.
 
-Still to do: show it from `vimp.exe` (a frameless WebView2, 1280 x 800 at least) and wire those messages to
-`vimp servers`, `vimp play` and `vimp config`. The "My server" and "Settings" tabs and the profile picker are in the
-bar but have no screen of their own yet.
+`vimp.exe` with no command shows it (`cli/src/window.rs`: wry and tao, a frameless WebView2 with the page and the fonts
+inside the exe). It lists the saved servers (favorites), the ones on this PC (ports 7700 to 7999 and 17900 to 17999),
+the ones on the local network that answer a broadcast on 7788, and recent ones. Connect runs `vimp play <addr> --name
+<profile>`; "Host here" starts `vimp-server` on this PC until the window closes. `VIMP_UI_DIR=<repo>` serves the page
+from disk while working on it, `VIMP_UI_DEVTOOLS=1` opens the inspector (debug builds), and `VIMP_UI_EVAL=<js>` runs a script once
+after the first list (for tests). The "Settings" tab and the profile picker have no screen of their own yet.

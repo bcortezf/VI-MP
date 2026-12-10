@@ -23,8 +23,8 @@ main { display: grid; grid-template-columns: 1fr 470px; min-height: 0; }
 .bar { display: flex; align-items: center; gap: 10px; padding: 18px 24px 14px; }
 .bar h1 { font-family: var(--display); font-weight: 900; font-style: italic; font-size: 34px; text-transform: uppercase; line-height: 1; margin-right: 6px; }
 .bar .count { color: var(--mist); font-family: var(--display); font-weight: 600; font-size: 17px; letter-spacing: .04em; margin-right: auto; padding-top: 8px; white-space: nowrap; }
-.field { height: 34px; background: var(--night-0); border: 1px solid var(--line); color: var(--mist); display: flex; align-items: center; padding: 0 12px; gap: 8px; width: 250px; font-size: 13px; white-space: nowrap; }
-.field.direct { width: 170px; font-family: var(--display); font-weight: 600; font-size: 16px; letter-spacing: .04em; }
+.field { flex: 0 1 250px; min-width: 120px; height: 34px; background: var(--night-0); border: 1px solid var(--line); color: var(--mist); display: flex; align-items: center; padding: 0 12px; gap: 8px; width: 250px; font-size: 13px; white-space: nowrap; }
+.field.direct { flex-basis: 170px; width: 170px; font-family: var(--display); font-weight: 600; font-size: 16px; letter-spacing: .04em; }
 .field kbd { margin-left: auto; font-family: var(--display); font-weight: 600; font-size: 12px; border: 1px solid var(--line); padding: 0 5px; color: var(--mist-2); }
 .btn2 { white-space: nowrap; height: 34px; padding: 0 14px; border: 1px solid var(--line); color: var(--sand); font-family: var(--display); font-weight: 700; letter-spacing: .1em; text-transform: uppercase; font-size: 14px; display: flex; align-items: center; }
 .filters { display: flex; gap: 6px; padding: 0 24px 14px; }
@@ -101,3 +101,11 @@ thead th { position: sticky; top: 0; background: var(--night-1); }
 .empty b { display: block; font-family: var(--display); font-weight: 900; font-style: italic; font-size: 30px; text-transform: uppercase; color: var(--sand); margin-bottom: 6px; }
 .body-pane { overflow-y: auto; }
 
+
+/* ---- notices from the host ---- */
+#toasts { position: fixed; left: 24px; bottom: 50px; display: flex; flex-direction: column; gap: 8px; z-index: 10; pointer-events: none; max-width: 560px; }
+.toast { background: var(--night-2); border-left: 4px solid var(--aqua); color: var(--sand); padding: 10px 16px; font-size: 14px; line-height: 1.4;
+  box-shadow: 0 8px 24px rgba(0,0,0,.45); animation: toast-in .18s ease-out; }
+.toast.ok { border-color: var(--ok); } .toast.bad { border-color: var(--danger); } .toast.info { border-color: var(--aqua); }
+.toast.gone { opacity: 0; transition: opacity .4s; }
+@keyframes toast-in { from { transform: translateY(8px); opacity: 0; } }

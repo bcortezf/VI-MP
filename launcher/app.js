@@ -4,13 +4,15 @@
 // Contract with the host (docs/IDENTITY.md):
 //   host -> window:  window.vimp.state({ profile, game, client, vicehook, servers: [...] })
 //                    window.vimp.server({ id, ...fields })        one server that changed (ping, players)
-//   window -> host:  { cmd: 'play', id } | { cmd: 'direct', addr } | { cmd: 'fav', id, on }
-//                    { cmd: 'copy', text } | { cmd: 'win', what: 'min'|'max'|'close' } | { cmd: 'ready' }
+//                    window.vimp.notice({ kind: 'ok'|'bad'|'info', text })   a short notice, bottom left
+//   window -> host:  { cmd: 'play', id } | { cmd: 'direct', addr } | { cmd: 'fav', id, on, name }
+//                    { cmd: 'copy', text } | { cmd: 'win', what: 'min'|'max'|'close'|'drag' } | { cmd: 'host' }
+//                    { cmd: 'refresh' } | { cmd: 'ready' }
 (() => {
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const webview = window.chrome && window.chrome.webview;
-  const send = (m) => (webview ? webview.postMessage(m) : console.log('to host:', m));
+  const send = (m) => (window.ipc ? window.ipc.postMessage(JSON.stringify(m)) : webview ? webview.postMessage(m) : console.log('to host:', m));
 
   const MODES = { rp: ['Roleplay', 'rp'], free: ['Freeroam', 'free'], races: ['Racing', 'races'] };
   const FILTERS = [
@@ -27,7 +29,7 @@
     const f = FILTERS.find((x) => x[0] === st.filter)[2];
     const q = st.q.trim().toLowerCase();
     return st.servers
-      .filter((s) => (st.view === 'favorites' ? s.fav : st.view === 'recent' ? s.recent : true))
+      .filter((s) => (st.view === 'favorites' ? s.fav : st.view === 'recent' ? s.recent : st.view === 'mine' ? s.local : true))
       .filter(f)
       .filter((s) => !q || [s.name, s.sub, s.addr, ...(s.resources || [])].join(' ').toLowerCase().includes(q))
       .sort((a, b) => alive(b) - alive(a) || !!b.fav - !!a.fav || b.players - a.players);
@@ -98,7 +100,7 @@
     const t = e.target;
     const tr = t.closest('tr[data-id]');
     if (t.closest('[data-fav]') && tr) {
-      const s = st.servers.find((x) => x.id === tr.dataset.id); s.fav = !s.fav; send({ cmd: 'fav', id: s.id, on: s.fav }); drawList(); return;
+      const s = st.servers.find((x) => x.id === tr.dataset.id); s.fav = !s.fav; send({ cmd: 'fav', id: s.id, on: s.fav, name: s.name }); drawList(); return;
     }
     if (tr) { st.sel = tr.dataset.id; drawList(); return; }
     if (t.closest('[data-f]')) { st.filter = t.closest('[data-f]').dataset.f; drawList(); return; }
@@ -111,9 +113,17 @@
     if (t.closest('#connect')) return connect();
     if (t.closest('#copy')) { const s = st.servers.find((x) => x.id === st.sel); if (s) send({ cmd: 'copy', text: s.addr }); return; }
     if (t.closest('#btn-direct')) return direct();
+    if (t.closest('#btn-host')) return send({ cmd: 'host' });
     const w = t.closest('[data-win]'); if (w) send({ cmd: 'win', what: w.dataset.win });
   });
-  document.addEventListener('dblclick', (e) => { if (e.target.closest('tr[data-id]')) connect(); });
+  document.addEventListener('dblclick', (e) => {
+    if (e.target.closest('tr[data-id]')) return connect();
+    if (e.target.closest('.titlebar') && !e.target.closest('nav, .profile, .win')) send({ cmd: 'win', what: 'max' });
+  });
+  // The title bar moves the window (the host has no frame of its own).
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && e.detail === 1 && e.target.closest('.titlebar') && !e.target.closest('nav, .profile, .win')) send({ cmd: 'win', what: 'drag' });
+  });
   $('#search').addEventListener('input', (e) => { st.q = e.target.value; drawList(); });
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); return; }
@@ -128,6 +138,12 @@
 
   window.vimp = {
     state(e) { st.info = e; st.servers = e.servers || []; drawFooter(); drawList(); },
+    notice(n) {
+      const el = document.createElement('div');
+      el.className = `toast ${n.kind || 'info'}`; el.textContent = n.text;
+      $('#toasts').appendChild(el);
+      setTimeout(() => { el.classList.add('gone'); setTimeout(() => el.remove(), 450); }, n.kind === 'bad' ? 9000 : 5000);
+    },
     server(s) { const i = st.servers.findIndex((x) => x.id === s.id); if (i < 0) st.servers.push(s); else Object.assign(st.servers[i], s); drawList(); },
   };
 

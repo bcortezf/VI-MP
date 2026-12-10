@@ -1,0 +1,573 @@
+//! The VI:MP window: `launcher/` in a frameless WebView2 (wry + tao). It lists the saved servers, the ones
+//! running on this PC and on the local network, and starts the game on one through `vimp play`.
+//! The page talks to us with `window.ipc.postMessage(json)`; we answer with `window.vimp.state(...)`,
+//! `window.vimp.notice(...)` (docs/IDENTITY.md).
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::WindowBuilder;
+use wry::http::{header::CONTENT_TYPE, Request, Response};
+use wry::{WebContext, WebViewBuilder};
+
+use crate::{exe_dir, game_exe, jstr, now_ms, resolve, Ctx};
+use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Ports we look at on this PC: the default one and the ones around it, and the test range.
+const LOCAL_PORTS: [std::ops::RangeInclusive<u16>; 2] = [7700..=7999, 17900..=17999];
+
+/// Where a hosted server puts freeroam players when the page asks us to host one: a beach in Vice City.
+const HOST_SPAWN: &str = "-2283.9,-5936.5,2.9,0";
+
+// ---- the page's files, inside vimp.exe ---------------------------------------------------------
+
+macro_rules! files {
+    ($($path:literal),* $(,)?) => { &[$(($path, include_bytes!(concat!("../../", $path)) as &[u8])),*] };
+}
+
+static FILES: &[(&str, &[u8])] = files!(
+    "launcher/index.html",
+    "launcher/launcher.css",
+    "launcher/app.js",
+    "design/vimp.css",
+    "assets/fonts/Barlow-Regular.ttf",
+    "assets/fonts/Barlow-Medium.ttf",
+    "assets/fonts/Barlow-SemiBold.ttf",
+    "assets/fonts/Barlow-Bold.ttf",
+    "assets/fonts/BarlowCondensed-Medium.ttf",
+    "assets/fonts/BarlowCondensed-SemiBold.ttf",
+    "assets/fonts/BarlowCondensed-Bold.ttf",
+    "assets/fonts/BarlowCondensed-ExtraBold.ttf",
+    "assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf",
+    "assets/fonts/BarlowCondensed-Black.ttf",
+    "assets/fonts/BarlowCondensed-BlackItalic.ttf",
+    "assets/fonts/MrDafoe-Regular.ttf",
+);
+
+fn mime(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "ttf" => "font/ttf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A file of the page. VIMP_UI_DIR (the repo's root) serves them from disk instead, to work on the design.
+fn page_file(path: &str) -> Option<Cow<'static, [u8]>> {
+    let path = path.trim_start_matches('/');
+    if path.contains("..") {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("VIMP_UI_DIR") {
+        return std::fs::read(PathBuf::from(dir).join(path)).ok().map(Cow::Owned);
+    }
+    FILES.iter().find(|(p, _)| *p == path).map(|(_, b)| Cow::Borrowed(*b))
+}
+
+fn serve(req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let path = req.uri().path().to_string();
+    match page_file(&path) {
+        Some(body) => Response::builder().header(CONTENT_TYPE, mime(&path)).body(body),
+        None => Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])),
+    }
+    .unwrap()
+}
+
+// ---- servers ------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Found {
+    info: Option<(ServerInfo, u64)>,
+}
+
+/// Asks the given servers, every port of LOCAL_PORTS on this PC and the local network (broadcast), all at
+/// once. The answers that come within `wait`.
+fn probe(known: &[SocketAddr], wait: Duration) -> BTreeMap<SocketAddr, (ServerInfo, u64)> {
+    let mut got = BTreeMap::new();
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return got };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(15)));
+    let local: Vec<SocketAddr> =
+        LOCAL_PORTS.iter().flat_map(|r| r.clone()).map(|p| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p))).collect();
+    let lan = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_PORT));
+    let start = Instant::now();
+    let mut sent = 0;
+    let mut buf = [0u8; 512];
+    while start.elapsed() < wait {
+        // Twice for the ones we know of (a datagram may be lost), once for the scan.
+        let round = start.elapsed().as_millis() as u32 / 250;
+        if round >= sent && sent < 2 {
+            let req = info_request(now_ms());
+            for a in known.iter().filter(|a| !got.contains_key(*a)) {
+                let _ = sock.send_to(&req, a);
+            }
+            if sent == 0 {
+                for a in local.iter().chain(std::iter::once(&lan)) {
+                    let _ = sock.send_to(&req, a);
+                }
+            }
+            sent += 1;
+        }
+        // A closed local port answers with an error here (connection reset): just go on.
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Some(info) = ServerInfo::decode(&buf[..n]) {
+                let rtt = now_ms().saturating_sub(info.t);
+                got.entry(from).or_insert((info, rtt));
+            }
+        }
+    }
+    got
+}
+
+fn is_this_pc(a: &SocketAddr) -> bool {
+    a.ip().is_loopback()
+}
+
+/// The page's `state`: who we are, whether the game and the client are found, and the servers.
+fn state_json(ctx: &Ctx) -> String {
+    let saved = ctx.cfg.pairs("servers");
+    let recent: Vec<String> = ctx.cfg.pairs("recent").into_iter().map(|(k, _)| k).collect();
+    let mut known: Vec<SocketAddr> = saved.iter().filter_map(|(_, v)| resolve(v)).collect();
+    known.extend(recent.iter().filter_map(|r| resolve(r)));
+    let got = probe(&known, Duration::from_millis(700));
+
+    struct Row {
+        addr: String,
+        label: Option<String>,
+        found: Found,
+        fav: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen: Vec<SocketAddr> = Vec::new();
+    for (label, addr) in &saved {
+        let sa = resolve(addr);
+        if sa.is_some_and(|s| seen.contains(&s)) {
+            continue;
+        }
+        seen.extend(sa);
+        rows.push(Row { addr: addr.clone(), label: Some(label.clone()), found: Found { info: sa.and_then(|s| got.get(&s).cloned()) }, fav: true });
+    }
+    for (sa, r) in &got {
+        if seen.contains(sa) {
+            continue;
+        }
+        // A server listening on every address answers on 127.0.0.1 and on the broadcast: keep one.
+        if !is_this_pc(sa) && got.iter().any(|(o, x)| is_this_pc(o) && o.port() == sa.port() && x.0.name == r.0.name) {
+            continue;
+        }
+        seen.push(*sa);
+        rows.push(Row { addr: sa.to_string(), label: None, found: Found { info: Some(r.clone()) }, fav: false });
+    }
+    for addr in &recent {
+        let sa = resolve(addr);
+        if sa.is_some_and(|s| seen.contains(&s)) {
+            continue;
+        }
+        seen.extend(sa);
+        rows.push(Row { addr: addr.clone(), label: None, found: Found::default(), fav: false });
+    }
+
+    let servers: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let sa = resolve(&r.addr);
+            let here = sa.is_some_and(|s| is_this_pc(&s));
+            let lan = sa.is_some_and(|s| match s.ip() {
+                std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                _ => false,
+            });
+            let place = if here { "this PC" } else if lan { "local network" } else { "internet" };
+            let (name, players, slots, ping, desc) = match &r.found.info {
+                Some((i, rtt)) => {
+                    let d = if i.version != VERSION {
+                        format!("This server speaks protocol version {}, this client {VERSION}: update one of them.", i.version)
+                    } else if i.spawn.is_some() {
+                        "Freeroam: you start at the server's spawn point, with no save game and no police.".to_string()
+                    } else {
+                        "Freeroam, from where the game puts you.".to_string()
+                    };
+                    (i.name.clone(), i.players as u32, i.max as u32, rtt.to_string(), d)
+                }
+                None => (r.label.clone().unwrap_or_else(|| r.addr.clone()), 0, 0, "null".into(), String::new()),
+            };
+            let name = match &r.label {
+                Some(l) if r.found.info.is_some() && !l.eq_ignore_ascii_case(&name) => format!("{name} ({l})"),
+                _ => name,
+            };
+            format!(
+                "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":\"free\",\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
+                 \"fav\":{},\"recent\":{},\"local\":{here},\"locked\":false,\"description\":{}}}",
+                jstr(&name),
+                jstr(&format!("{} · {place}", r.addr)),
+                r.fav,
+                recent.iter().any(|x| x == &r.addr),
+                jstr(&desc),
+                a = jstr(&r.addr),
+            )
+        })
+        .collect();
+
+    let profile = profile_name(ctx);
+    let game = match ctx.larp(None) {
+        Ok(larp) => match game_exe(ctx, &larp, None) {
+            Ok(_) => Some(format!("larp · {}", folder_name(&larp))),
+            Err(_) => Some(format!("larp · {} · game exe not found", folder_name(&larp))),
+        },
+        Err(_) => None,
+    };
+    let client = ctx.asi().map(|_| "vimp.asi found".to_string());
+    let vicehook = ctx.vicehook().map(|_| "found".to_string());
+    let opt = |o: Option<String>| o.map(|s| jstr(&s)).unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"profile\":{},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
+        jstr(&profile),
+        opt(game),
+        opt(client),
+        opt(vicehook),
+        servers.join(",")
+    )
+}
+
+fn folder_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn profile_name(ctx: &Ctx) -> String {
+    ctx.get("name").or_else(|| std::env::var("USERNAME").ok()).unwrap_or_else(|| "Player".into())
+}
+
+// ---- messages from the page ---------------------------------------------------------------------
+
+/// One field of a flat JSON object from the page: a string (unescaped), or a bare value (true, 12...).
+fn field(json: &str, key: &str) -> Option<String> {
+    let k = format!("\"{key}\"");
+    let at = json.find(&k)? + k.len();
+    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    if let Some(s) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?).unwrap_or('?'));
+                    }
+                    c => out.push(c),
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    } else {
+        Some(rest.split(|c| c == ',' || c == '}').next()?.trim().to_string())
+    }
+}
+
+enum UserEvent {
+    Eval(String),
+    Win(String),
+}
+
+struct Host {
+    proxy: EventLoopProxy<UserEvent>,
+    refresh: Sender<()>,
+    hosted: Mutex<Vec<Child>>,
+}
+
+impl Host {
+    fn eval(&self, js: String) {
+        let _ = self.proxy.send_event(UserEvent::Eval(js));
+    }
+
+    fn notice(&self, kind: &str, text: &str) {
+        self.eval(format!("window.vimp.notice&&window.vimp.notice({{kind:{},text:{}}})", jstr(kind), jstr(text)));
+    }
+
+    fn on_message(self: &Arc<Self>, msg: &str) {
+        let cmd = field(msg, "cmd").unwrap_or_default();
+        match cmd.as_str() {
+            "ready" => {
+                let _ = self.refresh.send(());
+            }
+            "play" | "direct" => {
+                let Some(addr) = field(msg, if cmd == "play" { "id" } else { "addr" }) else { return };
+                let addr = addr.trim().to_string();
+                if resolve(&addr).is_none() {
+                    return self.notice("bad", &format!("{addr} is not an address (IP or name, and :port)"));
+                }
+                let addr = if addr.contains(':') { addr } else { format!("{addr}:{DEFAULT_PORT}") };
+                self.play(addr);
+            }
+            "fav" => {
+                let (Some(id), on) = (field(msg, "id"), field(msg, "on").as_deref() == Some("true")) else { return };
+                let mut ctx = Ctx::load();
+                if on {
+                    let name: String = field(msg, "name").unwrap_or_else(|| id.clone()).chars().filter(|c| *c != '=' && *c != '[' && *c != ']').collect();
+                    ctx.cfg.set("servers", name.trim(), &id);
+                } else {
+                    for (k, _) in ctx.cfg.pairs("servers").into_iter().filter(|(_, v)| v == &id) {
+                        ctx.cfg.remove("servers", &k);
+                    }
+                }
+                if let Err(e) = ctx.save() {
+                    self.notice("bad", &e);
+                }
+                let _ = self.refresh.send(());
+            }
+            "copy" => {
+                if let Some(t) = field(msg, "text") {
+                    if clipboard(&t) {
+                        self.notice("ok", &format!("{t} copied"));
+                    }
+                }
+            }
+            "host" => self.host(),
+            "refresh" => {
+                let _ = self.refresh.send(());
+            }
+            "win" => {
+                if let Some(w) = field(msg, "what") {
+                    let _ = self.proxy.send_event(UserEvent::Win(w));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `vimp play <addr> --name <profile>`: our own CLI, so the window and the command line start the game
+    /// the same way. It returns once the game is on its way.
+    fn play(self: &Arc<Self>, addr: String) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut ctx = Ctx::load();
+            ctx.cfg.set("recent", &addr, &now_ms().to_string());
+            let _ = ctx.save();
+            let name = profile_name(&ctx);
+            me.notice("info", &format!("Starting the game on {addr} as {name}..."));
+            let out = Command::new(std::env::current_exe().unwrap_or_else(|_| exe_dir().join("vimp.exe")))
+                .args(["play", &addr, "--name", &name])
+                .stdin(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    me.notice("ok", "The game is starting: it takes a minute or two to reach the street.")
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    let err = err.trim().trim_start_matches("vimp: ");
+                    me.notice("bad", if err.is_empty() { "vimp play failed" } else { err });
+                }
+                Err(e) => me.notice("bad", &format!("cannot run vimp play: {e}")),
+            }
+            let _ = me.refresh.send(());
+        });
+    }
+
+    /// A vimp-server for this PC only (no firewall prompt; `vimp host --lan` opens one to the network), on the
+    /// first free port from 7788. It stops when the window closes.
+    fn host(self: &Arc<Self>) {
+        let server = exe_dir().join("vimp-server.exe");
+        if !server.is_file() {
+            return self.notice("bad", &format!("{} not found", server.display()));
+        }
+        let port = (DEFAULT_PORT..DEFAULT_PORT + 50).find(|p| UdpSocket::bind(("127.0.0.1", *p)).is_ok()).unwrap_or(DEFAULT_PORT);
+        let ctx = Ctx::load();
+        let name = format!("{}'s server", profile_name(&ctx));
+        let log = std::env::temp_dir().join(format!("vimp-server-{port}.log"));
+        let out = std::fs::File::create(&log).ok();
+        let mut c = Command::new(&server);
+        c.args(["--bind", &format!("127.0.0.1:{port}"), "--name", &name, "--spawn", HOST_SPAWN]).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        if let Some(f) = out {
+            if let Ok(f2) = f.try_clone() {
+                c.stdout(f).stderr(f2);
+            }
+        }
+        match c.spawn() {
+            Ok(child) => {
+                self.hosted.lock().unwrap().push(child);
+                self.notice("ok", &format!("{name} is running on this PC, port {port}. It stops when you close VI:MP."));
+                let _ = self.refresh.send(());
+            }
+            Err(e) => self.notice("bad", &format!("cannot start vimp-server: {e}")),
+        }
+    }
+}
+
+impl Host {
+    /// The servers this window started stop with it.
+    fn stop_hosted(&self) {
+        for c in self.hosted.lock().unwrap().iter_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+// ---- Win32 bits ---------------------------------------------------------------------------------
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    fn FreeConsole() -> i32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
+    fn GlobalLock(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GlobalUnlock(h: *mut core::ffi::c_void) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(owner: *mut core::ffi::c_void) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn CloseClipboard() -> i32;
+}
+
+/// Started from Explorer, the console that came with us is ours alone: let it go, so only the window shows.
+fn drop_own_console() {
+    let mut ids = [0u32; 4];
+    if unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 4) } == 1 {
+        unsafe { FreeConsole() };
+    }
+}
+
+fn clipboard(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(0x0002, wide.len() * 2); // GMEM_MOVEABLE
+        let ok = !h.is_null() && {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            }
+            GlobalUnlock(h);
+            !SetClipboardData(13, h).is_null() // CF_UNICODETEXT
+        };
+        CloseClipboard();
+        ok
+    }
+}
+
+// ---- the window ---------------------------------------------------------------------------------
+
+pub fn run(from_explorer: bool) -> Result<(), String> {
+    if from_explorer {
+        drop_own_console();
+    }
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let window = WindowBuilder::new()
+        .with_title("VI:MP")
+        .with_decorations(false)
+        .with_inner_size(LogicalSize::new(1440.0, 860.0))
+        .with_min_inner_size(LogicalSize::new(1100.0, 640.0))
+        .build(&event_loop)
+        .map_err(|e| format!("cannot open the window: {e}"))?;
+
+    let (refresh, wake) = channel::<()>();
+    let host = Arc::new(Host { proxy: proxy.clone(), refresh, hosted: Mutex::new(Vec::new()) });
+
+    // The server list, every few seconds or when something changed.
+    {
+        let host = host.clone();
+        // VIMP_UI_EVAL: a script run once after the first list, to drive the page in tests.
+        let mut test = std::env::var("VIMP_UI_EVAL").ok();
+        std::thread::spawn(move || loop {
+            match wake.recv_timeout(Duration::from_secs(4)) {
+                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            while wake.try_recv().is_ok() {}
+            let state = state_json(&Ctx::load());
+            host.eval(format!("window.vimp&&window.vimp.state({state})"));
+            if let Some(js) = test.take() {
+                host.eval(js);
+            }
+        });
+    }
+
+    let data = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("ViMP").join("webview"));
+    let mut web = WebContext::new(data);
+    let ipc_host = host.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut web)
+        .with_background_color((11, 9, 20, 255))
+        .with_custom_protocol("vimp".into(), |_id, req| serve(req))
+        .with_ipc_handler(move |req: Request<String>| ipc_host.on_message(req.body()))
+        .with_devtools(std::env::var_os("VIMP_UI_DEVTOOLS").is_some())
+        .with_url("http://vimp.localhost/launcher/index.html")
+        .build(&window)
+        .map_err(|e| format!("cannot start WebView2 (is the WebView2 runtime installed?): {e}"))?;
+
+    event_loop.run(move |event, _, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(UserEvent::Eval(js)) => {
+                let _ = webview.evaluate_script(&js);
+            }
+            Event::UserEvent(UserEvent::Win(w)) => match w.as_str() {
+                "min" => window.set_minimized(true),
+                "max" => window.set_maximized(!window.is_maximized()),
+                "drag" => {
+                    let _ = window.drag_window();
+                }
+                "close" => {
+                    host.stop_hosted();
+                    *flow = ControlFlow::Exit;
+                }
+                _ => {}
+            },
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                host.stop_hosted();
+                *flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_of_page_messages() {
+        let m = r#"{"cmd":"fav","id":"127.0.0.1:7788","on":true,"name":"Lu\"cia's á"}"#;
+        assert_eq!(field(m, "cmd").as_deref(), Some("fav"));
+        assert_eq!(field(m, "id").as_deref(), Some("127.0.0.1:7788"));
+        assert_eq!(field(m, "on").as_deref(), Some("true"));
+        assert_eq!(field(m, "name").as_deref(), Some("Lu\"cia's á"));
+        assert_eq!(field(m, "addr"), None);
+    }
+
+    #[test]
+    fn the_page_is_inside() {
+        assert!(page_file("/launcher/index.html").is_some());
+        assert!(page_file("/assets/fonts/Barlow-Regular.ttf").is_some());
+        assert!(page_file("/../Cargo.toml").is_none());
+    }
+}

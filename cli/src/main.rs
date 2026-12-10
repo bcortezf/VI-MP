@@ -10,6 +10,8 @@
 //! Settings are in config.ini (`vimp config` says where). Std only.
 
 mod ini;
+#[cfg(windows)]
+mod window;
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -23,6 +25,7 @@ use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
 const USAGE: &str = "\
 vimp: VI:MP for larp (GTA VI multiplayer)
 
+  vimp                                   the window: servers on this PC, the network and saved ones
   vimp servers [--json] [--timeout ms]   saved servers, with name, players and ping
   vimp servers add <name> <host[:port]>
   vimp servers remove <name>
@@ -863,11 +866,25 @@ impl Args {
     }
 }
 
+#[cfg(windows)]
+fn open_window(from_explorer: bool) -> ExitCode {
+    match window::run(from_explorer) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_window(_: bool) -> ExitCode {
+    print!("{USAGE}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let mut a = Args(std::env::args().skip(1).collect());
     let Some(cmd) = (!a.0.is_empty()).then(|| a.0.remove(0)) else {
-        print!("{USAGE}");
-        return ExitCode::from(2);
+        // No command: the window (a double click in Explorer lands here).
+        return open_window(true);
     };
     let mut ctx = Ctx::load();
     match cmd.as_str() {
@@ -880,6 +897,10 @@ fn main() -> ExitCode {
         "host" => cmd_host(&mut a),
         "bots" => run_beside("vimp-bot.exe", &a.0.clone()),
         "config" => cmd_config(&mut ctx, &mut a),
+        "window" | "ui" => {
+            a.done();
+            open_window(false)
+        }
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             ExitCode::SUCCESS
