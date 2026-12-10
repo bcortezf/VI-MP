@@ -1,17 +1,17 @@
 #pragma once
 // The game's phone. Under larp it opens with the pad's d-pad up, which larp's controls.ini binds to the keys UP and
-// T (dpad_up = UP, T). VI's native table has no phone natives (no DESTROY_MOBILE_PHONE, CAN_PHONE_BE_SEEN_ON_SCREEN)
-// and VI's control numbers are not known, so there are three ways to keep it shut:
-// - phone_key=T (with disable_phone=1, the default): the game never sees that key held, with the chat open or not.
-//   The layer reads the keyboard with GetAsyncKeyState (larp: gameinput.rs); every module of the game and the layer
-//   that imports it is pointed at keyfilter::hook below, which answers "up" for that key and asks the real one
-//   (ViceHook's hook included, so blockGameInput still works) for every other. Our own chat still gets the key:
-//   ViceHook's key handler reads the keyboard through its own copy of the original, which this does not touch.
-//   A pad's d-pad up still opens the phone (it is the same pad button the game sees), and so does the UP arrow.
-// - phone_action=N: DISABLE_CONTROL_ACTION(0, N) every frame, once "controls" has found N.
+// T (dpad_up = UP, T). VI's control actions are the joaat of V's control names: the controls probe saw INPUT_PHONE
+// (0x4CF871D0) go down with the phone (2026-12-10 19:57, UP arrow). With disable_phone=1 (the default):
+// - phone_action=INPUT_PHONE: DISABLE_CONTROL_ACTION(0-2, INPUT_PHONE) every frame, whatever opens it (a key, the
+//   pad). A name, 0x<hash> or a number; -1: none.
+// - phone_key=T (a comma list: letters, digits, F1-F24, UP DOWN LEFT RIGHT; none): the game never sees those keys
+//   held, with the chat open or not. The layer reads the keyboard with GetAsyncKeyState (larp: gameinput.rs); every
+//   module of the game and the layer that imports it is pointed at keyfilter::hook below, which answers "up" for
+//   those keys and asks the real one (ViceHook's hook included, so blockGameInput still works) for every other. Our
+//   chat still gets them: ViceHook reads the keyboard through its own copy of the original. UP is not in the
+//   default: it is also the menus' up.
 // - disable_phone=2 also puts the phone away the moment our ped takes it out (IS_PED_RUNNING_MOBILE_PHONE_TASK), with
-//   CLEAR_PED_SECONDARY_TASK: the phone is a secondary task in V, which leaves the main one (driving, walking) alone.
-//   Not tested in VI: off unless asked for.
+//   CLEAR_PED_SECONDARY_TASK: the phone is a secondary task in V, which leaves the main one alone. Untested.
 // - "controls" in the chat: for 15 s, every control action the game sees go down (IS_CONTROL_JUST_PRESSED or
 //   IS_CONTROL_PRESSED, groups 0-2, actions 0-511, and the joaat of some of V's control names) goes to the log and the
 //   chat. VI's table has no IS_DISABLED_CONTROL_* natives. If none shows while our ped moved, the log says so.
@@ -23,7 +23,8 @@ namespace keyfilter {
 
 using KeyFn = SHORT(WINAPI*)(int);
 KeyFn g_real = nullptr;           // user32's GetAsyncKeyState (through ViceHook's hook, when it has one)
-std::atomic<int> g_vk{0};         // the key the game must not see; 0: none
+std::atomic<bool> g_hide[256];    // keys the game must not see
+std::atomic<bool> g_any{false};
 std::atomic<long> g_kept{0};      // times we answered "up" for it while it was down
 std::vector<HMODULE> g_done;      // modules already pointed at hook
 int g_entries = 0;
@@ -32,7 +33,7 @@ int g_looks = 0;
 
 SHORT WINAPI hook(int vk) {
     SHORT r = g_real(vk);
-    if (vk != 0 && vk == g_vk.load(std::memory_order_relaxed) && r) {
+    if (r && vk > 0 && vk < 256 && g_any.load(std::memory_order_relaxed) && g_hide[vk].load(std::memory_order_relaxed)) {
         g_kept.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
@@ -88,14 +89,20 @@ void look() {
         if (!n) continue;
         g_entries += n;
         const wchar_t* name = wcsrchr(path, L'\\');
-        logf("phone: the game no longer sees key 0x%02X: %d import(s) of GetAsyncKeyState in %s", g_vk.load(), n,
+        logf("phone: the game no longer sees phone_key: %d import(s) of GetAsyncKeyState in %s", n,
              kit::narrow(name ? name + 1 : path).c_str());
     }
 }
 
 // Every 2 s for the first minute (a layer may load more modules), then every 30 s.
-void step(int vk, uint64_t now) {
-    g_vk.store(vk, std::memory_order_relaxed);
+void step(const std::vector<int>& keys, bool on, uint64_t now) {
+    bool want[256] = {};
+    if (on)
+        for (int k : keys)
+            if (k > 0 && k < 256) want[k] = true;
+    for (int k = 0; k < 256; ++k) g_hide[k].store(want[k], std::memory_order_relaxed);
+    g_any.store(on && !keys.empty(), std::memory_order_relaxed);
+    int vk = on && !keys.empty();
     if (!vk || now < g_nextLook) return;
     g_nextLook = now + (++g_looks < 30 ? 2000 : 30000);
     look();
@@ -114,7 +121,8 @@ bool g_said = false, g_inTask = false, g_broken = false, g_probeMoved = false, g
 int g_probeSeen = 0;
 bool g_held[kGroups][kActions] = {};
 uint64_t g_lastTaskCheck = 0, g_lastPut = 0;
-int g_lastSaidAction = -2, g_lastSaidKey = -1;
+int64_t g_lastSaidAction = -2;
+int g_lastSaidKey = -1;
 long g_keptSaid = 0;
 
 uint32_t joaat(const char* s) {
@@ -155,9 +163,9 @@ bool guardedControl(int group, uint32_t action, bool& just, bool& held) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-bool guardedDisable(int action) {
+bool guardedDisable(uint32_t action) {
     __try {
-        PAD::DISABLE_CONTROL_ACTION(0, static_cast<Hash>(action), TRUE);
+        for (int group = 0; group < 3; ++group) PAD::DISABLE_CONTROL_ACTION(group, static_cast<Hash>(action), TRUE);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -227,28 +235,36 @@ void probe(Ped me, uint64_t now) {
 }
 
 void step(Ped me, uint64_t now) {
-    keyfilter::step(g_phoneOff ? g_phoneKey : 0, now);
-    if (g_phoneOff && g_phoneKey != g_lastSaidKey) {
-        if (g_phoneKey) logf("phone: key 0x%02X kept from the game (phone_key)", g_phoneKey);
-        g_lastSaidKey = g_phoneKey;
-    } else if (!g_phoneOff && g_lastSaidKey != 0) {
-        logf("phone: key 0x%02X reaches the game again (disable_phone=0)", g_phoneKey);
-        g_lastSaidKey = 0;
+    keyfilter::step(g_phoneKeys, g_phoneOff, now);
+    int keysNow = g_phoneOff ? static_cast<int>(g_phoneKeys.size()) : 0;
+    if (keysNow != g_lastSaidKey) {
+        std::string names;
+        char one[8];
+        for (int k : g_phoneKeys) {
+            snprintf(one, sizeof one, "%s0x%02X", names.empty() ? "" : " ", k);
+            names += one;
+        }
+        if (keysNow) logf("phone: keys kept from the game (phone_key): %s", names.c_str());
+        else if (g_lastSaidKey > 0) logf("phone: phone_key reaches the game again (disable_phone=0)");
+        g_lastSaidKey = keysNow;
     }
     long kept = keyfilter::g_kept.load(std::memory_order_relaxed);
-    if (kept && kept / 200 != g_keptSaid / 200) logf("phone: the game asked for key 0x%02X while down %ld times", g_phoneKey, kept);
+    if (kept && kept / 200 != g_keptSaid / 200) logf("phone: the game asked for a phone_key while down %ld times", kept);
     g_keptSaid = kept;
     if (g_broken) return;
     probe(me, now);
-    if (g_phoneOff && g_phoneAction >= 0) {
+    if (g_phoneOff && g_phoneActionOn) {
         if (!guardedDisable(g_phoneAction)) {
             logf("phone: DISABLE_CONTROL_ACTION failed; phone_action is left alone");
-            g_phoneAction = -1;
-        } else if (g_lastSaidAction != g_phoneAction) {
-            logf("phone: action %d disabled every frame (phone_action)", g_phoneAction);
+            g_phoneActionOn = false;
+        } else if (g_lastSaidAction != static_cast<int64_t>(g_phoneAction)) {
+            logf("phone: action 0x%08X disabled every frame (phone_action)", g_phoneAction);
             g_lastSaidAction = g_phoneAction;
         }
-    } else if (g_phoneOff && !g_said && !g_phoneKey) {
+    } else if (!g_phoneOff && g_lastSaidAction != -1) {
+        logf("phone: not disabled (disable_phone=0)");
+        g_lastSaidAction = -1;
+    } else if (g_phoneOff && !g_said && g_phoneKeys.empty() && !g_phoneActionOn) {
         logf("phone: disable_phone=1 but neither phone_key nor phone_action is set: nothing disabled");
         g_said = true;
     }

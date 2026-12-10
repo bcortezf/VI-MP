@@ -124,8 +124,37 @@ struct Settings {
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
 bool g_phoneOff = true;
 bool g_phonePutAway = false;
-int g_phoneAction = -1;
-int g_phoneKey = 'T';
+// phone_action: VI's controls are the joaat of V's names (the controls probe saw INPUT_PHONE = 0x4CF871D0 when the
+// phone came out, 2026-12-10 19:57); a name, 0x<hash>, a number, or -1 for none.
+uint32_t g_phoneAction = 0x4CF871D0u;
+bool g_phoneActionOn = true;
+std::vector<int> g_phoneKeys = {'T'};
+uint32_t joaatName(const std::string& s) {
+    uint32_t h = 0;
+    for (unsigned char c : s) {
+        h += static_cast<uint8_t>(std::tolower(c));
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+// One key name of phone_key: a letter or digit, F1-F24, UP DOWN LEFT RIGHT; 0 when not one.
+int keyByName(std::string k) {
+    while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+    while (!k.empty() && k.back() == ' ') k.pop_back();
+    for (auto& c : k) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) return k[0];
+    if (k == "UP") return VK_UP;
+    if (k == "DOWN") return VK_DOWN;
+    if (k == "LEFT") return VK_LEFT;
+    if (k == "RIGHT") return VK_RIGHT;
+    if (k.size() > 1 && k[0] == 'F' && std::atoi(k.c_str() + 1) >= 1 && std::atoi(k.c_str() + 1) <= 24)
+        return VK_F1 + std::atoi(k.c_str() + 1) - 1;
+    return 0;
+}
 namespace phone { bool command(const std::string& line); }
 
 FILE* g_log = nullptr;
@@ -264,13 +293,20 @@ void loadSettings() {
         std::string dp = iniString("disable_phone", "1");
         g_phoneOff = dp != "0";
         g_phonePutAway = dp == "2";
-        g_phoneAction = std::atoi(iniString("phone_action", "-1").c_str());
-        // phone_key: a letter or a digit (T by default), F1-F24, or none.
-        std::string k = iniString("phone_key", "T");
-        if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) g_phoneKey = std::toupper(static_cast<unsigned char>(k[0]));
-        else if (k.size() > 1 && (k[0] == 'F' || k[0] == 'f') && std::atoi(k.c_str() + 1) >= 1 && std::atoi(k.c_str() + 1) <= 24)
-            g_phoneKey = VK_F1 + std::atoi(k.c_str() + 1) - 1;
-        else g_phoneKey = 0;
+        std::string pa = iniString("phone_action", "INPUT_PHONE");
+        g_phoneActionOn = pa != "-1" && pa != "none" && !pa.empty();
+        if (pa.rfind("0x", 0) == 0 || pa.rfind("0X", 0) == 0) g_phoneAction = static_cast<uint32_t>(std::strtoul(pa.c_str(), nullptr, 16));
+        else if (!pa.empty() && std::isdigit(static_cast<unsigned char>(pa[0]))) g_phoneAction = static_cast<uint32_t>(std::strtoul(pa.c_str(), nullptr, 10));
+        else if (g_phoneActionOn) g_phoneAction = joaatName(pa);
+        // phone_key: keys kept from the game, comma separated (T by default; none: no key kept).
+        g_phoneKeys.clear();
+        std::string keys = iniString("phone_key", "T");
+        for (size_t at = 0; at <= keys.size();) {
+            size_t comma = keys.find(',', at);
+            if (comma == std::string::npos) comma = keys.size();
+            if (int vk = keyByName(keys.substr(at, comma - at))) g_phoneKeys.push_back(vk);
+            at = comma + 1;
+        }
     }
     g_cfg.scripts = iniString("scripts", "1") != "0";
     g_cfg.voice = iniString("voice", "1") != "0";

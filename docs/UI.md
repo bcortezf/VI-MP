@@ -46,9 +46,9 @@ without a native that is not tested yet.
 | `tags` | 1 | 0: no tags |
 | `chat` | 1 | 0: no chat lines are shown and T does nothing |
 | `chat_key` | Enter | the key that opens the chat: Enter (the main one or the keypad's), a letter, a digit or F1 to F24 |
-| `disable_phone` | 1 | 1: the game never sees `phone_key` and `phone_action` is disabled, so the phone does not open from the keyboard (F2: Game phone off). 2: also puts the phone away when it comes out anyway (a pad's d-pad up, the UP arrow); untested. 0: off |
-| `phone_key` | T | The key kept from the game: under larp T is the pad's d-pad up (controls.ini `dpad_up = UP, T`), which opens the phone. `none`: no key kept. The chat still gets it |
-| `phone_action` | -1 | VI's control number for the phone; -1 (unknown) disables nothing. Type `controls` in the chat and open the phone: the log names the number |
+| `disable_phone` | 1 | 1: `phone_action` is disabled every frame and the game never sees `phone_key`, so the phone does not open (F2: Game phone off). 2: also puts the phone away if it comes out anyway; untested. 0: off |
+| `phone_key` | T | Keys kept from the game, comma separated (letters, digits, F1-F24, UP DOWN LEFT RIGHT; `none`). Under larp T is the pad's d-pad up (controls.ini `dpad_up = UP, T`). The chat still gets them |
+| `phone_action` | INPUT_PHONE | The control action disabled: VI's controls are the joaat of V's names (INPUT_PHONE = 0x4CF871D0, seen by `controls`). A name, `0x<hash>`, a number, or -1 for none |
 | `menu_key` | F2 | the key that opens the settings menu: a letter, a digit or F1 to F24 |
 | `debug` | 0 | the debug panel (`debug_key`, F11, shows and hides it) |
 | `dev` | 0 | 1: the test bench (`mirror`, `probe`, `record`, `autotest`, `observe`, `vista`, `top_cam`, `jump_mode=test`); without it those keys are ignored |
