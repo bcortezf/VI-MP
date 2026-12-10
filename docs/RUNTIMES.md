@@ -7,6 +7,7 @@ the same everywhere. Only `vimp.exe` needs to know which layer it starts (`cli/s
 | Build | Program | Variables | Where VI:MP puts the client | Tested |
 |---|---|---|---|---|
 | larp (larpcity/larp, "CNF") and its forks: larp-amd, GIMZZY's... | `bin\larp.exe` | `LARP_*` | `<folder>\mods` (larp loads it) | yes |
+| VODKA (skuza's larp fork) | `vodka.exe` (alone in its folder) | `LARP_*` | `mods` beside `vodka.exe`; saves, settings.ini and caches where its launcher puts them (`%APPDATA%\app.skuza.vodka\data` and `cache` by default, read from its `launcher-config.json`), else `%LOCALAPPDATA%\larp`; graphics from its own settings.ini | yes |
 | an older larp without its own mods loader | `bin\larp.exe` | `LARP_*` | `<folder>\mods` + ViceHook's loader `bin\xinput1_4.dll` | no |
 | VIctory and its forks (VIctory Raptor, VIcious Scarlett...) | `victory.exe` (the folder, `bin\` or `target\release\`) | `VICTORY_*` | `mods` by the program + ViceHook's loader beside it | no |
 | Darner | `bin\darner.exe` | `DARNER_*` | `%DARNER_HOME%\mods`, else `%LOCALAPPDATA%\darner\mods` | no |

@@ -744,17 +744,22 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     // no variable for is said and left out.
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let inherited = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let mut defaults: Vec<(&str, String)> = vec![
-        ("RESOLUTION", "2560x1440".into()),
-        ("UPSCALER", "off".into()),
-        ("CONTROLS", "mnk".into()),
-        ("PROMPTS", "keys".into()),
-    ];
+    // VI:MP's graphics defaults, except for a fork that keeps its own (VODKA's settings.ini).
+    let mut defaults: Vec<(&str, String)> = if rt.keeps_own_graphics() {
+        Vec::new()
+    } else {
+        vec![
+            ("RESOLUTION", "2560x1440".into()),
+            ("UPSCALER", "off".into()),
+            ("CONTROLS", "mnk".into()),
+            ("PROMPTS", "keys".into()),
+        ]
+    };
     if let Some(d) = rt.default_data() {
         defaults.insert(0, ("DATA_DIR", d.display().to_string()));
     }
     if let Some(c) = rt.default_cache() {
-        defaults.insert(1, ("CACHE_DIR", c.display().to_string()));
+        defaults.push(("CACHE_DIR", c.display().to_string()));
     }
     for (k, v) in defaults {
         if let Some(var) = rt.var(k) {

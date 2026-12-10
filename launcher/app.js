@@ -107,7 +107,7 @@
     quality: [['', "The game's default"], ['native', 'Native'], ['quality', 'Quality'], ['balanced', 'Balanced'], ['performance', 'Performance'], ['ultra-performance', 'Ultra performance']],
     fg: [['', "The game's default"], ['off', 'Off'], ['2x', '2×'], ['3x', '3×'], ['4x', '4×']],
     controls: [['', "The game's default"], ['mnk', 'Mouse and keyboard'], ['pad', 'Controller']],
-    runtime: [['', 'Find it in the folder'], ['larp', 'larp or a larp fork (larp-amd, GIMZZY...)'], ['victory', 'VIctory or a fork (Raptor...)'], ['darner', 'Darner'], ['custom', 'Custom command (config.ini)']],
+    runtime: [['', 'Find it in the folder'], ['larp', 'larp or a larp fork (larp-amd, GIMZZY, VODKA...)'], ['victory', 'VIctory or a fork (Raptor...)'], ['darner', 'Darner'], ['custom', 'Custom command (config.ini)']],
     auto_update: [['auto', 'Install automatically'], ['notify', 'Tell me first'], ['off', 'Never check']],
     update_channel: [['stable', 'Stable'], ['beta', 'Beta (test versions)']],
   };
@@ -144,7 +144,7 @@
       ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
     $('#settings').innerHTML = `<h1>Settings</h1>
       <h2>Profile</h2>${text('name', 'Name', 'Shown over your head and in the player list.')}
-      <h2>Game</h2>${text('larp', 'Game folder', 'The folder of larp (or a fork of it), VIctory or Darner: the one with bin\\larp.exe, bin\\darner.exe or victory.exe. Browse: pick the program.', true)}
+      <h2>Game</h2>${text('larp', 'Game folder', 'The folder of larp (or a fork of it, such as VODKA), VIctory or Darner: the one with bin\\larp.exe, vodka.exe, bin\\darner.exe or victory.exe. Browse: pick the program.', true)}
       ${pick('runtime', 'Build', 'Which one that folder is. Found by itself; pick one when a folder has more than one. Custom: runtime_command and runtime_mods in config.ini.')}
       ${text('game', 'Game', 'game_scarlett_master.exe (1.0.2.1). Empty: the one the build knows (game-dir.txt or game-path.txt).', true)}
       <h2>Graphics and controls</h2><div class="hint">larp and Darner. VIctory forks such as Raptor keep their own graphics switches.</div>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}

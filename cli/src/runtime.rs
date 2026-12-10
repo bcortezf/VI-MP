@@ -13,6 +13,10 @@
 //! | custom  | a command line (`runtime_command`) | -      | `runtime_mods`                                    |
 //!
 //! larp's forks (larp-amd, GIMZZY's build, ...) are larp: same program name, same variables, same folders.
+//! VODKA (skuza's larp fork) is larp too, with its own program name: `vodka.exe` alone in its folder, `mods`
+//! beside it, saves, settings.ini and caches where its launcher puts them (`paths.dataDir` / `cacheDir` in
+//! `%APPDATA%\app.skuza.vodka\launcher-config.json`, by default that folder's `data` and `cache`), else in
+//! `%LOCALAPPDATA%\larp` (`vodka.exe config`).
 //! All three programs start the game the same way: `<exe> run <game> --console series-x --execute`.
 //! Their networks only cut the game's own connections; vimp.asi's Winsock is the host's and goes out.
 //!
@@ -51,13 +55,13 @@ impl Family {
         }
     }
 
-    /// The program's file name.
-    fn exe_name(self) -> &'static str {
+    /// The program's file names (larp's forks that renamed it too).
+    fn exe_names(self) -> &'static [&'static str] {
         match self {
-            Family::Larp => "larp.exe",
-            Family::Victory => "victory.exe",
-            Family::Darner => "darner.exe",
-            Family::Custom => "",
+            Family::Larp => &["larp.exe", "vodka.exe"],
+            Family::Victory => &["victory.exe"],
+            Family::Darner => &["darner.exe"],
+            Family::Custom => &[],
         }
     }
 
@@ -97,9 +101,10 @@ pub struct Runtime {
 
 /// The program of `family` in `dir`, or in the usual places under it.
 fn find_exe(dir: &Path, family: Family) -> Option<PathBuf> {
-    let name = family.exe_name();
-    [dir.join("bin").join(name), dir.join(name), dir.join("target").join("release").join(name)]
-        .into_iter()
+    family
+        .exe_names()
+        .iter()
+        .flat_map(|name| [dir.join("bin").join(name), dir.join(name), dir.join("target").join("release").join(name)])
         .find(|p| p.is_file())
 }
 
@@ -119,14 +124,14 @@ fn root_of(exe: &Path) -> PathBuf {
 /// Which family a program is, by its file name.
 fn family_of_exe(exe: &Path) -> Option<Family> {
     let n = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
-    [Family::Larp, Family::Victory, Family::Darner].into_iter().find(|f| f.exe_name() == n)
+    [Family::Larp, Family::Victory, Family::Darner].into_iter().find(|f| f.exe_names().contains(&n.as_str()))
 }
 
 /// Finds the layer in `path` (its folder, or its program): the family asked for, else the first that is there
 /// (larp, then Darner, then VIctory).
 pub fn detect(path: &Path, want: Option<Family>) -> Result<(Family, PathBuf, PathBuf), String> {
     if path.is_file() {
-        let f = family_of_exe(path).ok_or_else(|| format!("{} is not larp.exe, victory.exe or darner.exe", path.display()))?;
+        let f = family_of_exe(path).ok_or_else(|| format!("{} is not larp.exe, vodka.exe, victory.exe or darner.exe", path.display()))?;
         if want.is_some_and(|w| w != f && w != Family::Custom) {
             return Err(format!("{} is {}, not {}", path.display(), f.word(), want.unwrap().word()));
         }
@@ -142,9 +147,9 @@ pub fn detect(path: &Path, want: Option<Family>) -> Result<(Family, PathBuf, Pat
         }
     }
     Err(match want {
-        Some(f) => format!("{} has no {} (looked in bin\\, the folder and target\\release\\)", path.display(), f.exe_name()),
+        Some(f) => format!("{} has no {} (looked in bin\\, the folder and target\\release\\)", path.display(), f.exe_names().join(" or ")),
         None => format!(
-            "{} is not a game folder VI:MP knows: no bin\\larp.exe, bin\\darner.exe or victory.exe (for another layer, \
+            "{} is not a game folder VI:MP knows: no bin\\larp.exe, vodka.exe, bin\\darner.exe or victory.exe (for another layer, \
              `vimp config runtime custom` with runtime_command and runtime_mods)",
             path.display()
         ),
@@ -189,10 +194,22 @@ impl Runtime {
         Ok(Runtime { family, root, exe, mods, loader, command: None })
     }
 
-    /// A short name for people: "larp · Larp", "victory · VIctory-Raptor".
+    /// The program's name without .exe, lower case: "larp", "vodka", "victory"...
+    pub fn variant(&self) -> String {
+        self.exe.file_stem().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| self.family.word().into())
+    }
+
+    /// A short name for people: "larp · Larp", "vodka · vodka-win64", "victory · VIctory-Raptor".
     pub fn label(&self) -> String {
         let folder = self.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.root.display().to_string());
-        format!("{} · {folder}", self.family.word())
+        let what = if self.family == Family::Custom { "custom".into() } else { self.variant() };
+        format!("{what} · {folder}")
+    }
+
+    /// A fork that keeps its graphics and controls in its own settings.ini (VODKA, set from its launcher): VI:MP
+    /// passes only what the person set in VI:MP's Settings, not its own defaults (1440p, no upscaler...).
+    pub fn keeps_own_graphics(&self) -> bool {
+        self.family == Family::Larp && self.variant() != "larp"
     }
 
     /// The layer's own name for a setting (`DATA_DIR` -> `LARP_DATA_DIR`); None when it has no such variable.
@@ -204,11 +221,28 @@ impl Runtime {
         }
     }
 
+    /// The folder VODKA's own launcher gives vodka.exe (`paths.<key>` in %APPDATA%\app.skuza.vodka\
+    /// launcher-config.json, else `<sub>` beside that file) when it exists: where VODKA players' saves,
+    /// settings.ini and shader caches really are.
+    fn vodka_launcher_dir(&self, key: &str, sub: &str) -> Option<PathBuf> {
+        if self.variant() != "vodka" {
+            return None;
+        }
+        let home = PathBuf::from(std::env::var_os("APPDATA")?).join("app.skuza.vodka");
+        let text = std::fs::read_to_string(home.join("launcher-config.json")).unwrap_or_default();
+        json_string(&text, key).map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| Some(home.join(sub)).filter(|p| p.is_dir()))
+    }
+
     /// Where the layer keeps its saves and settings when nothing says otherwise.
     pub fn default_data(&self) -> Option<PathBuf> {
         let local = || std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         match self.family {
-            Family::Larp => Some(self.root.join("data")),
+            // larp's folder if it has one (VI:MP's test install), then VODKA's launcher's, else where larp and its
+            // forks keep them by default (`vodka.exe config`).
+            Family::Larp => Some(self.root.join("data"))
+                .filter(|d| d.is_dir())
+                .or_else(|| self.vodka_launcher_dir("dataDir", "data"))
+                .or_else(|| local().map(|l| l.join("larp").join("data"))),
             Family::Victory => local().map(|l| l.join("victory").join("data")),
             Family::Darner => local().map(|l| l.join("darner").join("data")),
             Family::Custom => None,
@@ -218,7 +252,10 @@ impl Runtime {
     pub fn default_cache(&self) -> Option<PathBuf> {
         let local = || std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         match self.family {
-            Family::Larp => Some(self.root.join("cache")),
+            Family::Larp => Some(self.root.join("cache"))
+                .filter(|d| d.is_dir())
+                .or_else(|| self.vodka_launcher_dir("cacheDir", "cache"))
+                .or_else(|| local().map(|l| l.join("larp").join("cache"))),
             Family::Victory => local().map(|l| l.join("victory").join("cache")),
             Family::Darner => local().map(|l| l.join("darner").join("cache-next")),
             Family::Custom => None,
@@ -295,9 +332,36 @@ pub fn split_command(s: &str) -> Vec<String> {
     words
 }
 
+/// The first `"key": "value"` string in a JSON text, unescaped (enough for a path in a launcher's config).
+fn json_string(text: &str, key: &str) -> Option<String> {
+    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let (mut out, mut chars) = (String::new(), rest.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out).filter(|s| !s.is_empty()),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                o => out.push(o),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_launcher_path() {
+        let t = r#"{ "paths": { "gameDir": "C:\\G", "dataDir" : "C:\\Users\\x\\AppData\\Roaming\\app.skuza.vodka\\data", "bindings": "" } }"#;
+        assert_eq!(json_string(t, "dataDir").as_deref(), Some(r"C:\Users\x\AppData\Roaming\app.skuza.vodka\data"));
+        assert_eq!(json_string(t, "bindings"), None);
+        assert_eq!(json_string(t, "cacheDir"), None);
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vimp-rt-{tag}-{}", std::process::id()));
@@ -341,6 +405,18 @@ mod tests {
         let rt = Runtime::open(&flat, None, None, None).unwrap();
         assert_eq!(rt.root, flat);
         assert_eq!(rt.mods, flat.join("mods"));
+
+        // VODKA: vodka.exe alone in its folder, mods beside it, its own graphics.
+        let vodka = tmp("vodka");
+        std::fs::write(vodka.join("vodka.exe"), b"..LARP_NO_MODS..").unwrap();
+        let rt = Runtime::open(&vodka, None, None, None).unwrap();
+        assert_eq!(rt.family, Family::Larp);
+        assert_eq!(rt.mods, vodka.join("mods"));
+        assert!(!rt.loader);
+        assert!(rt.keeps_own_graphics());
+        assert!(rt.label().starts_with("vodka · "));
+        assert_eq!(Runtime::open(&vodka.join("vodka.exe"), None, None, None).unwrap().root, vodka);
+        let _ = std::fs::remove_dir_all(&vodka);
 
         assert!(Runtime::open(&tmp("empty"), None, None, None).is_err());
         for d in [larp, vic, flat] {

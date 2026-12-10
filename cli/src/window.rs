@@ -510,7 +510,7 @@ fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
     match key {
         "name" => Ok(Some(clean_name(v)).filter(|n| !n.is_empty())),
         "larp" if crate::is_layer(std::path::Path::new(v)) => Ok(Some(v.to_string())),
-        "larp" => Err(format!("{v} is not a game folder VI:MP knows (bin\\larp.exe, bin\\darner.exe or victory.exe)")),
+        "larp" => Err(format!("{v} is not a game folder VI:MP knows (bin\\larp.exe, vodka.exe, bin\\darner.exe or victory.exe)")),
         "runtime" => crate::Family::parse(v).map(|f| f.map(|f| f.word().to_string())),
         "game" if std::path::Path::new(v).is_file() => Ok(Some(v.to_string())),
         "game" => Err(format!("{v} is not a file")),
@@ -845,8 +845,8 @@ impl Host {
                 let what = field(msg, "what").unwrap_or_default();
                 let picked = match what.as_str() {
                     "larp" => pick_file(
-                        "Game layer (larp, VIctory, Darner)\0larp.exe;victory.exe;darner.exe\0\0",
-                        "Pick the game layer's program: larp.exe (larp and its forks), victory.exe or darner.exe",
+                        "Game layer (larp, VODKA, VIctory, Darner)\0larp.exe;vodka.exe;victory.exe;darner.exe\0\0",
+                        "Pick the game layer's program: larp.exe (larp and its forks), vodka.exe, victory.exe or darner.exe",
                     )
                     .map(|p| crate::runtime::detect(&p, None).map(|(_, root, _)| root).unwrap_or_else(|_| p.parent().map(std::path::Path::to_path_buf).unwrap_or_default())),
                     "game" => pick_file("GTA VI\0game_scarlett_master.exe\0Programs\0*.exe\0\0", "Pick game_scarlett_master.exe"),
