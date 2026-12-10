@@ -80,4 +80,11 @@ inside the exe). It lists the saved servers (favorites), the ones on this PC (po
 the ones on the local network that answer a broadcast on 7788, and recent ones. Connect runs `vimp play <addr> --name
 <profile>`; "Host here" starts `vimp-server` on this PC until the window closes. `VIMP_UI_DIR=<repo>` serves the page
 from disk while working on it, `VIMP_UI_DEVTOOLS=1` opens the inspector (debug builds), and `VIMP_UI_EVAL=<js>` runs a script once
-after the first list (for tests). The "Settings" tab and the profile picker have no screen of their own yet.
+after the first list (for tests).
+
+Settings edits the `[vimp]` keys of config.ini: `name`, `larp`, `game` (Browse opens Windows' file picker), and
+`resolution`, `upscaler`, `quality`, `fg`, `controls`, which Connect passes to `vimp play`; empty means larp's
+default. The profile menu (top right) keeps the names in `[profiles]`: picking one sets `name`, typing a new one adds
+it. The page sends `{cmd:'settings', name, larp, game, resolution, upscaler, quality, fg, controls}`,
+`{cmd:'profile', name, remove}` and `{cmd:'browse', what}`; the host answers a pick with `window.vimp.picked({ what,
+path })`.

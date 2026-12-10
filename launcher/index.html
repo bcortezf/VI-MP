@@ -7,7 +7,8 @@
 <header class="titlebar">
   <div class="vimp"><span>VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div>
   <nav id="nav"><a data-view="all" class="on">Servers</a><a data-view="favorites">Favorites</a><a data-view="recent">Recent</a><a data-view="mine">My server</a><a data-view="settings">Settings</a></nav>
-  <div class="profile"><div class="av" id="av">?</div><div><b id="profile">Player</b> <span>profile</span></div></div>
+  <div class="profile" id="profile-btn"><div class="av" id="av">?</div><div><b id="profile">Player</b> <span>profile ▾</span></div>
+    <div class="menu" id="profiles" hidden></div></div>
   <div class="win"><i data-win="min">—</i><i data-win="max">☐</i><i data-win="close" class="close">✕</i></div>
 </header>
 
@@ -30,6 +31,7 @@
     </div>
   </section>
   <aside class="detail" id="detail"></aside>
+  <section class="settings" id="settings" hidden></section>
 </main>
 
 <footer id="footer"></footer>

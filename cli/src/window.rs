@@ -236,13 +236,66 @@ fn state_json(ctx: &Ctx) -> String {
     let vicehook = ctx.vicehook().map(|_| "found".to_string());
     let opt = |o: Option<String>| o.map(|s| jstr(&s)).unwrap_or_else(|| "null".into());
     format!(
-        "{{\"profile\":{},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
+        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
         jstr(&profile),
+        profiles(ctx).iter().map(|p| jstr(p)).collect::<Vec<_>>().join(","),
+        settings_json(ctx),
         opt(game),
         opt(client),
         opt(vicehook),
         servers.join(",")
     )
+}
+
+// ---- settings and profiles ------------------------------------------------------------------------
+
+/// The keys of config.ini the Settings screen edits. The graphics ones are passed to `vimp play`.
+const SETTINGS: [&str; 8] = ["name", "larp", "game", "resolution", "upscaler", "quality", "fg", "controls"];
+const PLAY_OPTIONS: [(&str, &str); 5] =
+    [("resolution", "--resolution"), ("upscaler", "--upscaler"), ("quality", "--quality"), ("fg", "--fg"), ("controls", "--controls")];
+
+fn settings_json(ctx: &Ctx) -> String {
+    let fields: Vec<String> = SETTINGS.iter().map(|k| format!("{}:{}", jstr(k), jstr(&ctx.get(k).unwrap_or_default()))).collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// The profiles: the names in [profiles], with the one in use first if it is not there.
+fn profiles(ctx: &Ctx) -> Vec<String> {
+    let mut list: Vec<String> = ctx.cfg.pairs("profiles").into_iter().map(|(k, _)| k).collect();
+    let me = profile_name(ctx);
+    if !list.iter().any(|p| p == &me) {
+        list.insert(0, me);
+    }
+    list
+}
+
+fn clean_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() && !"=[];#\"".contains(*c)).collect::<String>().trim().chars().take(24).collect()
+}
+
+/// Checks one setting from the page; Ok(None) means "use the default" (the key is removed).
+fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let one_of = |opts: &[&str]| if opts.contains(&v) { Ok(Some(v.to_string())) } else { Err(format!("{key}: {v} is not one of {}", opts.join(", "))) };
+    match key {
+        "name" => Ok(Some(clean_name(v)).filter(|n| !n.is_empty())),
+        "larp" if crate::is_larp(std::path::Path::new(v)) => Ok(Some(v.to_string())),
+        "larp" => Err(format!("{v} is not a larp folder (it needs bin\\larp.exe)")),
+        "game" if std::path::Path::new(v).is_file() => Ok(Some(v.to_string())),
+        "game" => Err(format!("{v} is not a file")),
+        "resolution" => match v.split_once('x') {
+            Some((w, h)) if w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok() => Ok(Some(v.to_string())),
+            _ => Err(format!("resolution: {v} is not WIDTHxHEIGHT")),
+        },
+        "upscaler" => one_of(&["off", "dlss", "fsr", "dittosr"]),
+        "quality" => one_of(&["native", "quality", "balanced", "performance", "ultra-performance"]),
+        "fg" => one_of(&["off", "2x", "3x", "4x"]),
+        "controls" => one_of(&["mnk", "pad"]),
+        _ => Err(format!("unknown setting {key}")),
+    }
 }
 
 fn folder_name(p: &std::path::Path) -> String {
@@ -343,6 +396,57 @@ impl Host {
                 }
             }
             "host" => self.host(),
+            "settings" => {
+                let mut ctx = Ctx::load();
+                let mut bad = Vec::new();
+                for k in SETTINGS {
+                    let Some(v) = field(msg, k) else { continue };
+                    match check_setting(k, &v) {
+                        Ok(Some(v)) => ctx.cfg.set("vimp", k, &v),
+                        Ok(None) => {
+                            ctx.cfg.remove("vimp", k);
+                        }
+                        Err(e) => bad.push(e),
+                    }
+                }
+                if let Some(n) = ctx.get("name") {
+                    ctx.cfg.set("profiles", &n, "");
+                }
+                match ctx.save() {
+                    Err(e) => self.notice("bad", &e),
+                    Ok(()) if bad.is_empty() => self.notice("ok", "Settings saved."),
+                    Ok(()) => self.notice("bad", &format!("Saved the rest. {}", bad.join(". "))),
+                }
+                let _ = self.refresh.send(());
+            }
+            "profile" => {
+                let Some(name) = field(msg, "name").map(|n| clean_name(&n)).filter(|n| !n.is_empty()) else { return };
+                let mut ctx = Ctx::load();
+                if field(msg, "remove").as_deref() == Some("true") {
+                    ctx.cfg.remove("profiles", &name);
+                } else {
+                    ctx.cfg.set("profiles", &name, "");
+                    ctx.cfg.set("vimp", "name", &name);
+                }
+                if let Err(e) = ctx.save() {
+                    self.notice("bad", &e);
+                }
+                let _ = self.refresh.send(());
+            }
+            "browse" => {
+                let what = field(msg, "what").unwrap_or_default();
+                let picked = match what.as_str() {
+                    "larp" => pick_file("larp.exe\0larp.exe\0\0", "Pick larp.exe (in larp's bin folder)").map(|p| {
+                        let bin = p.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                        if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { bin.parent().map(std::path::Path::to_path_buf).unwrap_or(bin) } else { bin }
+                    }),
+                    "game" => pick_file("GTA VI\0game_scarlett_master.exe\0Programs\0*.exe\0\0", "Pick game_scarlett_master.exe"),
+                    _ => None,
+                };
+                if let Some(p) = picked {
+                    self.eval(format!("window.vimp.picked&&window.vimp.picked({{what:{},path:{}}})", jstr(&what), jstr(&p.display().to_string())));
+                }
+            }
             "refresh" => {
                 let _ = self.refresh.send(());
             }
@@ -367,6 +471,7 @@ impl Host {
             me.notice("info", &format!("Starting the game on {addr} as {name}..."));
             let out = Command::new(std::env::current_exe().unwrap_or_else(|_| exe_dir().join("vimp.exe")))
                 .args(["play", &addr, "--name", &name])
+                .args(PLAY_OPTIONS.iter().filter_map(|(k, f)| ctx.get(k).map(|v| [f.to_string(), v])).flatten())
                 .stdin(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
@@ -450,6 +555,75 @@ fn drop_own_console() {
     if unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 4) } == 1 {
         unsafe { FreeConsole() };
     }
+}
+
+#[repr(C)]
+struct OpenFileName {
+    size: u32,
+    owner: *mut core::ffi::c_void,
+    instance: *mut core::ffi::c_void,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_cust_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    def_ext: *const u16,
+    cust_data: isize,
+    hook: *mut core::ffi::c_void,
+    template_name: *const u16,
+    reserved_ptr: *mut core::ffi::c_void,
+    reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileName) -> i32;
+}
+
+/// Windows' Open dialog. `filter` is "label\0pattern\0...\0\0".
+fn pick_file(filter: &str, title: &str) -> Option<PathBuf> {
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file = vec![0u16; 1024];
+    let mut ofn = OpenFileName {
+        size: std::mem::size_of::<OpenFileName>() as u32,
+        owner: std::ptr::null_mut(),
+        instance: std::ptr::null_mut(),
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_cust_filter: 0,
+        filter_index: 1,
+        file: file.as_mut_ptr(),
+        max_file: file.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: title.as_ptr(),
+        flags: 0x0008_0000 | 0x1000 | 0x0800 | 0x0008, // explorer, file and path must exist, no chdir
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: std::ptr::null_mut(),
+        template_name: std::ptr::null(),
+        reserved_ptr: std::ptr::null_mut(),
+        reserved: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
 }
 
 fn clipboard(text: &str) -> bool {
@@ -562,6 +736,17 @@ mod tests {
         assert_eq!(field(m, "on").as_deref(), Some("true"));
         assert_eq!(field(m, "name").as_deref(), Some("Lu\"cia's á"));
         assert_eq!(field(m, "addr"), None);
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        assert_eq!(check_setting("fg", "2x"), Ok(Some("2x".into())));
+        assert!(check_setting("fg", "5x").is_err());
+        assert_eq!(check_setting("resolution", " 2560x1440 "), Ok(Some("2560x1440".into())));
+        assert!(check_setting("resolution", "big").is_err());
+        assert_eq!(check_setting("upscaler", ""), Ok(None));
+        assert_eq!(check_setting("name", "  Lu[c]ia=  "), Ok(Some("Lucia".into())));
+        assert!(check_setting("larp", "C:\\nowhere").is_err());
     }
 
     #[test]

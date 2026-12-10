@@ -7,7 +7,9 @@
 //                    window.vimp.notice({ kind: 'ok'|'bad'|'info', text })   a short notice, bottom left
 //   window -> host:  { cmd: 'play', id } | { cmd: 'direct', addr } | { cmd: 'fav', id, on, name }
 //                    { cmd: 'copy', text } | { cmd: 'win', what: 'min'|'max'|'close'|'drag' } | { cmd: 'host' }
-//                    { cmd: 'refresh' } | { cmd: 'ready' }
+//                    { cmd: 'refresh' } | { cmd: 'ready' } | { cmd: 'settings', name, larp, game, resolution, ... }
+//                    { cmd: 'profile', name, remove } | { cmd: 'browse', what: 'larp'|'game' }
+//   host -> window:  window.vimp.picked({ what, path })   the file picked after 'browse'
 (() => {
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -83,6 +85,43 @@
       </div>`;
   }
 
+  // ---- settings ----
+  const OPTS = {
+    resolution: [['', "larp's default"], ['1920x1080', '1920 × 1080'], ['2560x1440', '2560 × 1440'], ['3440x1440', '3440 × 1440'], ['3840x2160', '3840 × 2160']],
+    upscaler: [['', "larp's default"], ['off', 'Off'], ['dlss', 'DLSS'], ['fsr', 'FSR'], ['dittosr', 'DittoSR']],
+    quality: [['', "larp's default"], ['native', 'Native'], ['quality', 'Quality'], ['balanced', 'Balanced'], ['performance', 'Performance'], ['ultra-performance', 'Ultra performance']],
+    fg: [['', "larp's default"], ['off', 'Off'], ['2x', '2×'], ['3x', '3×'], ['4x', '4×']],
+    controls: [['', "larp's default"], ['mnk', 'Mouse and keyboard'], ['pad', 'Controller']],
+  };
+  function drawSettings() {
+    const v = st.info.settings || {};
+    const text = (k, label, hint, browse) => `<div class="row"><label for="s-${k}">${label}</label>
+      <label class="field"><input id="s-${k}" value="${esc(v[k])}" spellcheck="false"></label>${browse ? `<div class="btn2" data-browse="${k}">Browse</div>` : '<span></span>'}
+      ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+    const pick = (k, label, hint) => `<div class="row"><label for="s-${k}">${label}</label>
+      <select id="s-${k}">${OPTS[k].map(([val, l]) => `<option value="${val}" ${(v[k] || '') === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
+      ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+    $('#settings').innerHTML = `<h1>Settings</h1>
+      <h2>Profile</h2>${text('name', 'Name', 'Shown over your head and in the player list.')}
+      <h2>Game</h2>${text('larp', 'larp folder', 'The folder with bin\\larp.exe.', true)}${text('game', 'Game', 'game_scarlett_master.exe. Empty: the one larp knows (game-dir.txt).', true)}
+      <h2>Graphics and controls</h2>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}
+      ${pick('fg', 'Frame generation', 'Needs DLSS or FSR.')}${pick('controls', 'Controls')}
+      <div class="save"><div class="connect" id="s-save"><span>Save</span></div></div>`;
+  }
+  const saveSettings = () => {
+    const m = { cmd: 'settings' };
+    ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
+    send(m);
+  };
+
+  // ---- profiles ----
+  function drawProfiles() {
+    const cur = st.info.profile;
+    $('#profiles').innerHTML = (st.info.profiles || [cur]).map((p) => `<div class="who-row ${p === cur ? 'on' : ''}" data-profile="${esc(p)}">
+      <div class="av">${esc(p.charAt(0).toUpperCase())}</div><b>${esc(p)}</b>${p === cur ? '' : '<span class="x" data-remove>✕</span>'}</div>`).join('')
+      + '<label class="field"><input id="new-profile" placeholder="New profile, then Enter" spellcheck="false" maxlength="24"></label>';
+  }
+
   function drawFooter() {
     const i = st.info;
     $('#profile').textContent = i.profile || 'Player';
@@ -108,8 +147,19 @@
     if (nav) {
       st.view = nav.dataset.view;
       document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a === nav));
-      $('#title').textContent = nav.textContent; drawList(); return;
+      $('#title').textContent = nav.textContent;
+      const set = st.view === 'settings';
+      document.querySelector('main').classList.toggle('only-settings', set); $('#settings').hidden = !set;
+      if (set) drawSettings(); else drawList();
+      return;
     }
+    if (t.closest('#s-save')) return saveSettings();
+    const br = t.closest('[data-browse]'); if (br) return send({ cmd: 'browse', what: br.dataset.browse });
+    const pr = t.closest('[data-profile]');
+    if (pr) { send({ cmd: 'profile', name: pr.dataset.profile, remove: !!t.closest('[data-remove]') }); $('#profiles').hidden = true; return; }
+    if (t.closest('#profiles')) return;
+    if (t.closest('#profile-btn')) { drawProfiles(); $('#profiles').hidden = !$('#profiles').hidden; if (!$('#profiles').hidden) $('#new-profile').focus(); return; }
+    $('#profiles').hidden = true;
     if (t.closest('#connect')) return connect();
     if (t.closest('#copy')) { const s = st.servers.find((x) => x.id === st.sel); if (s) send({ cmd: 'copy', text: s.addr }); return; }
     if (t.closest('#btn-direct')) return direct();
@@ -128,6 +178,12 @@
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); return; }
     if (e.target.id === 'direct') { if (e.key === 'Enter') direct(); return; }
+    if (e.target.id === 'new-profile') {
+      if (e.key === 'Enter' && e.target.value.trim()) { send({ cmd: 'profile', name: e.target.value.trim() }); $('#profiles').hidden = true; }
+      if (e.key === 'Escape') $('#profiles').hidden = true;
+      return;
+    }
+    if (st.view === 'settings') return;
     if (e.key === 'Enter') return connect();
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const v = visible(); const i = v.findIndex((s) => s.id === st.sel);
@@ -138,6 +194,7 @@
 
   window.vimp = {
     state(e) { st.info = e; st.servers = e.servers || []; drawFooter(); drawList(); },
+    picked(p) { const i = $(`#s-${p.what}`); if (i) i.value = p.path; },
     notice(n) {
       const el = document.createElement('div');
       el.className = `toast ${n.kind || 'info'}`; el.textContent = n.text;
