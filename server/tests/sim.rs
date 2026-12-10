@@ -602,3 +602,37 @@ fn a_speaker_learns_who_hears_them() {
     }).collect();
     assert_eq!(muted, vec![vimp_proto::VA_MUTED]);
 }
+
+#[test]
+fn coming_back_from_a_new_address_drops_the_old_session_at_once() {
+    use vimp_server::{ScriptIn, RECONNECTED};
+    let mut core = Core::new(Config { max: 2, ..Config::default() });
+    let welcome = |core: &mut Core| match core.take_out().iter().find_map(|o| Msg::decode(&o.1)) {
+        Some(Msg::Welcome { id, .. }) => id,
+        m => panic!("{m:?}"),
+    };
+    let key = "0123456789abcdef0123";
+    core.on_datagram(addr(1), &Msg::hello_with_key("Ana", key), 0);
+    let first = welcome(&mut core);
+    // Same install, other name (a second game on the same PC): both stay.
+    core.on_datagram(addr(2), &Msg::hello_with_key("Bea", key), 10);
+    welcome(&mut core);
+    assert_eq!(core.player_names().len(), 2);
+    // Ana's game crashed and comes back from a new port. The server is full, but her old session
+    // is hers: it goes, and she is let in, well before TIMEOUT_MS.
+    core.take_script_in();
+    core.on_datagram(addr(3), &Msg::hello_with_key("ana", key), 1_000);
+    let second = welcome(&mut core);
+    assert_ne!(first, second);
+    let mut names: Vec<String> = core.player_names().iter().map(|n| n.split('#').next().unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, vec!["Bea".to_string(), "ana".to_string()]);
+    let ins = core.take_script_in();
+    assert!(ins.contains(&ScriptIn::Dropped { id: first, reason: RECONNECTED.into() }), "{ins:?}");
+    assert!(core.log.iter().any(|l| l.contains("reconnecting")));
+    // No key: nothing to match, nobody is dropped (and the server is full).
+    let plain = Msg::Hello { version: vimp_proto::VERSION, name: "Bea".into() }.encode();
+    core.on_datagram(addr(4), &plain, 2_000);
+    assert!(matches!(core.take_out().iter().find_map(|o| Msg::decode(&o.1)), Some(Msg::Refuse { .. })));
+    assert_eq!(core.player_names().len(), 2);
+}
