@@ -12,6 +12,41 @@ vimp-server --cfg server.cfg [--resources folder]
 `[category]` folders inside `resources\` are walked as in FiveM. What you type in the server window runs as a
 command (`RegisterCommand`, source 0). `testdata\example` is a small working example.
 
+## Changing resources while the server runs
+
+Edit a script and restart its resource from the server window; the server keeps running and players stay in.
+
+| Command | What it does |
+|---|---|
+| `restart <resource>` | Stops it, reads its folder and `fxmanifest.lua` from disk again, and starts it. Only for a started resource |
+| `ensure <resource>` | Starts it if it is stopped, restarts it if it runs |
+| `start <resource>` | Starts it, and first its dependencies that are not running |
+| `stop <resource>` | Stops it, and first the started resources that depend on it |
+| `refresh` | Scans `resources\` again and lists new resources (start reads the folder anyway, so this is only needed to see what is there) |
+
+Stopping a resource runs `onResourceStop` and `onServerResourceStop` in every resource (the stopping one too), then
+closes its Lua state: its event handlers, threads, timers and exports go with it, and so do its commands
+(`RegisterCommand`) and the access entries they added. State bags and convars stay, as in FiveM: they belong to the
+server. Every player that runs scripts gets STOP (the client runs `onClientResourceStop` and `onResourceStop`,
+closes the resource's Lua state, removes its commands and key mappings) and, on a restart, the new files and START.
+Players who join later get the new version. A restart also restarts the resources that depend on the restarted
+one, after it.
+
+**Autoreload.** With `set vimp_autoreload 1` in `server.cfg` (off by default), the server looks at the files of
+every started resource a few times a second and restarts a resource once its files changed and then stayed unchanged
+for 300 ms (one save often writes several files). Folders starting with a dot and `node_modules` are left out. A
+script can turn it on or off with `SetConvar('vimp_autoreload', '1')`.
+
+**Permissions.** From the server window the commands are always allowed. From a script, `ExecuteCommand('restart
+x')` runs as `resource.<name>` and needs the right, as in FiveM:
+
+```
+add_ace resource.myadmin command.restart allow
+add_ace group.admin command allow    # every command, these included
+```
+
+The command runs once the script that asked has returned, so a resource may restart itself.
+
 ## Status
 
 | Part | Status |
@@ -24,7 +59,8 @@ command (`RegisterCommand`, source 0). `testdata\example` is a small working exa
 | Convars, commands, msgpack, json, vector2/3/4, GetHashKey | done |
 | State bags: Player(id).state, GlobalState, Entity(id).state, AddStateBagChangeHandler | done; replicated to clients |
 | Players: GetPlayers, GetPlayerName, GetPlayerPed, GetEntityCoords, DropPlayer, `vimp:<name>` identifiers | done |
-| Events playerJoining, playerDropped, onResourceStart | done |
+| Events playerJoining, playerDropped, onResourceStart, onResourceStop | done |
+| `restart`, `ensure`, `start`, `stop`, `refresh` while the server runs; `vimp_autoreload` | done (`server/src/manager.rs`) |
 | ACE permissions | done (`server/src/ace.rs`) |
 | Client scripts in vimp.asi | done (`client/scripts.cpp`) |
 | JS scripts | no (skipped with a warning) |

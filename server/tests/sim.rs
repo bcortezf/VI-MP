@@ -508,6 +508,59 @@ fn resources_and_script_events_over_a_lossy_network() {
     assert!(w.cl[old].blobs.is_empty());
 }
 
+/// A resource restarted while players are in: those who run scripts get STOP, the new files and
+/// START, in that order; a player who joins later gets only the new version; a stopped resource
+/// is not sent to later players.
+#[test]
+fn a_restarted_resource_reaches_players_in_and_later_with_20_percent_loss() {
+    use vimp_proto::blob;
+    use vimp_server::ClientResource;
+    let mut w = World::new(Conditions::bad(0.20), 5);
+    let v = |text: &str| ClientResource {
+        name: "hud".into(),
+        files: vec![("hud".into(), "c.lua".into(), text.as_bytes().to_vec())],
+        scripts: vec!["c.lua".into()],
+    };
+    w.core.set_client_resources(vec![v("v1")]);
+    let a = w.add("Ana");
+    let old = w.add("Viejo");
+    w.cl[a].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.run(3_000, |_| {});
+    let ida = w.id(a);
+    w.core.take_script_in();
+    w.core.send_resources(ida);
+    w.run(5_000, |_| {});
+    assert_eq!(w.cl[a].blobs.len(), 2);
+    w.cl[a].blobs.clear();
+    // restart hud
+    assert!(w.core.stop_client_resource("hud"));
+    w.core.start_client_resource(v("v2"));
+    w.run(5_000, |_| {});
+    let got = std::mem::take(&mut w.cl[a].blobs);
+    let kinds: Vec<u8> = got.iter().map(|b| b.0).collect();
+    assert_eq!(kinds, vec![blob::KIND_STOP, blob::KIND_FILE, blob::KIND_START]);
+    assert_eq!(blob::read_stop(&got[0].1).as_deref(), Some("hud"));
+    assert_eq!(blob::read_file(&got[1].1).unwrap().2, b"v2");
+    assert!(w.cl[old].blobs.is_empty());
+    // A later player gets v2 only.
+    let late = w.add("Tarde");
+    w.cl[late].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.run(3_000, |_| {});
+    let idl = w.id(late);
+    w.core.take_script_in();
+    w.core.send_resources(idl);
+    w.run(5_000, |_| {});
+    let got = std::mem::take(&mut w.cl[late].blobs);
+    assert_eq!(got.len(), 2);
+    assert_eq!(blob::read_file(&got[0].1).unwrap().2, b"v2");
+    // Stopped: STOP to those in, nothing for the next.
+    assert!(w.core.stop_client_resource("hud"));
+    assert!(!w.core.stop_client_resource("hud"));
+    w.run(3_000, |_| {});
+    assert_eq!(w.cl[a].blobs, vec![(blob::KIND_STOP, blob::stop("hud"))]);
+    assert!(w.core.client_resource_names().is_empty());
+}
+
 #[test]
 fn chat_reaches_everyone_who_shows_it_in_order_with_30_percent_loss() {
     use vimp_proto::blob;

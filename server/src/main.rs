@@ -11,8 +11,15 @@ use std::time::{Duration, Instant};
 use vimp_proto::{DEFAULT_PORT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, VERSION};
 use vimp_server::resources::{self, ServerCfg};
 use vimp_proto::blob;
+use vimp_server::manager::{self, Manager};
 use vimp_server::script::{Out, Runtime};
 use vimp_server::{ClientResource, Config, Core, ScriptIn};
+
+/// The resources' server side: the Lua runtime, and what starts and stops resources in it.
+struct Scripts {
+    rt: Runtime,
+    mgr: Manager,
+}
 
 const STATS_EVERY: Duration = Duration::from_secs(10);
 
@@ -27,7 +34,9 @@ fn usage() -> ! {
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
          sv_password, endpoint_add_udp, and VI:MP's vimp_spawn and vimp_resources); resources come from
-         --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg."
+         --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
+         Console: start/stop/restart/ensure <resource>, refresh (set vimp_autoreload 1 in the cfg to
+         restart a resource when its files change), say <text>, the ACE commands and RegisterCommand's."
     );
     std::process::exit(2)
 }
@@ -143,7 +152,7 @@ fn config() -> (String, Config, Opts) {
 
 /// Reads the resources server.cfg starts, and starts their server scripts; the client side goes to
 /// `core`. None: no --cfg.
-fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>) -> Option<Runtime> {
+fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>) -> Option<Scripts> {
     let (Some(cfg_path), Some(cfg)) = (&o.cfg_path, &o.cfg) else { return None };
     let cfg_path = std::path::Path::new(cfg_path);
     // The access lists' lines (add_ace, add_principal...) run as console commands once the runtime is up.
@@ -161,21 +170,14 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
         log(l);
     }
     let mut client: Vec<ClientResource> = Vec::new();
-    let mut bytes = 0usize;
+    let mut problems = Vec::new();
     for r in &loaded.resources {
-        let mut files = Vec::new();
-        for f in r.client_files() {
-            match std::fs::read(r.dir.join(&f)) {
-                Ok(b) => {
-                    bytes += b.len();
-                    files.push((r.name.clone(), f, b));
-                }
-                Err(e) => log(&format!("resource {}: {f}: {e}", r.name)),
-            }
-        }
-        let scripts = r.client_scripts().into_iter().filter(|s| s.ends_with(".lua")).collect();
-        client.push(ClientResource { name: r.name.clone(), files, scripts });
+        client.push(manager::client_resource(r, &mut problems));
     }
+    for l in &problems {
+        log(l);
+    }
+    let bytes: usize = client.iter().flat_map(|c| c.files.iter()).map(|f| f.2.len()).sum();
     log(&format!(
         "{} resource(s), {} convar(s); client files: {:.1} KB",
         loaded.resources.len(),
@@ -183,39 +185,64 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
         bytes as f64 / 1024.0
     ));
     core.set_client_resources(client);
-    let mut rt = Runtime::new(loaded.convars.clone());
+    let rt = Runtime::new(loaded.convars.clone());
+    let mut started = Vec::new();
+    let mut s = Scripts { rt, mgr: Manager::new(root.clone(), Vec::new()) };
     for l in cfg.ignored.iter().filter(|l| is_ace(l)) {
-        rt.command(l, 0);
+        s.rt.command(l, 0);
     }
-    handle_out(&mut rt, core);
-    for r in &loaded.resources {
-        match rt.start(r) {
-            Ok(()) => log(&format!("started {}", r.name)),
+    handle_out(&mut s, core);
+    for r in loaded.resources {
+        match s.rt.start(&r) {
+            Ok(()) => {
+                log(&format!("started {}", r.name));
+                started.push(r);
+            }
             Err(e) => log(&format!("cannot start {e}")),
         }
-        handle_out(&mut rt, core);
+        handle_out(&mut s, core);
     }
-    Some(rt)
+    s.mgr = Manager::new(root, started);
+    Some(s)
 }
 
-/// What scripts asked for: to the console, to clients.
-fn handle_out(rt: &mut Runtime, core: &mut Core) {
-    for o in rt.take_out() {
-        match o {
-            Out::Print(s) => log(&s),
-            Out::ClientEvent { target, name, args } => core.trigger_client(target, &name, &args),
-            Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
-            Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
-            Out::Drop { id, reason } => core.drop_player(id, &format!("dropped: {reason}")),
-            Out::VoiceMuted { id, muted } => core.set_voice_muted(id, muted),
+/// What scripts asked for: to the console, to clients; resources to start or stop.
+fn handle_out(s: &mut Scripts, core: &mut Core) {
+    // A resource that restarts another from its onResourceStart could go on forever.
+    for _ in 0..16 {
+        let mut manage = Vec::new();
+        for o in s.rt.take_out() {
+            match o {
+                Out::Print(t) => log(&t),
+                Out::ClientEvent { target, name, args } => core.trigger_client(target, &name, &args),
+                Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
+                Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
+                Out::Drop { id, reason } => core.drop_player(id, &format!("dropped: {reason}")),
+                Out::VoiceMuted { id, muted } => core.set_voice_muted(id, muted),
+                Out::Resource { verb, name } => manage.push((verb, name)),
+            }
+        }
+        if manage.is_empty() {
+            return;
+        }
+        for (verb, name) in manage {
+            for l in s.mgr.run(&mut s.rt, core, &verb, name.as_deref()) {
+                log(&l);
+            }
+        }
+    }
+    log("resource commands keep asking for more: the rest is dropped");
+    for o in s.rt.take_out() {
+        if let Out::Print(t) = o {
+            log(&t);
         }
     }
 }
 
 /// What players did, to the scripts.
-fn handle_in(rt: Option<&mut Runtime>, core: &mut Core) {
+fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
     let ins = core.take_script_in();
-    let Some(rt) = rt else {
+    let Some(s) = scripts else {
         for i in ins {
             if let ScriptIn::ScriptsReady { id } = i {
                 core.send_resources(id);
@@ -224,6 +251,7 @@ fn handle_in(rt: Option<&mut Runtime>, core: &mut Core) {
         return;
     };
     for i in ins {
+        let rt = &mut s.rt;
         match i {
             ScriptIn::Joined { id, name } => {
                 let ep = core.player_addr(id).map(|a| a.to_string()).unwrap_or_default();
@@ -244,7 +272,7 @@ fn handle_in(rt: Option<&mut Runtime>, core: &mut Core) {
             ScriptIn::Event { from, name, args } => rt.net_event(from, &name, &args),
             ScriptIn::State { from, bag, key, value } => rt.client_state(from, &bag, &key, value),
         }
-        handle_out(rt, core);
+        handle_out(s, core);
     }
 }
 
@@ -314,7 +342,7 @@ fn main() {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 max,
                 players: core.player_ids().into_iter().map(|id| (id, core.player_name(id).unwrap_or("").to_string())).collect(),
-                resources: rt.as_ref().map(|r| r.resource_names()).unwrap_or_default(),
+                resources: rt.as_ref().map(|s| s.rt.resource_names()).unwrap_or_default(),
                 vars: public.clone(),
             });
         }
@@ -329,19 +357,32 @@ fn main() {
                 log(&format!("chat: (server): {}", text.trim()));
                 continue;
             }
-            let known = rt.as_mut().is_some_and(|r| r.command(line, 0));
-            if !known {
+            let Some(s) = rt.as_mut() else {
+                log(&format!("unknown command: {line} (resource commands need --cfg)"));
+                continue;
+            };
+            if !s.rt.command(line, 0) {
                 log(&format!("unknown command: {line}"));
             }
+            handle_out(s, &mut core);
         }
         let now = Instant::now();
+        if let Some(s) = rt.as_mut() {
+            let lines = s.mgr.poll(&mut s.rt, &mut core, now);
+            for l in &lines {
+                log(l);
+            }
+            if !lines.is_empty() {
+                handle_out(s, &mut core);
+            }
+        }
         if now >= next_tick {
-            if let Some(r) = rt.as_mut() {
+            if let Some(s) = rt.as_mut() {
                 for id in core.player_ids() {
-                    r.set_player_pos(id, core.player_pos(id));
+                    s.rt.set_player_pos(id, core.player_pos(id));
                 }
-                r.tick();
-                handle_out(r, &mut core);
+                s.rt.tick();
+                handle_out(s, &mut core);
             }
             core.step(ms());
             next_tick += period;

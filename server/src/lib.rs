@@ -10,6 +10,7 @@ pub mod ace;
 pub mod http;
 pub mod ident;
 pub mod luaval;
+pub mod manager;
 pub mod resources;
 pub mod script;
 
@@ -146,6 +147,18 @@ pub struct ClientResource {
     pub scripts: Vec<String>,
 }
 
+/// A resource's client files, then its START, onto a player's reliable lane.
+fn push_resource(p: &mut Player, cr: &ClientResource) {
+    for (r, path, bytes) in &cr.files {
+        for it in blob::split(blob::KIND_FILE, &blob::file(r, path, bytes)) {
+            p.tx.push(it);
+        }
+    }
+    for it in blob::split(blob::KIND_START, &blob::start(&cr.name, &cr.scripts)) {
+        p.tx.push(it);
+    }
+}
+
 struct Entity {
     owner: u16,
     kind: u8,
@@ -215,15 +228,35 @@ impl Core {
     pub fn send_resources(&mut self, id: u16) {
         let Some(p) = self.players.get_mut(&id) else { return };
         for cr in &self.client_resources {
-            for (r, path, bytes) in &cr.files {
-                for it in blob::split(blob::KIND_FILE, &blob::file(r, path, bytes)) {
-                    p.tx.push(it);
-                }
-            }
-            for it in blob::split(blob::KIND_START, &blob::start(&cr.name, &cr.scripts)) {
-                p.tx.push(it);
-            }
+            push_resource(p, cr);
         }
+    }
+
+    /// A resource started (or started again) while the server runs: it takes the place of the
+    /// one of the same name, or goes last, and every player that runs scripts gets its files and
+    /// START now. Players who join later get this version.
+    pub fn start_client_resource(&mut self, cr: ClientResource) {
+        for p in self.players.values_mut().filter(|p| p.scripts) {
+            push_resource(p, &cr);
+        }
+        match self.client_resources.iter_mut().find(|c| c.name == cr.name) {
+            Some(c) => *c = cr,
+            None => self.client_resources.push(cr),
+        }
+    }
+
+    /// A resource stopped: players that run scripts get its STOP, and players who join later do
+    /// not get it. False if it was not there.
+    pub fn stop_client_resource(&mut self, name: &str) -> bool {
+        let Some(i) = self.client_resources.iter().position(|c| c.name == name) else { return false };
+        self.client_resources.remove(i);
+        self.send_blob(-1, blob::KIND_STOP, &blob::stop(name));
+        true
+    }
+
+    /// The names of the resources clients get, in start order.
+    pub fn client_resource_names(&self) -> Vec<String> {
+        self.client_resources.iter().map(|c| c.name.clone()).collect()
     }
 
     /// TriggerClientEvent: to player `target`, or to every player that runs scripts with -1.
