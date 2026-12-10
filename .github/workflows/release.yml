@@ -12,7 +12,7 @@ name: Release
 on:
   push:
     tags: ['v*']
-    branches: [main, develop]
+    branches: [main, develop, ci/release-test]
     paths: ['cli/Cargo.toml']
 
 permissions:
