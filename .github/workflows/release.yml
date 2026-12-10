@@ -1,7 +1,10 @@
-# Builds VI:MP on Windows and publishes a GitHub release when a version tag is pushed.
-#   v0.2.5          -> normal release, marked latest (Stable channel)
-#   v0.2.5-beta.1   -> pre-release (Beta channel); any tag with a "-" suffix is a pre-release
-# The tag must match `version` in cli/Cargo.toml (tags with "-ci." are test builds and skip that check).
+# Builds VI:MP on Windows and publishes a GitHub release. Two ways to start it:
+#   - a push to main or develop that changes `version` in cli/Cargo.toml to one with no release yet:
+#     the workflow makes the tag v<version> on that commit itself;
+#   - pushing a tag v<version> by hand.
+#   0.2.5          -> normal release, marked latest (Stable channel)
+#   0.2.5-beta.1   -> pre-release (Beta channel); any version with a "-" suffix is a pre-release
+# A tag must match `version` in cli/Cargo.toml (tags with "-ci." are test builds and skip that check).
 # Notes come from docs/releases/<tag>.md when it exists, otherwise GitHub writes them from the commits;
 # the SHA-256 list is added at the end either way. See docs/UPDATES.md.
 name: Release
@@ -9,6 +12,8 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: [main, develop]
+    paths: ['cli/Cargo.toml']
 
 permissions:
   contents: write
@@ -33,37 +38,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Version from tag
+      - name: Version
         id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = '${{ github.ref_name }}'
-          $ver = $tag -replace '^v', ''
-          if ($ver -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') { throw "tag $tag is not vX.Y.Z or vX.Y.Z-suffix" }
           $cargo = (Select-String -Path cli/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ($ver -ne $cargo -and $ver -notmatch '-ci\.') { throw "tag $tag does not match cli/Cargo.toml version $cargo" }
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+            $ver = $tag -replace '^v', ''
+            if ($ver -ne $cargo -and $ver -notmatch '-ci\.') { throw "tag $tag does not match cli/Cargo.toml version $cargo" }
+          } else {
+            $ver = $cargo
+            $tag = "v$ver"
+            gh api "repos/${{ github.repository }}/git/ref/tags/$tag" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Tag $tag already exists: nothing to release."
+              "skip=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') { throw "version $ver is not X.Y.Z or X.Y.Z-suffix" }
           $pre = if ($ver.Contains('-')) { 'true' } else { 'false' }
+          "skip=false" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
           "prerelease=$pre" >> $env:GITHUB_OUTPUT
-          Write-Host "version $ver, prerelease $pre (cli/Cargo.toml: $cargo)"
+          Write-Host "release $tag, prerelease $pre (cli/Cargo.toml: $cargo)"
 
       - name: Rust toolchain
+        if: steps.ver.outputs.skip != 'true'
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustc --version
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.ver.outputs.skip != 'true'
 
       - name: Cache libopus
+        if: steps.ver.outputs.skip != 'true'
         uses: actions/cache@v4
         with:
           path: third_party/opus
           key: opus-1.5.2
 
       - name: Fetch libopus
+        if: steps.ver.outputs.skip != 'true'
         run: ./tools/fetch-opus.ps1
 
       - name: Build ViceHook (with VI:MP's overlay patch)
+        if: steps.ver.outputs.skip != 'true'
         run: |
           $vh = Join-Path $env:RUNNER_TEMP 'vicehook'
           git -c init.defaultBranch=main init -q $vh
@@ -81,6 +106,7 @@ jobs:
           "VICEHOOK_DIR=$vh" >> $env:GITHUB_ENV
 
       - name: Build Rust (vimp.exe, vimp-server, vimp-bot)
+        if: steps.ver.outputs.skip != 'true'
         env:
           # Static C runtime (no VC++ redistributable), and no build-machine paths in the binaries.
           RUSTFLAGS: -C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=vimp
@@ -91,6 +117,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'cargo test failed' }
 
       - name: Build vimp.asi
+        if: steps.ver.outputs.skip != 'true'
         run: |
           cmake -S client -B build/client -A x64 "-DVICEHOOK_DIR=$env:VICEHOOK_DIR"
           if ($LASTEXITCODE) { throw 'vimp.asi configure failed' }
@@ -98,18 +125,21 @@ jobs:
           if ($LASTEXITCODE) { throw 'vimp.asi build failed' }
 
       - name: Package
+        if: steps.ver.outputs.skip != 'true'
         run: ./tools/package-release.ps1 -Version '${{ steps.ver.outputs.version }}' -ViceHook $env:VICEHOOK_DIR -Out dist
 
       - uses: actions/upload-artifact@v4
+        if: steps.ver.outputs.skip != 'true'
         with:
-          name: VI-MP-${{ github.ref_name }}-windows-x64
+          name: VI-MP-${{ steps.ver.outputs.tag }}-windows-x64
           path: dist/*.zip
 
       - name: Publish release
+        if: steps.ver.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = '${{ github.ref_name }}'
+          $tag = '${{ steps.ver.outputs.tag }}'
           $ver = '${{ steps.ver.outputs.version }}'
           $zip = "dist/VI-MP-v$ver-windows-x64.zip"
           $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
@@ -131,7 +161,8 @@ jobs:
             Write-Host "Release $tag already exists: replacing its zip only."
             gh release upload $tag $zip --clobber
           } else {
-            $flags = @('--title', "VI:MP v$ver", '--notes-file', $notes, '--verify-tag')
+            $flags = @('--title', "VI:MP v$ver", '--notes-file', $notes)
+            if ('${{ github.ref_type }}' -eq 'tag') { $flags += '--verify-tag' } else { $flags += @('--target', '${{ github.sha }}') }
             if ('${{ steps.ver.outputs.prerelease }}' -eq 'true') { $flags += @('--prerelease', '--latest=false') } else { $flags += '--latest' }
             gh release create $tag $zip @flags
           }
