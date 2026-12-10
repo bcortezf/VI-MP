@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 
 struct OpusEncoder;
@@ -19,7 +20,8 @@ namespace voice {
 
 constexpr int kRate = 48000;
 constexpr int kFrame = 960;  // samples in 20 ms
-constexpr uint8_t kVoice = 7, kVoiceState = 8, kVoiceFrom = 14;  // message types (proto/src/lib.rs)
+constexpr uint8_t kVoice = 7, kVoiceState = 8, kVoiceFrom = 14, kVoiceAck = 15;  // message types (proto/src/lib.rs)
+constexpr uint8_t kAckMuted = 1;                                   // VA_MUTED
 constexpr uint8_t kProximity = 1;                                 // VF_PROXIMITY
 constexpr size_t kMaxData = 200;                                  // MAX_DATA
 constexpr size_t kMaxTargets = 64;                                // MAX_VOICE_TARGETS
@@ -61,6 +63,21 @@ public:
     bool selfTalking(uint64_t now) const { return now - lastSent_.load() < 250; }
     std::vector<std::pair<uint16_t, float>> speakers();  // ids we have a stream of, with their range
 
+    // What the server says became of our frames (VOICE_ACK): how many players they went to.
+    struct Ack {
+        uint64_t at = 0;       // when the last one came (0: none yet)
+        uint16_t seq = 0, heardBy = 0;
+        bool muted = false;    // a server script muted us
+    };
+    void onAck(uint16_t seq, uint16_t heardBy, uint8_t flags, uint64_t now);
+    Ack ack();
+    uint64_t lastSent() const { return lastSent_.load(); }
+
+    // Tests, with no server: hear your own microphone, and a short chime on the speakers.
+    std::atomic<bool> monitor{false};
+    void testSound() { tone_ = 0; }
+    bool testSoundPlaying() const { return tone_.load() >= 0; }
+
     // Settings.
     std::atomic<bool> openMic{false};      // talk when the microphone is loud enough
     std::atomic<float> vadLevel{0.02f};    // that loudness (RMS, 0..1)
@@ -68,6 +85,15 @@ public:
     std::atomic<bool> muted{false};        // send nothing (scripts: MumbleSetActive(false))
     std::atomic<float> micLevel{0.f};      // the last frame's RMS, for a meter
     std::atomic<uint32_t> framesSent{0}, framesPlayed{0}, framesLost{0};
+    std::atomic<bool> fakeMic{false};      // tests: a tone instead of the microphone
+
+    // The devices: an id from devices() ("" is Windows' default), read when they open.
+    void setDevices(const std::string& input, const std::string& output);
+    std::pair<std::string, std::string> deviceIds();
+    // How they opened: 0 not yet, 1 open, -1 failed; and the names of the ones open.
+    std::atomic<int> micState{0}, speakerState{0};
+    std::string micName, speakerName;  // under devMu
+    std::mutex devMu;
 
 private:
     struct Stream;
@@ -78,11 +104,27 @@ private:
     Route route_;
     std::mutex mu_;
     std::map<uint16_t, std::unique_ptr<Stream>> streams_;
+    std::mutex ackMu_;
+    Ack ack_;
+    std::mutex monMu_;
+    std::vector<int16_t> mon_;          // our microphone, waiting to be played back (monitor)
+    std::atomic<int> tone_{-1};         // the test chime: the sample it is at, -1 when silent
+    std::string inId_, outId_;          // under devMu
 };
+
+// An audio device as Windows knows it: its endpoint id (stable: what vimp.ini keeps) and its name.
+struct Device {
+    std::string id, name;
+    bool isDefault = false;
+};
+// The active microphones (or speakers and headphones), Windows' default first.
+std::vector<Device> devices(bool microphones);
 
 // The microphone and the speakers, feeding `core` on a thread. False when no output device.
 bool startDevices(Core& core, void (*log)(const char*));
 void stopDevices();
+// Opens them again (after setDevices). Game thread; waits for the audio thread (about 20 ms).
+void restartDevices();
 
 // What the resources' scripts set (FiveM's Mumble natives; server/src/prelude.lua hands it over).
 // Game thread only.

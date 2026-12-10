@@ -62,6 +62,10 @@ struct Client {
                 float range = r.get<float>();
                 std::vector<uint8_t> d = r.bytes();
                 if (r.ok) core.onFrom(from, sq, range, d.data(), d.size(), now);
+            } else if (buf[2] == voice::kVoiceAck) {
+                uint16_t sq = r.get<uint16_t>(), heardBy = r.get<uint16_t>();
+                uint8_t flags = r.get<uint8_t>();
+                if (r.ok) core.onAck(sq, heardBy, flags, now ? now : 1);
             }
         }
     }
@@ -226,6 +230,30 @@ int main(int argc, char** argv) {
     g_server.sin_port = htons(static_cast<u_short>(atoi(addr.c_str() + colon + 1)));
     inet_pton(AF_INET, addr.substr(0, colon).c_str(), &g_server.sin_addr);
     if (talkMode) return talkBot(argc > 2 ? atoi(argv[2]) : 60, argc > 3 ? argv[3] : nullptr);
+    {
+        // No server: hearing yourself plays the microphone back, the chime plays and ends.
+        voice::Core c;
+        int16_t mic[voice::kFrame], out[voice::kFrame * 2];
+        for (int i = 0; i < voice::kFrame; ++i) mic[i] = static_cast<int16_t>(8000 * std::sin(i * 0.0576));
+        c.capture(mic, 1);
+        c.mix(out, 1);
+        bool silent = std::all_of(out, out + voice::kFrame * 2, [](int16_t x) { return x == 0; });
+        check("the microphone is not played back unless asked", silent);
+        c.monitor = true;
+        c.capture(mic, 2);
+        c.mix(out, 2);
+        check("hear yourself: the microphone plays back", out[200] == mic[100] && out[201] == mic[100]);
+        c.monitor = false;
+        c.testSound();
+        int frames = 0, loud = 0;
+        while (c.testSoundPlaying() && frames < 100) {
+            c.mix(out, 3);
+            ++frames;
+            loud = std::max<int>(loud, *std::max_element(out, out + voice::kFrame * 2));
+        }
+        printf("  chime: %d frames, peak %d\n", frames, loud);
+        check("the test chime plays for about 0.65 s and stops", frames >= 30 && frames <= 36 && loud > 8000);
+    }
     A.open();
     B.open();
     for (int i = 0; i < 100 && (A.id < 0 || B.id < 0); ++i) {
@@ -255,12 +283,18 @@ int main(int argc, char** argv) {
     printf("  by channel: %.0f Hz, level %.0f, %u frames played\n", hz, level, B.core.framesPlayed - played);
     check("by channel: B hears a 440 Hz tone", hz > 400 && hz < 480 && level > 1000);
     check("B saw A talking", B.core.talking(static_cast<uint16_t>(A.id), g_now - 300) || B.core.framesPlayed - played > 80);
+    {
+        voice::Core::Ack a = A.core.ack();
+        printf("  A's ack: heard by %u, seq %u\n", a.heardBy, a.seq);
+        check("A is told its voice reaches one player (VOICE_ACK)", a.at != 0 && a.heardBy == 1 && !a.muted);
+    }
 
     voice::Route other;
     other.flags = 0;
     other.channels = {9};
     hz = talk(50, other, level);
     check("to another channel: B hears nothing", level < 50);
+    check("A is told nobody hears it", A.core.ack().heardBy == 0);
 
     voice::Route nearby;
     nearby.flags = voice::kProximity;

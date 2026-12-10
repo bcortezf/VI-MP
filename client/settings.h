@@ -4,6 +4,9 @@
 // (or Enter) change it, Esc or menu_key close it. A pad works too: the D-pad, A and B. A change shows at
 // once and is written to vimp.ini.
 //
+// The voice rows pick the microphone and the speakers (Windows' list, read again each time the menu opens),
+// show the microphone's level live, let you hear yourself and play a test chime: no server needed.
+//
 // vimp.ini is also watched: when another program changes it (the launcher's Settings, or an editor), the
 // rows' keys that changed are applied while playing.
 //
@@ -24,6 +27,11 @@ struct Opt {
     bool level = false;   // choices are numbers in order: drawn with a bar
     std::function<std::string()> get;
     std::function<void(const std::string&)> set;
+    bool transient = false;                // not kept in vimp.ini (a test)
+    bool button = false;                   // choices[0].label on a button; Enter or a side presses it
+    bool emptyIsValue = false;             // "" is a value ("Windows default"), not "not in vimp.ini"
+    std::function<float()> meter, mark;    // a live meter instead of the value, and its tick
+    std::function<void(Opt&)> refresh;     // fills `choices` again when the menu opens
 };
 
 std::string num(float v) {
@@ -72,6 +80,70 @@ std::string keyName(int vk) {
     return "key " + std::to_string(vk);
 }
 
+// A device's name, short enough for the menu.
+std::string shortName(const std::string& n, size_t max = 34) {
+    std::wstring w = kit::wide(n);
+    if (w.size() <= max) return n;
+    return kit::narrow(w.substr(0, max - 1)) + "…";
+}
+
+// Microphone or speakers: "" is Windows' default; a device no longer there stays a choice until changed.
+Opt device(const char* key, const char* label, const char* hint, bool mic) {
+    Opt o{key, "Microphone and speakers", label, hint, {{"", "Windows default"}}, false, false};
+    o.emptyIsValue = true;
+    o.get = [mic] { return mic ? g_cfg.voiceIn : g_cfg.voiceOut; };
+    o.set = [mic](const std::string& v) {
+        (mic ? g_cfg.voiceIn : g_cfg.voiceOut) = v;
+        g_voice.setDevices(g_cfg.voiceIn, g_cfg.voiceOut);
+        if (g_voiceOn) voice::restartDevices();
+    };
+    o.refresh = [mic](Opt& self) {
+        std::vector<voice::Device> list = voice::devices(mic);
+        std::string def = "Windows default";
+        for (auto& d : list)
+            if (d.isDefault) def = "Default: " + d.name;
+        self.choices = {{"", shortName(def)}};
+        bool have = false;
+        std::string cur = self.get();
+        for (auto& d : list) {
+            self.choices.push_back({d.id, shortName(d.name)});
+            have = have || d.id == cur;
+        }
+        if (!cur.empty() && !have) self.choices.push_back({cur, "Not connected"});
+    };
+    return o;
+}
+
+void voiceRows(std::vector<Opt>& o) {
+    o.push_back(device("voice_input_device", "Microphone", "Where your voice comes from. Default follows Windows.", true));
+    o.push_back(device("voice_output_device", "Speakers or headphones", "Where the others' voices play. Default follows Windows.", false));
+    {
+        Opt m{"mic_level", "Microphone and speakers", "Microphone level", "Speak: the bar moves. The tick is where the open microphone starts.", {{"", ""}}, false, false};
+        m.transient = true;
+        m.get = [] { return std::string(); };
+        m.set = [](const std::string&) {};
+        m.meter = [] { return g_voiceOn ? kit::micMeter(g_voice.micLevel.load()) : 0.0f; };
+        m.mark = [] { return g_cfg.voiceOpen ? kit::micMeter(g_cfg.vadLevel) : -1.0f; };
+        o.push_back(m);
+    }
+    {
+        Opt h{"hear_myself", "Microphone and speakers", "Hear yourself", "Your microphone in your headphones, as the others hear it. Only you; off when the menu closes.",
+              {{"1", "On"}, {"0", "Off"}}, true, false};
+        h.transient = true;
+        h.get = [] { return std::string(g_voice.monitor.load() ? "1" : "0"); };
+        h.set = [](const std::string& v) { g_voice.monitor = v != "0"; };
+        o.push_back(h);
+    }
+    {
+        Opt t{"test_sound", "Microphone and speakers", "Test the speakers", "Plays two notes where the voices play.", {{"play", "Play"}}, false, false};
+        t.transient = true;
+        t.button = true;
+        t.get = [] { return std::string("play"); };
+        t.set = [](const std::string&) { g_voice.testSound(); };
+        o.push_back(t);
+    }
+}
+
 std::vector<Opt>& opts() {
     static std::vector<Opt> o;
     if (!o.empty()) return o;
@@ -102,6 +174,7 @@ std::vector<Opt>& opts() {
                        numbers({0, 0.25f, 0.5f, 0.75f, 1, 1.25f, 1.5f, 2}, percent)));
     o.push_back(number("mic_gain", "Voice", "Microphone gain", "How loud you are to the others.", &g_cfg.micGain,
                        numbers({0.5f, 0.75f, 1, 1.5f, 2, 3}, percent)));
+    voiceRows(o);
     return o;
 }
 
@@ -141,7 +214,8 @@ std::string fromFile(const char* key) {
 
 void readAll() {
     fileTime(g_seen);
-    for (auto& o : opts()) g_ini[o.key] = fromFile(o.key);
+    for (auto& o : opts())
+        if (!o.transient) g_ini[o.key] = fromFile(o.key);
 }
 
 // Sets key=value in the [vimp] section, keeping every other line (comments, order, and UTF-8 names as they are:
@@ -227,10 +301,11 @@ void watch(uint64_t now) {
     g_seen = t;
     std::string changed;
     for (auto& o : opts()) {
+        if (o.transient) continue;
         std::string v = fromFile(o.key);
         if (v == g_ini[o.key]) continue;
         g_ini[o.key] = v;
-        if (v.empty() || v == o.get()) continue;
+        if ((v.empty() && !o.emptyIsValue) || v == o.get()) continue;
         o.set(v);
         changed += std::string(changed.empty() ? "" : ", ") + o.key + "=" + v;
     }
@@ -255,10 +330,24 @@ int g_holdFrames = 0;
 void close(DWORD key) {
     g_open = false;
     g_closingKey = key;
+    g_voice.monitor = false;  // hearing yourself is a test: it ends with the menu
 }
 
 void change(int dir) {
     Opt& o = opts()[g_sel];
+    if (o.button) {
+        o.set(o.choices[0].value);
+        logf("settings: %s", o.key);
+        g_status = "Playing";
+        g_statusAt = g_now;
+        return;
+    }
+    if (o.meter) return;
+    if (o.transient) {
+        int n = static_cast<int>(o.choices.size());
+        o.set(o.choices[(indexOf(o, o.get()) + dir + n) % n].value);
+        return;
+    }
     int n = static_cast<int>(o.choices.size());
     int i = (indexOf(o, o.get()) + dir + n) % n;
     o.set(o.choices[i].value);
@@ -279,6 +368,8 @@ void onKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
             g_open = true;
             ui::g_menuOpen = true;
             g_status.clear();
+            for (auto& o : opts())
+                if (o.refresh) o.refresh(o);
         }
         return;
     }
@@ -330,6 +421,9 @@ void frame(uint64_t now) {
         r.value = o.choices[i].label;
         if (o.toggle) r.toggle = cur != "0";
         if (o.level && o.choices.size() > 1) r.level = static_cast<float>(i) / static_cast<float>(o.choices.size() - 1);
+        if (o.meter) r.meter = o.meter();
+        if (o.mark) r.mark = o.mark();
+        r.button = o.button;
         v.rows.push_back(r);
     }
     kit::menu(v);

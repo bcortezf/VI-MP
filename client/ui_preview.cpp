@@ -3,7 +3,8 @@
 //   ui_preview <background.jpg> <out.png> [width height] [scene]
 //
 // It stands in for ViceHook's overlay: rectangles, Segoe UI text and images, painted with GDI+ in the same
-// order. Scenes: 0 everything (every part with sample players), 1 joining, 2 no answer.
+// order. Scenes: 0 everything (every part with sample players), 1 joining, 2 no answer, 4 the settings menu,
+// 5 voice (we talk, two others talk), 6 the menu's voice rows, 7 voice problems (no reply, silent microphone).
 #include <windows.h>
 
 #include <algorithm>
@@ -124,6 +125,49 @@ int wmain(int argc, wchar_t** argv) {
                       {"Voice", "Talk", "Push to talk", ""},
                       {"Voice", "Voice volume", "100%", "", -1, 4 / 7.f},
                       {"Voice", "Microphone gain", "100%", "", -1, 0.4f}};
+            menu(v);
+        } else if (scene == 5 || scene == 7) {
+            TagView a{"Lucia", "", kSand, false, 0.82f, 4, 606 * sx, 262 * sy, 1, 1};
+            a.talking = scene == 5;
+            TagView b{"Mateo", "armed", kSunset, false, 0.46f, 9, 1100 * sx, 300 * sy, 0.9f, 1};
+            b.talking = scene == 5;
+            tag(a); tag(b);
+            std::vector<RowView> rows = {{"Alex", "you", kSun, false, true, 1.0f, -1}, {"Lucia", "", kOk, false, false, 0.82f, 4},
+                                         {"Mateo", "armed", kSunset, false, false, 0.46f, 9}};
+            rows[0].talking = true;
+            rows[1].talking = rows[2].talking = scene == 5;
+            playerList(rows, 0, "PLAYERS", "2 near", "F3");
+            badge({1, "Leonida Roleplay", "Alex", "", 38});
+            VoiceView v;
+            v.talking = true;
+            v.level = scene == 5 ? 0.12f : 0.0f;
+            if (scene == 5) {
+                v.status = "HEARD BY 2 PLAYERS";
+                v.talkers = {"Lucia", "Mateo"};
+            } else {
+                v.status = "NO REPLY FROM THE SERVER";
+                v.statusColour = kDanger;
+                v.warn = "THE MICROPHONE HEARS NOTHING";
+            }
+            voiceHud(v);
+        } else if (scene == 6) {
+            badge({1, "Leonida Roleplay", "Alex", "", 38});
+            VoiceView idle;
+            idle.idle = "PUSH N TO TALK";
+            idle.warn = "YOU HEAR YOURSELF (SETTINGS)";
+            voiceHud(idle);
+            MenuView v;
+            v.keyName = "F2";
+            v.sel = 6;
+            v.rows = {{"Voice", "Voice chat", "", "", 1},
+                      {"Voice", "Talk", "Push to talk", ""},
+                      {"Voice", "Voice volume", "100%", "", -1, 4 / 7.f},
+                      {"Voice", "Microphone gain", "100%", "", -1, 0.4f},
+                      {"Microphone and speakers", "Microphone", "Headset Microphone (Arctis 7 Chat)", ""},
+                      {"Microphone and speakers", "Speakers or headphones", "Default: Speakers (Realtek(R) Audio)", ""},
+                      {"Microphone and speakers", "Microphone level", "", "Speak: the bar moves. The tick is where the open microphone starts.", -1, -1, 0.62f, 0.45f},
+                      {"Microphone and speakers", "Hear yourself", "", "", 1},
+                      {"Microphone and speakers", "Test the speakers", "Play", "", -1, -1, -1, -1, true}};
             menu(v);
         } else {
             playerList({}, 0, "PLAYERS", "0 near", "F3");

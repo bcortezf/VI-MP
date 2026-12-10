@@ -62,11 +62,18 @@ voice_vad=0.02
 voice_range=15
 voice_volume=1
 mic_gain=1
+; The microphone and the speakers: Windows endpoint ids, empty for Windows' default. Pick them in the F2 menu
+; or the launcher's Settings rather than by hand. voice_hud=0 hides the voice chip (bottom right).
+voice_input_device=
+voice_output_device=
+voice_hud=1
 
 ; ---- Developer tools, need dev=1 (or VIMP_DEV=1) ----
 ; Without dev=1 every key below is ignored, whatever it says (vimp.log names the ones it skipped), so an old
 ; vimp.ini from the tests can't put a copy of you in a normal game. Leave dev=0 to play.
 dev=0
+; voice_test_tone=1: a test tone instead of the microphone, talking 3 s of every 5 (see the voice indicator
+; without speaking).
 ; probe=1: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
 ;probe=1
 ; mirror=1: a copy of you, mirror_delay_ms behind and mirror_offset (x,y m) aside, driven as a remote player is;

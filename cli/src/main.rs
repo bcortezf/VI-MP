@@ -9,6 +9,8 @@
 //!
 //! Settings are in config.ini (`vimp config` says where). Std only.
 
+#[cfg(windows)]
+mod audio;
 mod hostcfg;
 mod ini;
 #[cfg(windows)]

@@ -550,3 +550,55 @@ fn chat_reaches_everyone_who_shows_it_in_order_with_30_percent_loss() {
     w.run(25_000, |_| {});
     assert!(lines(&w.cl[b]).iter().any(|l| l.0 == 0 && l.2 == "Lucía lost connection"), "{:?}", lines(&w.cl[b]));
 }
+
+/// The speaker is told its voice arrives and how many players it went to (VOICE_ACK), at most four
+/// times a second; a speaker a server script muted is told so.
+#[test]
+fn a_speaker_learns_who_hears_them() {
+    let mut core = Core::new(Config::default());
+    let hello = |name: &str| Msg::Hello { version: vimp_proto::VERSION, name: name.into() }.encode();
+    core.on_datagram(addr(1), &hello("Ana"), 0);
+    core.on_datagram(addr(2), &hello("Bea"), 0);
+    let ids: Vec<u16> = core
+        .take_out()
+        .iter()
+        .filter_map(|(_, b)| match Msg::decode(b) {
+            Some(Msg::Welcome { id, .. }) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let (ana, bea) = (ids[0], ids[1]);
+    let frame = |seq: u16, players: Vec<u16>| Msg::Voice { seq, flags: 0, range: 15.0, channels: vec![], players, data: vec![0xFC; 20] }.encode();
+    let acks = |core: &mut Core| -> Vec<(u16, u16, u8)> {
+        core.take_out()
+            .iter()
+            .filter(|(a, _)| *a == addr(1))
+            .filter_map(|(_, b)| match Msg::decode(b) {
+                Some(Msg::VoiceAck { seq, heard_by, flags }) => Some((seq, heard_by, flags)),
+                _ => None,
+            })
+            .collect()
+    };
+    // To Bea: heard by one. Frames 20 ms apart for a second: four or five acks, not fifty.
+    let mut got = Vec::new();
+    for i in 0..50u16 {
+        core.on_datagram(addr(1), &frame(i, vec![bea]), 1000 + i as u64 * 20);
+        got.extend(acks(&mut core));
+    }
+    assert!((4..=5).contains(&got.len()), "{got:?}");
+    assert!(got.iter().all(|&(_, n, f)| n == 1 && f == 0), "{got:?}");
+    assert_eq!(got[0].0, 0);
+    // To nobody: heard by none.
+    core.on_datagram(addr(1), &frame(60, vec![]), 3000);
+    assert_eq!(acks(&mut core), vec![(60, 0, 0)]);
+    // Muted by a script: told so, and Bea gets nothing.
+    core.set_voice_muted(ana, true);
+    core.on_datagram(addr(1), &frame(61, vec![bea]), 4000);
+    let out = core.take_out();
+    assert!(!out.iter().any(|(a, b)| *a == addr(2) && matches!(Msg::decode(b), Some(Msg::VoiceFrom { .. }))));
+    let muted: Vec<_> = out.iter().filter_map(|(_, b)| match Msg::decode(b) {
+        Some(Msg::VoiceAck { flags, .. }) => Some(flags),
+        _ => None,
+    }).collect();
+    assert_eq!(muted, vec![vimp_proto::VA_MUTED]);
+}

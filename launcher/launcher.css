@@ -173,6 +173,16 @@ main.only-host .list, main.only-host .detail { display: none; }
 .host-form input[type=number]::-webkit-inner-spin-button { display: none; }
 .row .field.bad { border-color: var(--danger); }
 .settings .hint.err { color: var(--danger); }
+/* Microphone and speakers: a level meter of slanted segments, and the test buttons. */
+.settings .meter { display: flex; gap: 3px; height: 18px; align-items: stretch; }
+.settings .meter i { flex: 1; background: rgba(255, 255, 255, .1); transform: skewX(-12deg); transition: background .06s; }
+.settings .meter i.ok { background: var(--ok); }
+.settings .meter i.warn { background: var(--warn); }
+.settings .meter i.bad { background: var(--danger); }
+.settings .btn2.on { border-color: var(--flamingo); color: var(--flamingo); }
+.settings label.check { display: inline-flex; align-items: center; gap: 6px; color: var(--mist); cursor: pointer; }
+.settings label.check input { accent-color: var(--flamingo); }
+.settings .row .note { color: var(--mist-2); font-size: 12px; }
 .seg { display: flex; height: 34px; border: 1px solid var(--line); width: max-content; }
 .seg span { padding: 0 16px; display: flex; align-items: center; font-family: var(--display); font-weight: 700; font-size: 14px; letter-spacing: .1em; text-transform: uppercase; color: var(--mist); cursor: pointer; }
 .seg span + span { border-left: 1px solid var(--line); }

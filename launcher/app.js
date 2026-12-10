@@ -16,6 +16,9 @@
 //                    { cmd: 'profile', name, remove } | { cmd: 'browse', what: 'larp'|'game'|'resources' }
 //   state.host: the Host server screen's server.cfg; state.hosting: the server this window runs (or null)
 //   host -> window:  window.vimp.picked({ what, path })   the file picked after 'browse'
+//   Microphone and speakers (Settings): { cmd: 'audio_devices' } -> window.vimp.audio({ inputs, outputs: [{ id, name, default }] })
+//                    { cmd: 'mic_test', on, input, output, monitor, gain } -> window.vimp.level(0..1) 25 times a second (-1: failed)
+//                    { cmd: 'sound_test', output }   a two-note chime on those speakers
 (() => {
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -137,9 +140,44 @@
       <h2>Game</h2>${text('larp', 'larp folder', 'The folder with bin\\larp.exe.', true)}${text('game', 'Game', 'game_scarlett_master.exe. Empty: the one larp knows (game-dir.txt).', true)}
       <h2>Graphics and controls</h2>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}
       ${pick('fg', 'Frame generation', 'Needs DLSS or FSR.')}${pick('controls', 'Controls')}
-      <h2>In game</h2>${v.ingame ? '<div class="hint">Also in the game: F2. Saving here changes a running game within a second.</div>' + GAME.map((r) => gamePick(v.ingame, r)).join('') : '<div class="hint">Pick the larp folder first: these live in its mods\\vimp.ini.</div>'}
+      <h2>In game</h2>${v.ingame ? '<div class="hint">Also in the game: F2. Saving here changes a running game within a second.</div>' + GAME.map((r) => gamePick(v.ingame, r)).join('') + audioRows(v.ingame) : '<div class="hint">Pick the larp folder first: these live in its mods\\vimp.ini.</div>'}
       <div class="save"><div class="connect" id="s-save"><span>Save</span></div></div>`;
   }
+  // ---- microphone and speakers ----
+  // Device ids are Windows' (the game's vimp.ini keeps the same ones); '' follows Windows' default.
+  const devPick = (g, k, label, list, hint) => {
+    const cur = g[k] ?? '';
+    const def = (list || []).find((d) => d.default);
+    const opts = [['', def ? `Windows default: ${def.name}` : 'Windows default'], ...(list || []).map((d) => [d.id, d.name])];
+    if (cur && !opts.some(([id]) => id === cur)) opts.push([cur, list ? 'Not connected' : 'Saved device']);
+    return `<div class="row"><label for="g-${k}">${label}</label>
+      <select id="g-${k}" data-game data-dev>${opts.map(([id, l]) => `<option value="${esc(id)}" ${cur === id ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
+      ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+  };
+  const audioRows = (g) => {
+    const a = st.audio || {};
+    return `<h2>Microphone and speakers</h2>
+      ${devPick(g, 'voice_input_device', 'Microphone', a.inputs, 'Where your voice comes from.')}
+      ${devPick(g, 'voice_output_device', 'Speakers or headphones', a.outputs, 'Where the others\' voices play.')}
+      <div class="row"><label>Microphone test</label>
+        <div class="meter" id="a-meter">${'<i></i>'.repeat(30)}</div>
+        <div class="btn2 ${st.micOn ? 'on' : ''}" id="a-mic">${st.micOn ? 'Stop' : 'Test'}</div>
+        <div class="hint"><label class="check"><input type="checkbox" id="a-monitor" ${st.monitor ? 'checked' : ''}> Hear yourself (use headphones)</label> · Speak: the bar should move. Saved or not, this tests the device picked above.</div></div>
+      <div class="row"><label>Speakers test</label><span class="note">Two short notes on the speakers picked above.</span><div class="btn2" id="a-play">Play</div></div>`;
+  };
+  const micTest = (on) => {
+    st.micOn = on;
+    const v = (id) => ($(id) || {}).value || '';
+    send(on ? { cmd: 'mic_test', on: true, input: v('#g-voice_input_device'), output: v('#g-voice_output_device'), monitor: !!st.monitor, gain: v('#g-mic_gain') || '1' } : { cmd: 'mic_test', on: false });
+    const b = $('#a-mic'); if (b) { b.textContent = on ? 'Stop' : 'Test'; b.classList.toggle('on', on); }
+    if (!on) drawLevel(0);
+  };
+  const drawLevel = (x) => {
+    const bars = document.querySelectorAll('#a-meter i');
+    const lit = Math.round(Math.max(0, x) * bars.length);
+    bars.forEach((b, i) => { b.className = i < lit ? (i / bars.length < 0.65 ? 'ok' : i / bars.length < 0.85 ? 'warn' : 'bad') : ''; });
+  };
+
   const saveSettings = () => {
     const m = { cmd: 'settings' };
     ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
@@ -292,6 +330,8 @@
     const m = document.querySelector('main');
     m.classList.toggle('only-settings', set); m.classList.toggle('only-host', host);
     $('#settings').hidden = !set; $('#hostpage').hidden = !host;
+    if (!set && st.micOn) micTest(false);
+    if (set) send({ cmd: 'audio_devices' });
     if (set) drawSettings(); else if (host) openHost();
     else { $('#title').textContent = document.querySelector(`#nav a[data-view="${view}"]`).textContent; drawList(); }
   }
@@ -383,6 +423,8 @@
       if (t.closest('[data-browse="res"]')) return send({ cmd: 'browse', what: 'resources' });
     }
     if (t.closest('#s-save')) return saveSettings();
+    if (t.closest('#a-mic')) return micTest(!st.micOn);
+    if (t.closest('#a-play')) return send({ cmd: 'sound_test', output: ($('#g-voice_output_device') || {}).value || '' });
     const br = t.closest('[data-browse]'); if (br) return send({ cmd: 'browse', what: br.dataset.browse });
     const pr = t.closest('[data-profile]');
     if (pr) { send({ cmd: 'profile', name: pr.dataset.profile, remove: !!t.closest('[data-remove]') }); $('#profiles').hidden = true; return; }
@@ -409,6 +451,11 @@
     if (e.button === 0 && e.detail === 1 && e.target.closest('.titlebar') && !e.target.closest('nav, .profile, .win')) send({ cmd: 'win', what: 'drag' });
   });
   $('#search').addEventListener('input', (e) => { st.q = e.target.value; drawList(); });
+  // Another microphone or speakers, hearing yourself or the gain: the running test follows.
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'a-monitor') st.monitor = e.target.checked;
+    if (st.micOn && (e.target.id === 'a-monitor' || e.target.matches('[data-dev]') || e.target.id === 'g-mic_gain')) micTest(true);
+  });
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); return; }
     if (e.target.id === 'direct') { if (e.key === 'Enter') direct(); return; }
@@ -450,6 +497,20 @@
         drawHostStatus();
       } else if (st.view !== 'settings') drawList();
     },
+    audio(a) {
+      st.audio = a;
+      if (st.view !== 'settings' || !(st.info.settings || {}).ingame) return;
+      // Fill the two lists in place: the rest of the form may hold changes not saved yet.
+      const g = { ...st.info.settings.ingame };
+      ['voice_input_device', 'voice_output_device'].forEach((k) => { const el = $(`#g-${k}`); if (el) g[k] = el.value; });
+      const tmp = document.createElement('div');
+      tmp.innerHTML = audioRows(g);
+      ['voice_input_device', 'voice_output_device'].forEach((k) => { const el = $(`#g-${k}`), nu = tmp.querySelector(`#g-${k}`); if (el && nu) el.replaceWith(nu); });
+    },
+    level(x) {
+      if (x < 0) { st.micOn = false; const b = $('#a-mic'); if (b) { b.textContent = 'Test'; b.classList.remove('on'); } return drawLevel(0); }
+      drawLevel(x);
+    },
     picked(p) {
       if (p.what === 'resources') { const i = $('#h-res'); if (i) { i.value = p.path; st.hf.resources = p.path; } return; }
       const i = $(`#s-${p.what}`); if (i) i.value = p.path;
@@ -466,7 +527,10 @@
   if (webview) { webview.addEventListener('message', (e) => { const m = e.data; if (m && window.vimp[m.fn]) window.vimp[m.fn](m.arg); }); send({ cmd: 'ready' }); }
   else {
     // Sample data.
-    window.vimp.state({ profile: 'Alex', game: 'larp 1.3.0 · GTA VI 1.0.2.1', client: 'vimp.asi 0.1 installed', vicehook: '0.3.2',
+    window.vimp.audio({ inputs: [{ id: 'mic-1', name: 'Headset Microphone (Arctis 7 Chat)', default: true }, { id: 'mic-2', name: 'Microphone (Realtek(R) Audio)' }],
+      outputs: [{ id: 'spk-1', name: 'Speakers (Realtek(R) Audio)', default: true }, { id: 'spk-2', name: 'Headphones (Arctis 7 Game)' }] });
+    window.vimp.state({ profile: 'Alex', settings: { name: 'Alex', ingame: { debug: '0', tags: '1', tag_range: '150', players_list: '1', notices: '1', chat: '1', ui_scale: '1', voice: '1', voice_mode: 'ptt', voice_volume: '1', mic_gain: '1', voice_input_device: 'mic-2', voice_output_device: '' } },
+      game: 'larp 1.3.0 · GTA VI 1.0.2.1', client: 'vimp.asi 0.1 installed', vicehook: '0.3.2',
       host: { name: "Alex's server", port: 7788, lan: false, max: 32, password: '', spawn: '-2283.9,-5936.5,2.9,0', defaultSpawn: '-2283.9,-5936.5,2.9,0', resources: '',
         ensure: ['chat', 'hello'], convars: [['game_mode', 'freeroam']], path: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\server.cfg', saved: true,
         resdir: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\resources', available: ['chat', 'hello', 'pma-voice', 'spawnmanager'],
