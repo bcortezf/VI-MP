@@ -6,9 +6,13 @@
 //                    window.vimp.server({ id, ...fields })        one server that changed (ping, players)
 //                    window.vimp.notice({ kind: 'ok'|'bad'|'info', text })   a short notice, bottom left
 //   window -> host:  { cmd: 'play', id } | { cmd: 'direct', addr } | { cmd: 'fav', id, on, name }
-//                    { cmd: 'copy', text } | { cmd: 'win', what: 'min'|'max'|'close'|'drag' } | { cmd: 'host' }
+//                    { cmd: 'copy', text } | { cmd: 'win', what: 'min'|'max'|'close'|'drag' }
+//                    { cmd: 'host_save', name, port, lan, max, password, spawn, resources, ensure, convars, start }
+//                    (ensure: one resource a line; convars: one key=value a line) | { cmd: 'host_stop' }
+//                    { cmd: 'play', id, password }: password only for a locked server
 //                    { cmd: 'refresh' } | { cmd: 'ready' } | { cmd: 'settings', name, larp, game, resolution, ... }
-//                    { cmd: 'profile', name, remove } | { cmd: 'browse', what: 'larp'|'game' }
+//                    { cmd: 'profile', name, remove } | { cmd: 'browse', what: 'larp'|'game'|'resources' }
+//   state.host: the Host server screen's server.cfg; state.hosting: the server this window runs (or null)
 //   host -> window:  window.vimp.picked({ what, path })   the file picked after 'browse'
 (() => {
   const $ = (s) => document.querySelector(s);
@@ -80,6 +84,7 @@
         ${who.length ? `<div><h3>Playing now</h3><div class="who">${who.slice(0, 5).map((p) => `<div>${esc(p.name)} <span>${p.ping} ms</span></div>`).join('')}${s.players > 5 ? `<div>and ${s.players - 5} more</div>` : ''}</div></div>` : ''}
       </div>
       <div class="enter">
+        ${s.locked && can ? '<label class="field pw"><input id="join-pw" type="password" placeholder="Server password" spellcheck="false"></label>' : ''}
         <div class="connect ${can ? '' : 'no'}" id="connect"><span>${!alive(s) ? 'No answer' : can ? 'Connect' : 'Full'}</span><small>${can ? 'ENTER' : ''}</small></div>
         <div class="btn2" id="copy">Copy IP</div>
       </div>`;
@@ -114,6 +119,135 @@
     send(m);
   };
 
+
+  // ---- host server ----
+  // The form lives in st.hf while the screen is open: the state that comes every few seconds only
+  // updates the status column, not what is being typed.
+  const fmtUp = (s) => (s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
+  function openHost() {
+    const h = st.info.host || {};
+    const sp = String(h.spawn || h.defaultSpawn || '').split(',').map((x) => x.trim());
+    st.hf = { ...h, spawnParts: [0, 1, 2, 3].map((i) => sp[i] ?? (i === 3 ? '0' : '')), ensure: [...(h.ensure || [])], convars: (h.convars || []).map((c) => [...c]), errors: {} };
+    drawHost();
+  }
+  function drawHost() {
+    const f = st.hf;
+    const err = (k) => (f.errors[k] ? `<div class="hint err">${esc(f.errors[k])}</div>` : '');
+    const bad = (k) => (f.errors[k] ? 'bad' : '');
+    const running = st.info.hosting && st.info.hosting.running;
+    $('#host-form').innerHTML = `<h1>Host server</h1>
+      <p class="lead">Runs <b>vimp-server</b> on this PC with these settings. They are saved as a FiveM-style <b>server.cfg</b>, so the same file works from the command line.</p>
+      <h2>Server</h2>
+      <div class="row"><label for="h-name">Name</label><label class="field ${bad('name')}"><input id="h-name" value="${esc(f.name)}" maxlength="64" spellcheck="false"></label><span></span>
+        ${err('name') || '<div class="hint">sv_hostname. What the server list shows.</div>'}</div>
+      <div class="row"><label for="h-password">Password</label><label class="field ${bad('password')}"><input id="h-password" type="password" value="${esc(f.password)}" maxlength="64" placeholder="None: anyone can join" spellcheck="false"></label><div class="btn2" id="h-showpw">Show</div>
+        ${err('password') || '<div class="hint">sv_password. Players type it when they connect; the list shows the server as locked.</div>'}</div>
+      <h2>Network</h2>
+      <div class="row"><label for="h-port">Port</label><label class="field ${bad('port')}" style="width:140px"><input id="h-port" type="number" min="1" max="65535" value="${esc(f.port)}"></label><span></span>
+        ${err('port') || '<div class="hint">UDP for players and the same TCP port for info.json. Default 7788.</div>'}</div>
+      <div class="row"><label>Who can join</label><div class="seg" id="h-lan"><span data-lan="0" class="${f.lan ? '' : 'on'}">This PC</span><span data-lan="1" class="${f.lan ? 'on' : ''}">Network and internet</span></div><span></span>
+        <div class="hint">${f.lan ? 'Listens on 0.0.0.0. Windows asks once to let it through the firewall; for the internet, forward the UDP and TCP port on your router.' : 'Listens on 127.0.0.1: only this PC sees it, and no firewall prompt.'}</div></div>
+      <h2>Players</h2>
+      <div class="row"><label for="h-max">Max players</label><label class="field ${bad('max')}" style="width:140px"><input id="h-max" type="number" min="1" max="255" value="${esc(f.max)}"></label><span></span>
+        ${err('max') || '<div class="hint">sv_maxclients, 1 to 255.</div>'}</div>
+      <div class="row"><label>Spawn</label><div class="xyz">${['X', 'Y', 'Z', 'Heading'].map((l, i) => `<label class="field ${bad('spawn')}"><em>${l}</em><input id="h-sp${i}" value="${esc(f.spawnParts[i])}" spellcheck="false"></label>`).join('')}</div><div class="btn2" id="h-spreset">Default</div>
+        ${err('spawn') || '<div class="hint">Where freeroam players start (vimp_spawn). Default: the beach in Vice City.</div>'}</div>
+      <h2>Resources</h2>
+      <div class="row"><label for="h-res">Folder</label><label class="field ${bad('resources')}"><input id="h-res" value="${esc(f.resources)}" placeholder="${esc(f.resdir ? `Default: ${f.resdir}` : '')}" spellcheck="false"></label><div class="btn2" data-browse="res">Browse</div>
+        ${err('resources') || `<div class="hint">A folder per resource, with its fxmanifest.lua; [category] folders work. Empty: the resources folder beside server.cfg.</div>`}</div>
+      <div class="row" style="margin-bottom:0"><label>Start, in order</label><span></span><span></span></div>
+      <div class="ensure" id="h-ensure"></div>
+      <div class="avail" id="h-avail"></div>
+      ${err('ensure')}
+      <h2>Convars</h2>
+      <div class="convars" id="h-convars"></div>
+      ${err('convars')}
+      <div class="host-actions">
+        <div class="btn2" id="h-back">Back</div><div class="btn2" id="h-save">Save</div>
+        <span class="path" title="${esc(f.path || '')}">${esc(f.path || '')}</span>
+        <div class="connect" id="h-start"><span>${running ? 'Save & restart' : 'Save & start'}</span></div>
+      </div>`;
+    drawEnsure(); drawConvars(); drawHostStatus();
+  }
+  function drawEnsure() {
+    const f = st.hf;
+    const avail = f.available || [];
+    $('#h-ensure').innerHTML = f.ensure.length
+      ? f.ensure.map((r, i) => `<div class="res" data-i="${i}"><span><b>${esc(r)}</b>${avail.includes(r) ? '' : '<span class="missing">not in the folder</span>'}</span>
+          <i data-mv="-1" title="Earlier">▲</i><i data-mv="1" title="Later">▼</i><i class="x" data-rm title="Do not start">✕</i></div>`).join('')
+      : '<div class="none">None: players get plain freeroam. Add resources from the folder below.</div>';
+    const rest = avail.filter((r) => !f.ensure.includes(r));
+    $('#h-avail').innerHTML = `<small>${avail.length ? 'In the folder:' : 'Nothing in the folder yet.'}</small>${rest.map((r) => `<span data-add="${esc(r)}">${esc(r)}</span>`).join('')}
+      <label class="field"><input id="h-addres" placeholder="Add by name, then Enter" spellcheck="false"></label>`;
+  }
+  function syncConvars() {
+    document.querySelectorAll('#h-convars .cv').forEach((row, i) => { st.hf.convars[i] = [row.querySelector('.k').value, row.querySelector('.v').value]; });
+  }
+  function drawConvars() {
+    $('#h-convars').innerHTML = st.hf.convars.map(([k, v]) => `<div class="cv"><label class="field"><input class="k" value="${esc(k)}" placeholder="key" spellcheck="false"></label>
+      <label class="field"><input class="v" value="${esc(v)}" placeholder="value" spellcheck="false"></label><i data-cvrm title="Remove">✕</i></div>`).join('')
+      + '<div class="btn2" id="h-addcv">+ Add convar</div><div class="hint" style="margin-top:8px;color:var(--mist-2);font-size:12px">set key "value". Scripts read them with GetConvar.</div>';
+  }
+  function drawHostStatus() {
+    if (st.view !== 'host') return;
+    const h = st.info.hosting;
+    const run = h && h.running;
+    const srv = run && st.servers.find((s) => s.local && String(s.addr).endsWith(`:${h.port}`));
+    const state = run ? ['on', 'Running'] : h && h.exit ? ['bad', 'Stopped'] : ['', 'Stopped'];
+    $('#host-status').innerHTML = `
+      <div class="head"><small>Your server</small><div class="state ${state[0]}"><i></i>${state[1]}</div>
+        <span class="who">${run ? `<b>${esc(h.name)}</b> · ${esc(h.addr)}` : h && h.exit ? `${esc(h.name)} ${esc(h.exit)}.` : 'Not running.'}</span></div>
+      <div class="stripe"><i></i><i></i><i></i></div>
+      ${run ? `<div class="stats" style="margin-top:18px"><div><small>Players</small><b>${srv && srv.ping != null ? `${srv.players}<em>/${srv.slots}</em>` : '–'}</b></div>
+        <div><small>Port</small><b>${esc(h.port)}</b></div><div><small>Uptime</small><b>${fmtUp(h.uptime || 0)}</b></div></div>` : ''}
+      <div class="body">
+        ${run ? '' : '<p>Save &amp; start runs it with the settings on the left. It shows in the server list under My server, and stops when you close VI:MP.</p>'}
+        ${h && h.log && h.log.length ? `<h3>Server log</h3><div class="log">${h.log.map((l) => `<span>${esc(l)}</span>`).join('')}</div>` : ''}
+      </div>
+      <div class="enter">${run ? `<div class="btn2" id="h-play">Play on it</div><div class="btn2 stop" id="h-stop">Stop</div>` : ''}</div>`;
+    const lg = document.querySelector('#host-status .log'); if (lg) lg.scrollTop = lg.scrollHeight;
+  }
+  // Reads the form into st.hf, checks it here (the host checks again), and marks what is wrong.
+  function readHost() {
+    const f = st.hf;
+    syncConvars();
+    f.name = $('#h-name').value; f.password = $('#h-password').value; f.port = $('#h-port').value; f.max = $('#h-max').value;
+    f.resources = $('#h-res').value; f.spawnParts = [0, 1, 2, 3].map((i) => $(`#h-sp${i}`).value.trim());
+    const e = {};
+    if (!f.name.trim()) e.name = 'It needs a name.';
+    const port = Number(f.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) e.port = 'A port is a whole number from 1 to 65535.';
+    const max = Number(f.max);
+    if (!Number.isInteger(max) || max < 1 || max > 255) e.max = 'From 1 to 255 players.';
+    if (f.spawnParts.slice(0, 3).some((v) => v === '' || !Number.isFinite(Number(v))) || (f.spawnParts[3] !== '' && !Number.isFinite(Number(f.spawnParts[3])))) e.spawn = 'X, Y and Z must be numbers (heading too, or empty).';
+    const word = /^[A-Za-z0-9_.:-]+$/;
+    const cv = f.convars.filter(([k, v]) => k.trim() || v.trim());
+    const badk = cv.find(([k]) => !word.test(k.trim()));
+    if (badk) e.convars = `"${badk[0]}" is not a convar name: letters, digits and - _ . : only.`;
+    f.errors = e;
+    return Object.keys(e).length === 0;
+  }
+  function saveHost(start) {
+    if (!readHost()) { drawHost(); return; }
+    const f = st.hf;
+    const sp = f.spawnParts[3] === '' ? f.spawnParts.slice(0, 3) : f.spawnParts;
+    send({ cmd: 'host_save', name: f.name.trim(), port: String(Number(f.port)), lan: !!f.lan, max: String(Number(f.max)), password: f.password,
+      spawn: sp.join(','), resources: f.resources.trim(), ensure: f.ensure.join('\n'),
+      convars: f.convars.filter(([k, v]) => k.trim() || v.trim()).map(([k, v]) => `${k.trim()}=${v}`).join('\n'), start: !!start });
+    drawHost();
+  }
+  function showView(view) {
+    st.view = view;
+    const navView = view === 'host' ? 'mine' : view;
+    document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.view === navView));
+    const set = view === 'settings', host = view === 'host';
+    const m = document.querySelector('main');
+    m.classList.toggle('only-settings', set); m.classList.toggle('only-host', host);
+    $('#settings').hidden = !set; $('#hostpage').hidden = !host;
+    if (set) drawSettings(); else if (host) openHost();
+    else { $('#title').textContent = document.querySelector(`#nav a[data-view="${view}"]`).textContent; drawList(); }
+  }
+
   // ---- profiles ----
   function drawProfiles() {
     const cur = st.info.profile;
@@ -132,7 +266,13 @@
       <span class="end">Fan project, not affiliated with Rockstar Games or Take-Two</span>`;
   }
 
-  const connect = () => { const s = st.servers.find((x) => x.id === st.sel); if (s && alive(s) && s.players < s.slots) send({ cmd: 'play', id: s.id }); };
+  const connect = () => {
+    const s = st.servers.find((x) => x.id === st.sel);
+    if (!s || !alive(s) || s.players >= s.slots) return;
+    const pw = s.locked ? ($('#join-pw') || {}).value || '' : '';
+    if (s.locked && !pw) { $('#join-pw').focus(); return window.vimp.notice({ kind: 'info', text: `${s.name} needs a password.` }); }
+    send(s.locked ? { cmd: 'play', id: s.id, password: pw } : { cmd: 'play', id: s.id });
+  };
   const direct = () => { const a = $('#direct').value.trim(); if (a) send({ cmd: 'direct', addr: a }); };
 
   document.addEventListener('click', (e) => {
@@ -144,14 +284,29 @@
     if (tr) { st.sel = tr.dataset.id; drawList(); return; }
     if (t.closest('[data-f]')) { st.filter = t.closest('[data-f]').dataset.f; drawList(); return; }
     const nav = t.closest('#nav a');
-    if (nav) {
-      st.view = nav.dataset.view;
-      document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a === nav));
-      $('#title').textContent = nav.textContent;
-      const set = st.view === 'settings';
-      document.querySelector('main').classList.toggle('only-settings', set); $('#settings').hidden = !set;
-      if (set) drawSettings(); else drawList();
-      return;
+    if (nav) return showView(nav.dataset.view);
+    if (st.view === 'host') {
+      const f = st.hf;
+      if (t.closest('#h-back')) return showView('all');
+      if (t.closest('#h-save')) return saveHost(false);
+      if (t.closest('#h-start')) return saveHost(true);
+      if (t.closest('#h-stop')) return send({ cmd: 'host_stop' });
+      if (t.closest('#h-play')) { const h = st.info.hosting; return send({ cmd: 'play', id: `127.0.0.1:${h.port}`, password: f.password || '' }); }
+      if (t.closest('#h-showpw')) { const i = $('#h-password'); i.type = i.type === 'password' ? 'text' : 'password'; t.closest('#h-showpw').textContent = i.type === 'password' ? 'Show' : 'Hide'; return; }
+      if (t.closest('#h-spreset')) { (f.defaultSpawn || '').split(',').forEach((v, i) => { $(`#h-sp${i}`).value = v.trim(); }); return; }
+      const lan = t.closest('[data-lan]'); if (lan) { readHost(); f.errors = {}; f.lan = lan.dataset.lan === '1'; return drawHost(); }
+      const add = t.closest('[data-add]'); if (add) { f.ensure.push(add.dataset.add); return drawEnsure(); }
+      const res = t.closest('#h-ensure .res');
+      if (res) {
+        const i = Number(res.dataset.i);
+        if (t.closest('[data-rm]')) { f.ensure.splice(i, 1); return drawEnsure(); }
+        const mv = t.closest('[data-mv]');
+        if (mv) { const j = i + Number(mv.dataset.mv); if (j >= 0 && j < f.ensure.length) [f.ensure[i], f.ensure[j]] = [f.ensure[j], f.ensure[i]]; return drawEnsure(); }
+        return;
+      }
+      if (t.closest('#h-addcv')) { syncConvars(); f.convars.push(['', '']); drawConvars(); const k = document.querySelectorAll('#h-convars .k'); k[k.length - 1].focus(); return; }
+      if (t.closest('[data-cvrm]')) { syncConvars(); f.convars.splice([...document.querySelectorAll('#h-convars .cv')].indexOf(t.closest('.cv')), 1); return drawConvars(); }
+      if (t.closest('[data-browse="res"]')) return send({ cmd: 'browse', what: 'resources' });
     }
     if (t.closest('#s-save')) return saveSettings();
     const br = t.closest('[data-browse]'); if (br) return send({ cmd: 'browse', what: br.dataset.browse });
@@ -163,7 +318,7 @@
     if (t.closest('#connect')) return connect();
     if (t.closest('#copy')) { const s = st.servers.find((x) => x.id === st.sel); if (s) send({ cmd: 'copy', text: s.addr }); return; }
     if (t.closest('#btn-direct')) return direct();
-    if (t.closest('#btn-host')) return send({ cmd: 'host' });
+    if (t.closest('#btn-host')) return showView('host');
     const w = t.closest('[data-win]'); if (w) send({ cmd: 'win', what: w.dataset.win });
   });
   document.addEventListener('dblclick', (e) => {
@@ -183,7 +338,13 @@
       if (e.key === 'Escape') $('#profiles').hidden = true;
       return;
     }
-    if (st.view === 'settings') return;
+    if (e.target.id === 'h-addres' && e.key === 'Enter') {
+      const n = e.target.value.trim();
+      if (n && !st.hf.ensure.includes(n)) { st.hf.ensure.push(n); drawEnsure(); $('#h-addres').focus(); }
+      return;
+    }
+    if (e.target.id === 'join-pw') { if (e.key === 'Enter') connect(); return; }
+    if (st.view === 'settings' || st.view === 'host') return;
     if (e.key === 'Enter') return connect();
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const v = visible(); const i = v.findIndex((s) => s.id === st.sel);
@@ -193,8 +354,23 @@
   });
 
   window.vimp = {
-    state(e) { st.info = e; st.servers = e.servers || []; drawFooter(); drawList(); },
-    picked(p) { const i = $(`#s-${p.what}`); if (i) i.value = p.path; },
+    state(e) {
+      st.info = e; st.servers = e.servers || [];
+      drawFooter();
+      $('#btn-host').classList.toggle('on', !!(e.hosting && e.hosting.running));
+      if (st.view === 'host' && st.hf) {
+        // What the folder holds may have changed (saved, or resources added by hand).
+        const h = e.host || {};
+        if (($('#h-res') || {}).value === (h.resources || '')) { st.hf.available = h.available || []; st.hf.resdir = h.resdir; drawEnsure(); }
+        st.hf.path = h.path;
+        const btn = document.querySelector('#h-start span'); if (btn) btn.textContent = e.hosting && e.hosting.running ? 'Save & restart' : 'Save & start';
+        drawHostStatus();
+      } else if (st.view !== 'settings') drawList();
+    },
+    picked(p) {
+      if (p.what === 'resources') { const i = $('#h-res'); if (i) { i.value = p.path; st.hf.resources = p.path; } return; }
+      const i = $(`#s-${p.what}`); if (i) i.value = p.path;
+    },
     notice(n) {
       const el = document.createElement('div');
       el.className = `toast ${n.kind || 'info'}`; el.textContent = n.text;
@@ -207,7 +383,11 @@
   if (webview) { webview.addEventListener('message', (e) => { const m = e.data; if (m && window.vimp[m.fn]) window.vimp[m.fn](m.arg); }); send({ cmd: 'ready' }); }
   else {
     // Sample data.
-    window.vimp.state({ profile: 'Alex', game: 'larp 1.3.0 · GTA VI 1.0.2.1', client: 'vimp.asi 0.1 installed', vicehook: '0.3.2', servers: [
+    window.vimp.state({ profile: 'Alex', game: 'larp 1.3.0 · GTA VI 1.0.2.1', client: 'vimp.asi 0.1 installed', vicehook: '0.3.2',
+      host: { name: "Alex's server", port: 7788, lan: false, max: 32, password: '', spawn: '-2283.9,-5936.5,2.9,0', defaultSpawn: '-2283.9,-5936.5,2.9,0', resources: '',
+        ensure: ['chat', 'hello'], convars: [['game_mode', 'freeroam']], path: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\server.cfg', saved: true,
+        resdir: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\resources', available: ['chat', 'hello', 'pma-voice', 'spawnmanager'] },
+      hosting: null, servers: [
       { id: 'home', name: 'Home', addr: '192.168.1.10:7788', sub: '192.168.1.10:7788 · local network', mode: 'free', players: 3, slots: 32, ping: 2, fav: true, recent: true },
       { id: 'leonida', name: 'Leonida Roleplay', addr: '203.0.113.7:7788', sub: 'pma-voice · economy · jobs', mode: 'rp', language: 'English', players: 48, slots: 64, ping: 38, fav: true, recent: true,
         description: 'Roleplay across all of Leonida. Proximity voice, radio and phone. Bring your character or make one when you arrive.',

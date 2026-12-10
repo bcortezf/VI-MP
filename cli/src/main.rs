@@ -9,6 +9,7 @@
 //!
 //! Settings are in config.ini (`vimp config` says where). Std only.
 
+mod hostcfg;
 mod ini;
 #[cfg(windows)]
 mod window;
@@ -34,7 +35,8 @@ vimp: VI:MP for larp (GTA VI multiplayer)
   vimp remove  [--larp DIR]              take them out
   vimp status  [--larp DIR] [--json]     is VI:MP installed there, and up to date?
   vimp play [server] [options]           install, then start the game connected
-  vimp host [--lan] [--port 7788] [--name N] [--spawn x,y,z[,h]] [--max 32]   run vimp-server here
+  vimp host [--lan] [--port 7788] [--name N] [--spawn x,y,z[,h]] [--max 32] [--password P] [--cfg FILE]
+                                         run vimp-server here (--cfg: a server.cfg, e.g. the window's Host server one)
   vimp bots [vimp-bot options]           run vimp-bot here (test players)
   vimp config [key [value]]              show or change config.ini ([vimp] section)
 
@@ -42,6 +44,7 @@ play options:
   server               a saved name, host or host:port (default: config server, else 127.0.0.1:7788)
   --larp DIR           larp folder (with bin\\larp.exe)          --game EXE   game_scarlett_master.exe
   --name NAME          your name over your head (default: config name, else this PC's name)
+  --password P         the server's password, for a locked server
   --freeroam | --story freeroam (default): the client turns the story off and starts you where the
                        server says; story: your save as it is
   --resolution WxH     e.g. 2560x1440 or 4k      --fps N        frame rate cap
@@ -85,6 +88,11 @@ fn config_path() -> PathBuf {
         Some(a) => PathBuf::from(a).join("ViMP").join("config.ini"),
         None => beside,
     }
+}
+
+/// The server the window hosts: server.cfg (and its resources folder) in a `server` folder beside config.ini.
+fn host_cfg_path() -> PathBuf {
+    config_path().parent().map(Path::to_path_buf).unwrap_or_else(exe_dir).join("server").join("server.cfg")
 }
 
 struct Ctx {
@@ -542,6 +550,9 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
             None => return fail(format!("--vimp {kv}: key=value")),
         }
     }
+    if let Some(p) = a.opt("--password") {
+        vimp.push(("VIMP_PASSWORD".into(), p));
+    }
     let extra = a.rest_after_dashes();
     let server = server_address(ctx, a.next());
     a.done();
@@ -621,7 +632,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     );
     if dry {
         for (k, v) in &env {
-            println!("  {k}={v}");
+            println!("  {k}={}", if k == "VIMP_PASSWORD" && !v.is_empty() { "***" } else { v });
         }
         println!("cmd.exe {line}");
         return ExitCode::SUCCESS;
@@ -753,9 +764,17 @@ fn run_beside(exe: &str, args: &[String]) -> ExitCode {
 
 fn cmd_host(a: &mut Args) -> ExitCode {
     let lan = a.flag("--lan");
-    let port = a.opt("--port").unwrap_or_else(|| DEFAULT_PORT.to_string());
-    let mut args = vec!["--bind".to_string(), a.opt("--bind").unwrap_or_else(|| format!("{}:{port}", if lan { "0.0.0.0" } else { "127.0.0.1" }))];
-    for k in ["--name", "--spawn", "--max", "--range"] {
+    let port = a.opt("--port");
+    let bind = a.opt("--bind");
+    let has_cfg = a.0.iter().any(|x| x == "--cfg" || x.starts_with("--cfg="));
+    let mut args = Vec::new();
+    // With a server.cfg its endpoint_add_udp says where, unless asked here.
+    if !has_cfg || lan || port.is_some() || bind.is_some() {
+        let port = port.unwrap_or_else(|| DEFAULT_PORT.to_string());
+        args.push("--bind".to_string());
+        args.push(bind.unwrap_or_else(|| format!("{}:{port}", if lan { "0.0.0.0" } else { "127.0.0.1" })));
+    }
+    for k in ["--name", "--spawn", "--max", "--range", "--password", "--cfg", "--resources"] {
         if let Some(v) = a.opt(k) {
             args.push(k.into());
             args.push(v);

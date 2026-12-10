@@ -71,14 +71,17 @@ control (arrows, Enter, Ctrl K). It does nothing on its own: it talks to the pro
   `id, name, addr, sub, mode, language, players, slots, ping (null: no answer), fav, recent, local, locked, photo,
   description, resources[], who[]`.
 - The window sends `{cmd:'play', id}`, `{cmd:'direct', addr}`, `{cmd:'fav', id, on, name}`, `{cmd:'copy', text}`,
-  `{cmd:'win', what}` (`min`, `max`, `close`, `drag`), `{cmd:'host'}`, `{cmd:'refresh'}` and `{cmd:'ready'}`, through
+  `{cmd:'win', what}` (`min`, `max`, `close`, `drag`), `{cmd:'host_save', name, port, lan, max, password, spawn, resources,
+  ensure, convars, start}` (ensure and convars as lines), `{cmd:'host_stop'}`, `{cmd:'refresh'}` and `{cmd:'ready'}`, through
   `window.ipc.postMessage(JSON)` when there is one (wry), else `chrome.webview.postMessage`.
 - Opened in a browser, it uses sample data.
 
 `vimp.exe` with no command shows it (`cli/src/window.rs`: wry and tao, a frameless WebView2 with the page and the fonts
 inside the exe). It lists the saved servers (favorites), the ones on this PC (ports 7700 to 7999 and 17900 to 17999),
 the ones on the local network that answer a broadcast on 7788, and recent ones. Connect runs `vimp play <addr> --name
-<profile>`; "Host here" starts `vimp-server` on this PC until the window closes. `VIMP_UI_DIR=<repo>` serves the page
+<profile>` (with `--password` for a locked server). "Host server" opens a screen that edits a FiveM-style
+`server.cfg` beside config.ini (`server\server.cfg`, resources in `server\resources`) and runs `vimp-server --cfg` with
+it until the window closes; `state.host` is that file, `state.hosting` the running server with the end of its log. `VIMP_UI_DIR=<repo>` serves the page
 from disk while working on it, `VIMP_UI_DEVTOOLS=1` opens the inspector (debug builds), and `VIMP_UI_EVAL=<js>` runs a script once
 after the first list (for tests).
 
