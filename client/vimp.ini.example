@@ -51,6 +51,15 @@ freeroam_kill=F024C932
 freeroam_wanted=0
 freeroam_peds=
 freeroam_cars=
+; players_only=1 (default): none of the game's own people or traffic (each game has its own, so the others
+; never see them); what moves is players. 0: the game's world as it is.
+players_only=1
+; /car [1-4 | 0x<model key>] in the chat: a car in front of you, you at the wheel (car_command=0: off).
+car_command=1
+; A remote player's car that will not load here is made as this model instead (0: none; its driver is hidden).
+car_fallback=0xAB8A9425D879B1C4
+; Metres of the game's own cars cleared where a remote player's car appears (0: off).
+car_clear=4
 ; Text chat (1/0) and the key that opens it (a letter or F1-F24).
 chat=1
 chat_key=T
