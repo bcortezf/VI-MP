@@ -7,9 +7,11 @@
 //                    window.vimp.notice({ kind: 'ok'|'bad'|'info', text })   a short notice, bottom left
 //   window -> host:  { cmd: 'play', id } | { cmd: 'direct', addr } | { cmd: 'fav', id, on, name }
 //                    { cmd: 'copy', text } | { cmd: 'win', what: 'min'|'max'|'close'|'drag' }
-//                    { cmd: 'host_save', name, port, lan, max, password, spawn, resources, ensure, convars, start }
+//                    { cmd: 'host_save', name, port, lan, max, password, spawn, resources, ensure, convars, tickHz, range, start }
 //                    (ensure: one resource a line; convars: one key=value a line) | { cmd: 'host_stop' }
 //                    { cmd: 'play', id, password }: password only for a locked server
+//                    { cmd: 'manual', host, port, name } adds a server by hand | { cmd: 'manual', addr, on: false } removes it
+//                    (state.servers[].manual: the address it was added as, or null)
 //                    { cmd: 'refresh' } | { cmd: 'ready' } | { cmd: 'settings', name, larp, game, resolution, ... }
 //                    { cmd: 'profile', name, remove } | { cmd: 'browse', what: 'larp'|'game'|'resources' }
 //   state.host: the Host server screen's server.cfg; state.hosting: the server this window runs (or null)
@@ -49,7 +51,7 @@
       const full = s.players >= s.slots;
       return `<tr data-id="${esc(s.id)}" class="${s.id === st.sel ? 'sel' : ''} ${alive(s) ? '' : 'offline'}">
         <td><span class="fav ${s.fav ? 'on' : ''}" data-fav>${s.fav ? '★' : '☆'}</span></td>
-        <td class="name"><b>${esc(s.name)}</b>${s.locked ? '<span class="lock">LOCKED</span>' : ''}<small>${esc(s.sub || s.addr)}</small></td>
+        <td class="name"><b>${esc(s.name)}</b>${s.locked ? '<span class="lock">LOCKED</span>' : ''}${s.manual ? '<span class="tag" title="Added by hand">MANUAL</span>' : ''}<small>${esc(s.sub || s.addr)}</small></td>
         <td class="mode ${m[1]}">${esc(m[0])}</td>
         <td><div class="players"><span class="num">${alive(s) ? `${s.players}<em>/${s.slots}</em>` : '–'}</span>
           <div class="slots ${full ? 'full' : ''}"><i style="width:${alive(s) ? Math.round((100 * s.players) / Math.max(1, s.slots)) : 0}%"></i></div></div></td>
@@ -87,6 +89,7 @@
         ${s.locked && can ? '<label class="field pw"><input id="join-pw" type="password" placeholder="Server password" spellcheck="false"></label>' : ''}
         <div class="connect ${can ? '' : 'no'}" id="connect"><span>${!alive(s) ? 'No answer' : can ? 'Connect' : 'Full'}</span><small>${can ? 'ENTER' : ''}</small></div>
         <div class="btn2" id="copy">Copy IP</div>
+        ${s.manual ? '<div class="btn2 rm" id="rm-manual" title="Take it out of the list">Remove</div>' : ''}
       </div>`;
   }
 
@@ -152,7 +155,7 @@
   function openHost() {
     const h = st.info.host || {};
     const sp = String(h.spawn || h.defaultSpawn || '').split(',').map((x) => x.trim());
-    st.hf = { ...h, spawnParts: [0, 1, 2, 3].map((i) => sp[i] ?? (i === 3 ? '0' : '')), ensure: [...(h.ensure || [])], convars: (h.convars || []).map((c) => [...c]), errors: {} };
+    st.hf = { ...h, advOpen: !!st.advOpen, spawnParts: [0, 1, 2, 3].map((i) => sp[i] ?? (i === 3 ? '0' : '')), ensure: [...(h.ensure || [])], convars: (h.convars || []).map((c) => [...c]), errors: {} };
     drawHost();
   }
   function drawHost() {
@@ -187,12 +190,26 @@
       <h2>Convars</h2>
       <div class="convars" id="h-convars"></div>
       ${err('convars')}
+      ${drawAdvanced(f, err, bad)}
       <div class="host-actions">
         <div class="btn2" id="h-back">Back</div><div class="btn2" id="h-save">Save</div>
         <span class="path" title="${esc(f.path || '')}">${esc(f.path || '')}</span>
         <div class="connect" id="h-start"><span>${running ? 'Save & restart' : 'Save & start'}</span></div>
       </div>`;
     drawEnsure(); drawConvars(); drawHostStatus();
+  }
+  // Advanced: the tick rate and the range (vimp_tick_hz, vimp_range), folded unless open or changed.
+  function drawAdvanced(f, err, bad) {
+    const a = f.advanced || { tickHz: [10, 20, 30], range: [50, 300, 1000] };
+    const changed = Number(f.tickHz) !== a.tickHz[1] || Number(f.range) !== a.range[1];
+    const open = f.advOpen || !!(f.errors.tickHz || f.errors.range);
+    return `<h2 class="adv-head ${open ? 'open' : ''}" id="h-adv"><i class="chev">▸</i>Advanced<small>${open ? '' : changed ? `${esc(f.tickHz)} Hz · ${esc(f.range)} m` : 'Defaults'}</small></h2>
+      <div class="adv-body" ${open ? '' : 'hidden'}>
+      <div class="row"><label for="h-hz">Tick rate</label><label class="field ${bad('tickHz')}" style="width:140px"><input id="h-hz" type="number" min="${a.tickHz[0]}" max="${a.tickHz[2]}" value="${esc(f.tickHz)}"><span class="unit">HZ</span></label><span></span>
+        ${err('tickHz') || `<div class="hint">vimp_tick_hz, ${a.tickHz[0]} to ${a.tickHz[2]}; default ${a.tickHz[1]}. How many times a second the server sends everyone where the others are. Players send their own position 20 times a second, so above 20 there is little to gain and more upload; below 20 the others move less smoothly.</div>`}</div>
+      <div class="row"><label for="h-range">Range</label><label class="field ${bad('range')}" style="width:140px"><input id="h-range" type="number" min="${a.range[0]}" max="${a.range[2]}" step="10" value="${esc(f.range)}"><span class="unit">M</span></label><div class="btn2" id="h-advreset">Defaults</div>
+        ${err('range') || `<div class="hint">vimp_range, ${a.range[0]} to ${a.range[2]} metres; default ${a.range[1]}. Players see each other (and their cars) within this distance, and stop past it plus 50 m. Larger: seen from farther, more upload for the server.</div>`}</div>
+      </div>`;
   }
   function drawEnsure() {
     const f = st.hf;
@@ -237,6 +254,7 @@
     const f = st.hf;
     syncConvars();
     f.name = $('#h-name').value; f.password = $('#h-password').value; f.port = $('#h-port').value; f.max = $('#h-max').value;
+    if ($('#h-hz')) { f.tickHz = $('#h-hz').value; f.range = $('#h-range').value; }
     f.resources = $('#h-res').value; f.spawnParts = [0, 1, 2, 3].map((i) => $(`#h-sp${i}`).value.trim());
     const e = {};
     if (!f.name.trim()) e.name = 'It needs a name.';
@@ -245,6 +263,10 @@
     const max = Number(f.max);
     if (!Number.isInteger(max) || max < 1 || max > 255) e.max = 'From 1 to 255 players.';
     if (f.spawnParts.slice(0, 3).some((v) => v === '' || !Number.isFinite(Number(v))) || (f.spawnParts[3] !== '' && !Number.isFinite(Number(f.spawnParts[3])))) e.spawn = 'X, Y and Z must be numbers (heading too, or empty).';
+    const a = f.advanced || { tickHz: [10, 20, 30], range: [50, 300, 1000] };
+    const hz = Number(f.tickHz), range = Number(f.range);
+    if (!Number.isInteger(hz) || hz < a.tickHz[0] || hz > a.tickHz[2]) e.tickHz = `A whole number from ${a.tickHz[0]} to ${a.tickHz[2]}.`;
+    if (!Number.isInteger(range) || range < a.range[0] || range > a.range[2]) e.range = `Whole metres from ${a.range[0]} to ${a.range[2]}.`;
     const word = /^[A-Za-z0-9_.:-]+$/;
     const cv = f.convars.filter(([k, v]) => k.trim() || v.trim());
     const badk = cv.find(([k]) => !word.test(k.trim()));
@@ -258,7 +280,8 @@
     const sp = f.spawnParts[3] === '' ? f.spawnParts.slice(0, 3) : f.spawnParts;
     send({ cmd: 'host_save', name: f.name.trim(), port: String(Number(f.port)), lan: !!f.lan, max: String(Number(f.max)), password: f.password,
       spawn: sp.join(','), resources: f.resources.trim(), ensure: f.ensure.join('\n'),
-      convars: f.convars.filter(([k, v]) => k.trim() || v.trim()).map(([k, v]) => `${k.trim()}=${v}`).join('\n'), start: !!start });
+      convars: f.convars.filter(([k, v]) => k.trim() || v.trim()).map(([k, v]) => `${k.trim()}=${v}`).join('\n'),
+      tickHz: String(Number(f.tickHz)), range: String(Number(f.range)), start: !!start });
     drawHost();
   }
   function showView(view) {
@@ -298,6 +321,30 @@
     if (s.locked && !pw) { $('#join-pw').focus(); return window.vimp.notice({ kind: 'info', text: `${s.name} needs a password.` }); }
     send(s.locked ? { cmd: 'play', id: s.id, password: pw } : { cmd: 'play', id: s.id });
   };
+  // Refresh: the host asks every server again and answers with a new state; the button spins until then
+  // (or 5 s, if no answer comes).
+  const refresh = () => {
+    if (st.refreshing) return;
+    st.refreshing = setTimeout(doneRefresh, 5000);
+    $('#btn-refresh').classList.add('busy'); $('#btn-refresh span').textContent = 'Refreshing';
+    send({ cmd: 'refresh' });
+  };
+  const doneRefresh = () => {
+    clearTimeout(st.refreshing); st.refreshing = null;
+    $('#btn-refresh').classList.remove('busy'); $('#btn-refresh span').textContent = 'Refresh';
+  };
+  const toggleAdd = (on) => {
+    const el = $('#addsrv'); el.hidden = on === undefined ? !el.hidden : !on;
+    if (!el.hidden) $('#add-host').focus();
+  };
+  const addServer = () => {
+    const host = $('#add-host').value.trim();
+    if (!host) { $('#add-host').focus(); return; }
+    send({ cmd: 'manual', host, port: $('#add-port').value.trim(), name: $('#add-name').value.trim() });
+    st.added = host.includes(':') ? host : `${host}:${$('#add-port').value.trim() || 7788}`;
+    ['#add-host', '#add-port', '#add-name'].forEach((k) => { $(k).value = ''; });
+    toggleAdd(false);
+  };
   const direct = () => { const a = $('#direct').value.trim(); if (a) send({ cmd: 'direct', addr: a }); };
 
   document.addEventListener('click', (e) => {
@@ -318,6 +365,8 @@
       if (t.closest('#h-stop')) return send({ cmd: 'host_stop' });
       if (t.closest('#h-play')) { const h = st.info.hosting; return send({ cmd: 'play', id: `127.0.0.1:${h.port}`, password: f.password || '' }); }
       if (t.closest('#h-showpw')) { const i = $('#h-password'); i.type = i.type === 'password' ? 'text' : 'password'; t.closest('#h-showpw').textContent = i.type === 'password' ? 'Show' : 'Hide'; return; }
+      if (t.closest('#h-adv')) { readHost(); f.errors = {}; f.advOpen = st.advOpen = !f.advOpen; return drawHost(); }
+      if (t.closest('#h-advreset')) { const a = f.advanced || { tickHz: [10, 20, 30], range: [50, 300, 1000] }; $('#h-hz').value = a.tickHz[1]; $('#h-range').value = a.range[1]; return; }
       if (t.closest('#h-spreset')) { (f.defaultSpawn || '').split(',').forEach((v, i) => { $(`#h-sp${i}`).value = v.trim(); }); return; }
       const lan = t.closest('[data-lan]'); if (lan) { readHost(); f.errors = {}; f.lan = lan.dataset.lan === '1'; return drawHost(); }
       const add = t.closest('[data-add]'); if (add) { f.ensure.push(add.dataset.add); return drawEnsure(); }
@@ -343,6 +392,11 @@
     if (t.closest('#connect')) return connect();
     if (t.closest('#copy')) { const s = st.servers.find((x) => x.id === st.sel); if (s) send({ cmd: 'copy', text: s.addr }); return; }
     if (t.closest('#btn-direct')) return direct();
+    if (t.closest('#btn-refresh')) return refresh();
+    if (t.closest('#btn-add')) return toggleAdd();
+    if (t.closest('#add-ok')) return addServer();
+    if (t.closest('#add-cancel')) return toggleAdd(false);
+    if (t.closest('#rm-manual')) { const s = st.servers.find((x) => x.id === st.sel); if (s && s.manual) send({ cmd: 'manual', addr: s.manual, on: false }); return; }
     if (t.closest('#btn-host')) return showView('host');
     const w = t.closest('[data-win]'); if (w) send({ cmd: 'win', what: w.dataset.win });
   });
@@ -368,6 +422,7 @@
       if (n && !st.hf.ensure.includes(n)) { st.hf.ensure.push(n); drawEnsure(); $('#h-addres').focus(); }
       return;
     }
+    if (e.target.closest && e.target.closest('#addsrv')) { if (e.key === 'Enter') addServer(); if (e.key === 'Escape') toggleAdd(false); return; }
     if (e.target.id === 'join-pw') { if (e.key === 'Enter') connect(); return; }
     if (st.view === 'settings' || st.view === 'host') return;
     if (e.key === 'Enter') return connect();
@@ -381,6 +436,9 @@
   window.vimp = {
     state(e) {
       st.info = e; st.servers = e.servers || [];
+      if (st.refreshing) doneRefresh();
+      // A server just added: select it, so its details (and Remove) show.
+      if (st.added) { const s = st.servers.find((x) => x.manual === st.added); if (s) { st.sel = s.id; st.added = null; } }
       drawFooter();
       $('#btn-host').classList.toggle('on', !!(e.hosting && e.hosting.running));
       if (st.view === 'host' && st.hf) {
@@ -411,13 +469,15 @@
     window.vimp.state({ profile: 'Alex', game: 'larp 1.3.0 · GTA VI 1.0.2.1', client: 'vimp.asi 0.1 installed', vicehook: '0.3.2',
       host: { name: "Alex's server", port: 7788, lan: false, max: 32, password: '', spawn: '-2283.9,-5936.5,2.9,0', defaultSpawn: '-2283.9,-5936.5,2.9,0', resources: '',
         ensure: ['chat', 'hello'], convars: [['game_mode', 'freeroam']], path: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\server.cfg', saved: true,
-        resdir: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\resources', available: ['chat', 'hello', 'pma-voice', 'spawnmanager'] },
+        resdir: 'C:\\Users\\alex\\AppData\\Roaming\\ViMP\\server\\resources', available: ['chat', 'hello', 'pma-voice', 'spawnmanager'],
+        tickHz: 20, range: 300, advanced: { tickHz: [10, 20, 30], range: [50, 300, 1000] } },
       hosting: null, servers: [
       { id: 'home', name: 'Home', addr: '192.168.1.10:7788', sub: '192.168.1.10:7788 · local network', mode: 'free', players: 3, slots: 32, ping: 2, fav: true, recent: true },
       { id: 'leonida', name: 'Leonida Roleplay', addr: '203.0.113.7:7788', sub: 'pma-voice · economy · jobs', mode: 'rp', language: 'English', players: 48, slots: 64, ping: 38, fav: true, recent: true,
         description: 'Roleplay across all of Leonida. Proximity voice, radio and phone. Bring your character or make one when you arrive.',
         resources: ['pma-voice', 'chat', 'spawnmanager', 'economy', 'jobs', ...Array(18).fill('x')],
         who: [{ name: 'Lucia', ping: 12 }, { name: 'Mateo', ping: 44 }, { name: 'Sofia', ping: 31 }, { name: 'Tomas R.', ping: 58 }, { name: 'Vale', ping: 27 }] },
+      { id: 'friend', name: "Lucia's server", addr: 'play.example.com:7788', sub: 'play.example.com:7788 · internet', mode: 'free', players: 2, slots: 32, ping: 74, manual: 'play.example.com:7788' },
       { id: 'ocean', name: 'Ocean Beach Freeroam', addr: '203.0.113.9:7788', sub: 'no police · free cars · events every hour', mode: 'free', players: 31, slots: 48, ping: 61 },
       { id: 'drag', name: 'Port Gellhorn Drag Club', addr: '203.0.113.3:7788', sub: 'quarter-mile races · leaderboard', mode: 'races', players: 16, slots: 16, ping: 112, locked: true },
       { id: 'grass', name: 'Grassrivers Survival', addr: '198.51.100.2:7788', sub: 'swamp · survival', mode: 'Survival', players: 22, slots: 40, ping: 148 },

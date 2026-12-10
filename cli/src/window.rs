@@ -24,7 +24,9 @@ use wry::{WebContext, WebViewBuilder};
 use crate::hostcfg::{self, HostCfg};
 use crate::ini::Ini;
 use crate::{exe_dir, game_exe, host_cfg_path, jstr, now_ms, resolve, Ctx};
-use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
+use vimp_proto::{
+    info_request, ServerInfo, DEFAULT_PORT, DEFAULT_RANGE, DEFAULT_TICK_HZ, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, VERSION,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -141,12 +143,40 @@ fn is_this_pc(a: &SocketAddr) -> bool {
     a.ip().is_loopback()
 }
 
+/// config.ini's section of the servers added by hand.
+const MANUAL: &str = "manual";
+
+/// An address typed into Add server: host or IP, and the port (DEFAULT_PORT when there is none).
+/// Err, for the page, when it is not one (no spaces, nothing config.ini cannot keep in a key).
+fn manual_addr(host: &str, port: &str) -> Result<String, String> {
+    let host = host.trim();
+    let (host, port) = match (host.rsplit_once(':'), port.trim()) {
+        // "1.2.3.4:7790" in the host field wins over the port field.
+        (Some((h, p)), _) if !h.contains(':') => (h, p.to_string()),
+        (_, "") => (host, DEFAULT_PORT.to_string()),
+        (_, p) => (host, p.to_string()),
+    };
+    if host.is_empty() {
+        return Err("Type the server's IP or host name.".into());
+    }
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+        return Err(format!("\"{host}\" is not an IP or host name."));
+    }
+    match port.parse::<u32>() {
+        Ok(p) if (1..=65535).contains(&p) => Ok(format!("{host}:{p}")),
+        _ => Err(format!("Port \"{port}\": a whole number from 1 to 65535.")),
+    }
+}
+
 /// The page's `state`: who we are, whether the game and the client are found, the servers, and the
 /// server this window hosts (`hosting`, from Host::hosting_json).
 fn state_json(ctx: &Ctx, hosting: &str) -> String {
     let saved = ctx.cfg.pairs("servers");
+    // Added by hand (Add server): address = name, the name may be empty.
+    let manual = ctx.cfg.pairs(MANUAL);
     let recent: Vec<String> = ctx.cfg.pairs("recent").into_iter().map(|(k, _)| k).collect();
     let mut known: Vec<SocketAddr> = saved.iter().filter_map(|(_, v)| resolve(v)).collect();
+    known.extend(manual.iter().filter_map(|(a, _)| resolve(a)));
     known.extend(recent.iter().filter_map(|r| resolve(r)));
     let got = probe(&known, Duration::from_millis(700));
 
@@ -155,6 +185,8 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
         label: Option<String>,
         found: Found,
         fav: bool,
+        /// The address as it was added by hand, for Remove.
+        manual: Option<String>,
     }
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: Vec<SocketAddr> = Vec::new();
@@ -164,7 +196,24 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
             continue;
         }
         seen.extend(sa);
-        rows.push(Row { addr: addr.clone(), label: Some(label.clone()), found: Found { info: sa.and_then(|s| got.get(&s).cloned()) }, fav: true });
+        rows.push(Row {
+            addr: addr.clone(),
+            label: Some(label.clone()),
+            found: Found { info: sa.and_then(|s| got.get(&s).cloned()) },
+            fav: true,
+            manual: None,
+        });
+    }
+    for (addr, label) in &manual {
+        let sa = resolve(addr);
+        // Also a favourite: the same row, marked manual.
+        if let Some(r) = rows.iter_mut().find(|r| r.addr == *addr || (sa.is_some() && resolve(&r.addr) == sa)) {
+            r.manual = Some(addr.clone());
+            continue;
+        }
+        seen.extend(sa);
+        let label = Some(label.clone()).filter(|l| !l.is_empty());
+        rows.push(Row { addr: addr.clone(), label, found: Found { info: sa.and_then(|s| got.get(&s).cloned()) }, fav: false, manual: Some(addr.clone()) });
     }
     for (sa, r) in &got {
         if seen.contains(sa) {
@@ -175,7 +224,7 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
             continue;
         }
         seen.push(*sa);
-        rows.push(Row { addr: sa.to_string(), label: None, found: Found { info: Some(r.clone()) }, fav: false });
+        rows.push(Row { addr: sa.to_string(), label: None, found: Found { info: Some(r.clone()) }, fav: false, manual: None });
     }
     for addr in &recent {
         let sa = resolve(addr);
@@ -183,7 +232,7 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
             continue;
         }
         seen.extend(sa);
-        rows.push(Row { addr: addr.clone(), label: None, found: Found::default(), fav: false });
+        rows.push(Row { addr: addr.clone(), label: None, found: Found::default(), fav: false, manual: None });
     }
 
     let servers: Vec<String> = rows
@@ -216,10 +265,11 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
             };
             format!(
                 "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":\"free\",\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
-                 \"fav\":{},\"recent\":{},\"local\":{here},\"locked\":{locked},\"description\":{}}}",
+                 \"fav\":{},\"manual\":{},\"recent\":{},\"local\":{here},\"locked\":{locked},\"description\":{}}}",
                 jstr(&name),
                 jstr(&format!("{} · {place}", r.addr)),
                 r.fav,
+                r.manual.as_deref().map(jstr).unwrap_or_else(|| "null".into()),
                 recent.iter().any(|x| x == &r.addr),
                 jstr(&desc),
                 a = jstr(&r.addr),
@@ -284,7 +334,8 @@ fn host_json(ctx: &Ctx) -> String {
     let resdir = c.resources_dir(&path);
     format!(
         "{{\"name\":{},\"port\":{},\"lan\":{},\"max\":{},\"password\":{},\"spawn\":{},\"defaultSpawn\":{},\"resources\":{},\"ensure\":[{}],\
-         \"convars\":[{}],\"path\":{},\"saved\":{},\"resdir\":{},\"available\":[{}]}}",
+         \"convars\":[{}],\"path\":{},\"saved\":{},\"resdir\":{},\"available\":[{}],\
+         \"tickHz\":{},\"range\":{},\"advanced\":{{\"tickHz\":[{},{},{}],\"range\":[{},{},{}]}}}}",
         jstr(&c.name),
         c.port,
         c.lan,
@@ -299,6 +350,14 @@ fn host_json(ctx: &Ctx) -> String {
         path.is_file(),
         jstr(&resdir.display().to_string()),
         list(&hostcfg::available(&resdir)),
+        c.tick_hz,
+        c.range,
+        MIN_TICK_HZ,
+        DEFAULT_TICK_HZ,
+        MAX_TICK_HZ,
+        MIN_RANGE,
+        DEFAULT_RANGE,
+        MAX_RANGE,
     )
 }
 
@@ -317,6 +376,19 @@ fn host_cfg_from(msg: &str, base: HostCfg) -> (HostCfg, Vec<String>) {
         Err(_) => bad.push(format!("Max players: 1 to {}", hostcfg::MAX_PLAYERS)),
     }
     c.lan = f("lan") == "true";
+    // Advanced; an older page does not send them.
+    if let Some(h) = field(msg, "tickHz") {
+        match h.trim().parse::<u16>() {
+            Ok(h) => c.tick_hz = h,
+            Err(_) => bad.push(format!("Tick rate: {MIN_TICK_HZ} to {MAX_TICK_HZ} Hz")),
+        }
+    }
+    if let Some(r) = field(msg, "range") {
+        match r.trim().parse::<u32>() {
+            Ok(r) => c.range = r,
+            Err(_) => bad.push(format!("Range: {MIN_RANGE} to {MAX_RANGE} m")),
+        }
+    }
     c.password = f("password");
     c.spawn = f("spawn").trim().to_string();
     c.resources = f("resources").trim().to_string();
@@ -538,6 +610,31 @@ impl Host {
                     for (k, _) in ctx.cfg.pairs("servers").into_iter().filter(|(_, v)| v == &id) {
                         ctx.cfg.remove("servers", &k);
                     }
+                }
+                if let Err(e) = ctx.save() {
+                    self.notice("bad", &e);
+                }
+                let _ = self.refresh.send(());
+            }
+            "manual" => {
+                let mut ctx = Ctx::load();
+                if field(msg, "on").as_deref() == Some("false") {
+                    let Some(addr) = field(msg, "addr") else { return };
+                    if ctx.cfg.remove(MANUAL, &addr) {
+                        self.notice("info", &format!("{addr} removed from the list."));
+                    }
+                } else {
+                    let addr = match manual_addr(&field(msg, "host").unwrap_or_default(), &field(msg, "port").unwrap_or_default()) {
+                        Ok(a) => a,
+                        Err(e) => return self.notice("bad", &e),
+                    };
+                    if resolve(&addr).is_none() {
+                        return self.notice("bad", &format!("Cannot find {addr}: check the name, or use the IP."));
+                    }
+                    let name: String =
+                        field(msg, "name").unwrap_or_default().chars().filter(|c| !"=[]\r\n".contains(*c)).collect::<String>().trim().to_string();
+                    ctx.cfg.set(MANUAL, &addr, &name);
+                    self.notice("ok", &format!("{addr} added. It stays in the list until you remove it."));
                 }
                 if let Err(e) = ctx.save() {
                     self.notice("bad", &e);
@@ -1068,6 +1165,27 @@ mod tests {
         assert_eq!(field(m, "on").as_deref(), Some("true"));
         assert_eq!(field(m, "name").as_deref(), Some("Lu\"cia's á"));
         assert_eq!(field(m, "addr"), None);
+    }
+
+    #[test]
+    fn manual_addresses() {
+        assert_eq!(manual_addr("203.0.113.7", ""), Ok("203.0.113.7:7788".into()));
+        assert_eq!(manual_addr(" play.example.com ", "7790"), Ok("play.example.com:7790".into()));
+        assert_eq!(manual_addr("10.0.0.2:30120", "7788"), Ok("10.0.0.2:30120".into()));
+        assert!(manual_addr("", "7788").is_err());
+        assert!(manual_addr("a b", "7788").is_err());
+        assert!(manual_addr("x=y", "7788").is_err());
+        assert!(manual_addr("10.0.0.2", "70000").is_err());
+    }
+
+    #[test]
+    fn advanced_host_fields() {
+        let m = r#"{"cmd":"host_save","name":"A","port":"7788","max":"32","lan":false,"spawn":"1,2,3","tickHz":"30","range":"600"}"#;
+        let (c, bad) = host_cfg_from(m, HostCfg::new("x"));
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!((c.tick_hz, c.range), (30, 600));
+        let (_, bad) = host_cfg_from(&m.replace("\"30\"", "\"90\""), HostCfg::new("x"));
+        assert!(bad.iter().any(|b| b.starts_with("Tick rate")), "{bad:?}");
     }
 
     #[test]

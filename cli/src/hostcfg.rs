@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use vimp_proto::DEFAULT_PORT;
+use vimp_proto::{DEFAULT_PORT, DEFAULT_RANGE, DEFAULT_TICK_HZ, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ};
 
 /// Where a hosted server puts freeroam players unless told otherwise: a beach in Vice City.
 pub const DEFAULT_SPAWN: &str = "-2283.9,-5936.5,2.9,0";
@@ -21,6 +21,10 @@ pub struct HostCfg {
     pub password: String,
     /// x,y,z[,heading]
     pub spawn: String,
+    /// vimp_tick_hz: snapshots a second (Advanced).
+    pub tick_hz: u16,
+    /// vimp_range: metres within which players see each other (Advanced).
+    pub range: u32,
     /// The resources folder; empty: `resources` beside server.cfg.
     pub resources: String,
     /// `ensure` lines, in order.
@@ -40,6 +44,8 @@ impl HostCfg {
             max: 32,
             password: String::new(),
             spawn: DEFAULT_SPAWN.to_string(),
+            tick_hz: DEFAULT_TICK_HZ,
+            range: DEFAULT_RANGE as u32,
             resources: String::new(),
             ensure: Vec::new(),
             convars: Vec::new(),
@@ -69,6 +75,8 @@ impl HostCfg {
                 (_, "sv_password") => c.password = val,
                 (_, "vimp_spawn") => c.spawn = val,
                 (_, "vimp_resources") => c.resources = val,
+                (_, "vimp_tick_hz") => c.tick_hz = val.trim().parse().unwrap_or(c.tick_hz),
+                (_, "vimp_range") => c.range = val.trim().parse::<f32>().map(|r| r.round() as u32).unwrap_or(c.range),
                 ("set", _) => c.convars.push((w[1].clone(), val)),
                 ("ensure" | "start", _) if w.len() >= 2 => {
                     if !c.ensure.contains(&w[1]) {
@@ -109,6 +117,12 @@ impl HostCfg {
         if spawn(&self.spawn).is_none() {
             bad.push("Spawn: x, y, z and an optional heading, as numbers".to_string());
         }
+        if !(MIN_TICK_HZ..=MAX_TICK_HZ).contains(&self.tick_hz) {
+            bad.push(format!("Tick rate: {MIN_TICK_HZ} to {MAX_TICK_HZ} Hz"));
+        }
+        if !(MIN_RANGE as u32..=MAX_RANGE as u32).contains(&self.range) {
+            bad.push(format!("Range: {MIN_RANGE} to {MAX_RANGE} m"));
+        }
         if !self.resources.trim().is_empty() && !Path::new(self.resources.trim()).is_dir() {
             bad.push(format!("Resources folder: {} does not exist", self.resources.trim()));
         }
@@ -137,6 +151,13 @@ impl HostCfg {
             o.push_str(&format!("set sv_password {}\n", q(&self.password)));
         }
         o.push_str(&format!("set vimp_spawn {}\n", q(self.spawn.trim())));
+        // Advanced: only when not the default, so a server.cfg follows a newer default.
+        if self.tick_hz != DEFAULT_TICK_HZ {
+            o.push_str(&format!("set vimp_tick_hz {}\n", self.tick_hz));
+        }
+        if self.range != DEFAULT_RANGE as u32 {
+            o.push_str(&format!("set vimp_range {}\n", self.range));
+        }
         if !self.resources.trim().is_empty() {
             o.push_str(&format!("set vimp_resources {}\n", q(self.resources.trim())));
         }
@@ -251,12 +272,16 @@ mod tests {
         c.lan = true;
         c.max = 12;
         c.password = "hunter \"2\"".into();
+        c.tick_hz = 30;
+        c.range = 500;
         c.ensure = vec!["chat".into(), "hello".into()];
         c.convars = vec![("game_mode".into(), "freeroam race".into())];
         c.extra = vec!["setr voice_enableUi 0".into(), "add_ace group.admin command allow".into()];
         let text = c.to_cfg();
         assert!(text.contains("endpoint_add_udp \"0.0.0.0:7790\""), "{text}");
         assert!(text.contains("sv_maxclients 12"));
+        assert!(text.contains("set vimp_tick_hz 30") && text.contains("set vimp_range 500"), "{text}");
+        assert!(!HostCfg::new("x").to_cfg().contains("vimp_tick_hz"), "defaults are not written");
         let back = HostCfg::parse(&text, HostCfg::new("x"));
         assert_eq!(back, HostCfg { password: "hunter '2'".into(), ..c });
     }
@@ -278,8 +303,10 @@ mod tests {
         c.max = 0;
         c.spawn = "1,2".into();
         c.ensure = vec!["two words".into()];
+        c.tick_hz = 5;
+        c.range = 5000;
         let bad = c.check().join("; ");
-        for w in ["Server name", "Port", "Max players", "Spawn", "two words"] {
+        for w in ["Server name", "Port", "Max players", "Spawn", "two words", "Tick rate", "Range"] {
             assert!(bad.contains(w), "{bad}");
         }
         assert!(HostCfg::new("ok").check().is_empty());

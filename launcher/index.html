@@ -21,13 +21,21 @@
       <div class="btn2" id="btn-direct">Direct connect</div>
       <div class="btn2 host-btn" id="btn-host" title="Set up and run a VI:MP server on this PC"><i class="live"></i>Host server</div>
     </div>
-    <div class="filters" id="filters"></div>
+    <div class="filters-row"><div class="filters" id="filters"></div>
+      <div class="tools"><div class="btn2 sm" id="btn-refresh" title="Ask every server again: this PC, the local network and the ones in the list"><i class="spin">↻</i><span>Refresh</span></div>
+        <div class="btn2 sm" id="btn-add" title="Add a server by its IP or host name">+ Add server</div></div></div>
+    <div class="addsrv" id="addsrv" hidden>
+      <label class="field host"><em>IP or host</em><input id="add-host" placeholder="203.0.113.7 or play.example.com" spellcheck="false"></label>
+      <label class="field port"><em>Port</em><input id="add-port" type="number" min="1" max="65535" placeholder="7788"></label>
+      <label class="field name"><em>Name</em><input id="add-name" placeholder="Optional" maxlength="48" spellcheck="false"></label>
+      <div class="btn2" id="add-ok">Add</div><div class="btn2 ghost" id="add-cancel">Cancel</div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead><tr><th></th><th>Server</th><th>Mode</th><th class="r">Players</th><th class="r" style="width:110px">Ping</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
-      <div class="empty" id="empty" hidden><b>Nothing here</b>Add a server by its IP in "Direct connect", run one on this PC with "Host server", or change the filter.</div>
+      <div class="empty" id="empty" hidden><b>Nothing here</b>Add a server by its IP with "Add server", run one on this PC with "Host server", or change the filter.</div>
     </div>
   </section>
   <aside class="detail" id="detail"></aside>
