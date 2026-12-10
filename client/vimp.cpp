@@ -23,6 +23,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "natives.h"
@@ -71,6 +72,7 @@ struct Settings {
     bool ragdoll = false;                    // ragdoll=1: remote peds may ragdoll (a crash suspect: off)
     // Vehicles between players.
     uint64_t carFallback = 0xAB8A9425D879B1C4ull;  // car_fallback: the model made when a remote's own will not load (0: none)
+    int clearWorldEvery = 0;                 // clear_world_every: seconds between clearworld runs (0: only by hand)
     float carClear = 4.0f;                   // car_clear: metres of the game's own cars cleared where a remote's copy appears (0: off)
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
@@ -156,6 +158,7 @@ int keyByName(std::string k) {
     return 0;
 }
 namespace phone { bool command(const std::string& line); }
+namespace clearworld { bool command(const std::string& line); }
 
 FILE* g_log = nullptr;
 const char* g_step = "";   // what tick() is doing now, for the "pause:" line
@@ -333,6 +336,7 @@ void loadSettings() {
     g_cfg.ragdoll = iniString("ragdoll", "0") == "1";
     g_cfg.carFallback = std::strtoull(iniString("car_fallback", "0xAB8A9425D879B1C4").c_str(), nullptr, 0);
     g_cfg.carClear = static_cast<float>(std::atof(iniString("car_clear", "4").c_str()));
+    g_cfg.clearWorldEvery = std::atoi(iniString("clear_world_every", "0").c_str());
     g_cfg.carCommand = iniString("car_command", "1") != "0";
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
@@ -2975,7 +2979,7 @@ void markStep(Ped me) {
 // A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
 void ui::sendChat(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
-    if (entsCommand(line) || markCommand(line) || phone::command(line) || gamescripts::command(line)) return;
+    if (entsCommand(line) || markCommand(line) || phone::command(line) || clearworld::command(line) || gamescripts::command(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
     logf("chat: sent %zu bytes", line.size());
 }
@@ -4080,6 +4084,7 @@ void observeStep(Ped me, uint64_t now) {
 // ---- the script ---------------------------------------------------------------------------------
 #include "freeroam.h"
 #include "population.h"
+#include "clearworld.h"
 #include "phone.h"
 
 void tickBody();
@@ -4099,6 +4104,7 @@ void tickBody() {
     freeroam::step(me, now);
     phone::step(me, now);
     population::step(me, now);
+    clearworld::step(me, now);
     gamescripts::step(me, now);
     g_carMe = me;  // spawnWorker makes the car
     scripts::tick();
