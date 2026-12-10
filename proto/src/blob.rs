@@ -14,7 +14,8 @@ pub const KIND_EVENT: u8 = 2;
 /// Server to client: a file of a resource. string resource, string path, then the bytes.
 pub const KIND_FILE: u8 = 3;
 /// Server to client: start a resource whose files were sent: string resource, then its client scripts
-/// in the order they run (strings). KIND_STOP: string resource.
+/// in the order they run (strings). KIND_STOP: the resource's name, the whole body (UTF-8, no
+/// length; see `stop`). A START of a resource the client already runs replaces it.
 pub const KIND_START: u8 = 4;
 pub const KIND_STOP: u8 = 5;
 /// Both ways: a state bag key. string bag ("player:3", "global", "entity:12"), string key, msgpack
@@ -180,6 +181,15 @@ pub fn start(resource: &str, scripts: &[String]) -> Vec<u8> {
         put_str(&mut v, s);
     }
     v
+}
+
+/// A STOP's body: the name as is (what clients since the first scripts build read).
+pub fn stop(resource: &str) -> Vec<u8> {
+    resource.as_bytes().to_vec()
+}
+
+pub fn read_stop(b: &[u8]) -> Option<String> {
+    std::str::from_utf8(b).ok().map(str::to_string)
 }
 
 pub fn read_start(mut b: &[u8]) -> Option<(String, Vec<String>)> {

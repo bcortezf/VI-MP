@@ -283,6 +283,11 @@ fn main() {
                             println!("{}: start {r}: {}", b.cl.name, s.join(", "));
                         }
                     }
+                    blob::KIND_STOP => {
+                        if let Some(r) = blob::read_stop(&body) {
+                            println!("{}: stop {r}", b.cl.name);
+                        }
+                    }
                     blob::KIND_STATE => {
                         if let Some((bag, k, v)) = blob::read_state(&body) {
                             println!("{}: state {bag}.{k} = {}", b.cl.name, hex(&v));

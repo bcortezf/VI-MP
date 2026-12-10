@@ -19,7 +19,7 @@ from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` genera
 | Game natives | 1501 by name | Partial forever: GTA VI shares only 26 % of GTA V's names |
 | FiveM's own functions | 122 of 388 | Those that do not depend on the game are possible. Entity ones depend on sync |
 | State bags | Player, global, entity | Fully possible |
-| Resources | `fxmanifest`, `server.cfg` | Possible. Missing: manifest as real Lua, hot start and stop, cached download |
+| Resources | `fxmanifest`, `server.cfg`, hot `restart`/`ensure`/`start`/`stop`/`refresh` | Possible. Missing: manifest as real Lua, cached download |
 | NUI | Empty functions | Possible with an embedded browser. One has to be chosen |
 | Voice | Functions that only keep state | Possible with our own voice. It will not be real Mumble |
 | Entities and OneSync | Players synced by hand | Partial. There is no game netcode: each thing is synced separately |
@@ -114,7 +114,7 @@ one, or to all with -1), `TriggerServerEvent`, network event protection, `source
 | Missing | Note |
 |---|---|
 | `playerConnecting(name, setKickReason, deferrals)` | With `deferrals.defer/update/done/presentCard/handover`. This is where servers do whitelists and bans. It needs a connection step before entering the game. `presentCard` (adaptive cards) depends on the launcher UI |
-| `onResourceStop`, `onResourceStarting`, `onClientResourceStart`, `onClientResourceStop`, `onResourceListRefresh` | They come with hot start and stop |
+| `onResourceStarting`, `onResourceListRefresh` | `onResourceStop`, `onServerResourceStop`, `onClientResourceStart` and `onClientResourceStop` run |
 | Latent events (`TriggerLatentClientEvent`) | An alias today. Splitting and rate limiting are missing |
 | Size and rate limits for network events | Server protection |
 | `playerEnteredScope`, `playerLeftScope` | The server already filters by distance (300 m): it only has to emit the event |
@@ -143,7 +143,6 @@ arguments between resources, and exports that wait (`Wait` inside).
 **Possible and clear.**
 
 - `provide`: a resource that says `provide 'mysql-async'` answers `exports['mysql-async']`.
-- Forgetting a resource's exports when it stops. It comes with hot stop.
 
 **Depends on something else.** Exports between Lua and JS or C#.
 
@@ -245,14 +244,16 @@ There are 388 that do not depend on GTA V, and VI:MP has 122. The missing ones f
 
 **Exists.** `fxmanifest.lua` and `__resource.lua`, globs, `dependency`, `server.cfg` with `ensure`, `start`,
 `stop`, `exec`, `set`, `setr`, `sets`, `[category]` folders, sending client scripts, `LoadResourceFile`,
-`GetResourceState`, `GetResourcePath`, `GetResourceMetadata`, `GetNumResourceMetadata`.
+`GetResourceState`, `GetResourcePath`, `GetResourceMetadata`, `GetNumResourceMetadata`. While the server runs:
+the console commands `restart`, `ensure`, `start`, `stop` and `refresh` (also through `ExecuteCommand` with the
+`command.<name>` right), `onResourceStop`, and `vimp_autoreload` (`docs/RESOURCES.md`).
 
 **Possible and clear.**
 
 | Missing | Note |
 |---|---|
 | Manifest executed as Lua | It is read as text today. FiveM runs it, so a manifest with `if`, loops or variables is not understood. The fix is to run it in an isolated Lua where any global name is a directive |
-| `restart`, `refresh`, `StartResource`, `StopResource`, `onResourceStop` | Hot stop: close the Lua state, remove commands, events and exports, tell the clients |
+| `StartResource`, `StopResource`, `onResourceStarting`, `onResourceListRefresh` | The console commands exist; these are the script side of them |
 | `provide` | A resource alias |
 | `dependency` constraints (`/server:5000`, `/onesync`, `/gameBuild:...`) | Accept them and answer yes where it makes sense |
 | `server_only`, `lua54`, `game`, `fx_version`, `this_is_a_map` | Accept without complaining. `game 'gta5'` must not prevent loading |
@@ -421,7 +422,7 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 
 ## Proposed order
 
-1. Manifest as real Lua, hot stop of resources, `@resource/file`.
+1. Manifest as real Lua, `@resource/file` (hot stop of resources: done).
 2. `playerConnecting` with deferrals (the `license:` identifier is done).
 3. The server's entity registry, network identifiers and routing buckets.
 4. CfxLua with native vectors: done.

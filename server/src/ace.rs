@@ -40,11 +40,14 @@ impl Default for Acl {
 }
 
 impl Acl {
-    pub fn add_ace(&mut self, principal: &str, object: &str, allow: bool) {
+    /// True if the entry is new (false: it was there already).
+    pub fn add_ace(&mut self, principal: &str, object: &str, allow: bool) -> bool {
         let e = Ace { principal: principal.into(), object: object.into(), allow };
-        if !self.aces.contains(&e) {
-            self.aces.push(e);
+        if self.aces.contains(&e) {
+            return false;
         }
+        self.aces.push(e);
+        true
     }
 
     pub fn remove_ace(&mut self, principal: &str, object: &str, allow: bool) {
@@ -114,7 +117,9 @@ impl Acl {
             _ => Err(format!("{}: allow or deny, not {s}", w[0])),
         };
         match (w[0].to_ascii_lowercase().as_str(), w.len()) {
-            ("add_ace", 4) => self.add_ace(w[1], w[2], allow(w[3])?),
+            ("add_ace", 4) => {
+                self.add_ace(w[1], w[2], allow(w[3])?);
+            }
             ("remove_ace", 4) => self.remove_ace(w[1], w[2], allow(w[3])?),
             ("add_principal", 3) => self.add_principal(w[1], w[2]),
             ("remove_principal", 3) => self.remove_principal(w[1], w[2]),

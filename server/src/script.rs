@@ -35,7 +35,14 @@ pub enum Out {
     Drop { id: u16, reason: String },
     /// MumbleSetPlayerMuted: the player's voice reaches no one (or does again).
     VoiceMuted { id: u16, muted: bool },
+    /// `start`, `stop`, `restart`, `ensure` or `refresh` (`name` is None for refresh), already
+    /// allowed by the access lists. main.rs runs it once the script that asked has returned: a
+    /// resource may restart itself with ExecuteCommand, so its Lua state cannot be closed mid-call.
+    Resource { verb: String, name: Option<String> },
 }
+
+/// The console commands that start and stop resources (FXServer's), allowed by `command.<verb>`.
+pub const RESOURCE_COMMANDS: &[&str] = &["start", "stop", "restart", "ensure", "refresh"];
 
 #[derive(Default, Clone)]
 pub struct PlayerInfo {
@@ -77,6 +84,9 @@ struct Host {
     states: HashMap<String, HashMap<String, (Vec<u8>, bool)>>,
     /// command -> (resource, restricted)
     commands: HashMap<String, (String, bool)>,
+    /// The access entries RegisterCommand added: (resource, principal, object), taken away when
+    /// the resource stops. Entries that were there before (server.cfg's) are not listed.
+    command_aces: Vec<(String, String, String)>,
     out: Vec<Out>,
     acl: Acl,
     /// CancelEvent: one flag per event being dispatched, and the flag of the last one that ended.
@@ -269,9 +279,14 @@ impl Runtime {
                 let mut h = h.lock().unwrap();
                 // FiveM: the resource may always use its own command; everyone may unless restricted.
                 let object = format!("command.{name}");
-                h.acl.add_ace(&format!("resource.{r}"), &object, true);
+                let mut principals = vec![format!("resource.{r}")];
                 if !restricted {
-                    h.acl.add_ace(ace::EVERYONE, &object, true);
+                    principals.push(ace::EVERYONE.to_string());
+                }
+                for p in principals {
+                    if h.acl.add_ace(&p, &object, true) {
+                        h.command_aces.push((r.clone(), p, object.clone()));
+                    }
                 }
                 h.commands.insert(name, (r.clone(), restricted));
                 Ok(())
@@ -503,6 +518,50 @@ impl Runtime {
         self.host.lock().unwrap().out.push(Out::Print(s));
     }
 
+    pub fn is_started(&self, name: &str) -> bool {
+        self.vms.lock().unwrap().iter().any(|v| v.name == name)
+    }
+
+    /// Stops a started resource, as FXServer does: onResourceStop and onServerResourceStop run in
+    /// every resource (the stopping one too), then its Lua state is closed, which takes its event
+    /// handlers, threads, timers and exports with it, and its commands go. State bags and convars
+    /// stay: they belong to the server, not to a resource. False if it was not started.
+    pub fn stop(&mut self, name: &str) -> bool {
+        if !self.is_started(name) {
+            return false;
+        }
+        let args = luaval_args(name);
+        Self::dispatch(&self.host, &self.vms, "onResourceStop", &args, None, false, Some(name));
+        Self::dispatch(&self.host, &self.vms, "onServerResourceStop", &args, None, false, Some(name));
+        let vm = {
+            let mut v = self.vms.lock().unwrap();
+            let i = v.iter().position(|v| v.name == name);
+            i.map(|i| v.remove(i))
+        };
+        {
+            let mut h = self.host.lock().unwrap();
+            h.commands.retain(|_, (r, _)| r != name);
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut h.command_aces).into_iter().partition(|(r, _, _)| r == name);
+            h.command_aces = rest;
+            for (_, p, o) in mine {
+                h.acl.remove_ace(&p, &o, true);
+            }
+        }
+        // The last handle: the state closes here (a script that is running holds its own until it returns).
+        drop(vm);
+        true
+    }
+
+    /// A convar's value.
+    pub fn convar(&self, name: &str) -> Option<String> {
+        self.host.lock().unwrap().convars.get(name).map(|c| c.0.clone())
+    }
+
+    /// A convar a manifest declares (convar_category), if nothing set it yet.
+    pub fn default_convar(&mut self, name: &str, value: &str) {
+        self.host.lock().unwrap().convars.entry(name.to_string()).or_insert((value.to_string(), false));
+    }
+
     /// What a player is for the access lists: `player.<id>` and `identifier.<each identifier>`.
     fn principals(h: &Host, id: u16) -> Vec<String> {
         let mut v = vec![format!("player.{id}")];
@@ -521,6 +580,22 @@ impl Runtime {
         let line = line.trim().trim_start_matches('/');
         let words = crate::resources::words(line);
         let Some(cmd) = words.first().map(|w| w.to_ascii_lowercase()) else { return false };
+        if RESOURCE_COMMANDS.contains(&cmd.as_str()) {
+            let mut h = host.lock().unwrap();
+            let who = match (as_principal, src) {
+                (Some(p), _) => vec![p.to_string()],
+                (None, 0) => vec![ace::CONSOLE.to_string()],
+                (None, id) => Self::principals(&h, id),
+            };
+            if !h.acl.check_any(&who, &format!("command.{cmd}")) {
+                h.out.push(Out::Print(format!("Access denied for command {cmd}.")));
+            } else if cmd != "refresh" && words.len() < 2 {
+                h.out.push(Out::Print(format!("usage: {cmd} <resource>")));
+            } else {
+                h.out.push(Out::Resource { verb: cmd, name: words.get(1).cloned() });
+            }
+            return true;
+        }
         let builtin = Acl::is_command(&cmd);
         let owner = host.lock().unwrap().commands.get(&cmd).cloned();
         if owner.is_none() && !builtin {
@@ -907,6 +982,74 @@ mod tests {
         let sent: Vec<&str> = out.iter().filter_map(|o| if let Out::State { key, .. } = o { Some(key.as_str()) } else { None }).collect();
         assert_eq!(sent, vec!["shared", "direct"]);
         assert!(out.iter().any(|o| matches!(o, Out::Convar { name, .. } if name == "voice_x")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_runs_the_stop_handlers_and_takes_handlers_commands_and_exports_away() {
+        let root = tmp("stop");
+        let a = res(
+            &root,
+            "a",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 's.lua'\n"),
+                (
+                    "s.lua",
+                    r#"
+                    print('a started')
+                    RegisterNetEvent('a:ping', function() print('a got ping') end)
+                    RegisterCommand('acmd', function() print('acmd ran') end, false)
+                    exports('hi', function() return 'hi' end)
+                    AddEventHandler('onResourceStop', function(r) if r == GetCurrentResourceName() then print('a stopping') end end)
+                    CreateThread(function() while true do Wait(0) print('a thread') end end)
+                    "#,
+                ),
+            ],
+        );
+        let b = res(
+            &root,
+            "b",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 's.lua'\n"),
+                (
+                    "s.lua",
+                    r#"
+                    AddEventHandler('onResourceStop', function(r) print('b saw ' .. r .. ' stop') end)
+                    AddEventHandler('onServerResourceStop', function(r) print('b saw server ' .. r .. ' stop') end)
+                    RegisterCommand('callhi', function() print('hi says', pcall(function() return exports.a:hi() end)) end, false)
+                    "#,
+                ),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&a).unwrap();
+        rt.start(&b).unwrap();
+        rt.net_event(1, "a:ping", &[0x90]);
+        assert!(rt.command("acmd", 0));
+        rt.tick();
+        let p = prints(&mut rt);
+        assert!(p.iter().any(|s| s == "[a] a started") && p.iter().any(|s| s == "[a] a got ping") && p.iter().any(|s| s == "[a] a thread"), "{p:#?}");
+        assert!(rt.stop("a"));
+        assert!(!rt.stop("a"));
+        let p = prints(&mut rt);
+        assert!(p.iter().any(|s| s == "[a] a stopping"), "{p:#?}");
+        assert!(p.iter().any(|s| s == "[b] b saw a stop") && p.iter().any(|s| s == "[b] b saw server a stop"), "{p:#?}");
+        // Nothing of a is left: its handler, its command, its thread, its export.
+        rt.net_event(1, "a:ping", &[0x90]);
+        assert!(!rt.command("acmd", 0));
+        rt.tick();
+        assert!(rt.command("callhi", 0));
+        let p = prints(&mut rt);
+        assert!(!p.iter().any(|s| s.contains("a got ping") || s.contains("acmd ran") || s.contains("a thread")), "{p:#?}");
+        assert!(p.iter().any(|s| s.starts_with("[b] hi says false")), "{p:#?}");
+        assert!(rt.command("test_ace builtin.everyone command.acmd", 0));
+        assert!(prints(&mut rt).iter().any(|s| s == "builtin.everyone -> command.acmd = false"));
+        // Started again, it runs from the top in a new state.
+        rt.start(&a).unwrap();
+        rt.net_event(1, "a:ping", &[0x90]);
+        let p = prints(&mut rt);
+        assert_eq!(p.iter().filter(|s| *s == "[a] a got ping").count(), 1, "{p:#?}");
+        assert!(p.iter().any(|s| s == "[a] a started"), "{p:#?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1291,8 +1291,12 @@ void sandbox(lua_State* L) {
     lua_setglobal(L, "load");
 }
 
+void stopResource(const std::string& name);
+
 bool startResource(const std::string& name, const std::vector<std::string>& scriptsList) {
-    if (findVm(name)) return true;
+    // A START of a resource that runs replaces it (the server's restart): the old state is closed
+    // first, with its threads, handlers, commands and key mappings, and the new files run.
+    if (findVm(name)) stopResource(name);
     logLine("scripts: starting " + name);
     auto vm = std::make_unique<Vm>();
     vm->name = name;
@@ -1441,7 +1445,10 @@ void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
         break;
     }
     case KIND_STOP: {
-        stopResource(std::string(reinterpret_cast<const char*>(p), n));
+        std::string res(reinterpret_cast<const char*>(p), n);
+        stopResource(res);
+        // A restart sends the files again; a file the new version dropped must not linger.
+        g_files.erase(res);
         break;
     }
     case KIND_EVENT: {
