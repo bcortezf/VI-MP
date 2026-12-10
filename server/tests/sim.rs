@@ -1,0 +1,468 @@
+//! The server and protocol clients over a simulated network (loss, delay, reordering,
+//! duplicates), with no game: what sync v2 promises, checked.
+
+use std::net::SocketAddr;
+
+use vimp_proto::client::Client;
+use vimp_proto::sim::{Conditions, SimNet};
+use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY};
+use vimp_server::{Config, Core};
+
+const SERVER: usize = 0;
+
+fn addr(node: usize) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 10_000 + node as u16))
+}
+
+/// A server (node 0) and clients (node i + 1), each client with its own clock.
+struct World {
+    core: Core,
+    net: SimNet,
+    cl: Vec<Client>,
+    skew: Vec<u64>,
+    /// A client that has quit: it neither sends nor hears.
+    dead: Vec<bool>,
+    now: u64,
+}
+
+impl World {
+    fn new(cond: Conditions, seed: u64) -> World {
+        World { core: Core::new(Config::default()), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
+    }
+
+    fn add(&mut self, name: &str) -> usize {
+        self.cl.push(Client::new(name));
+        self.skew.push(1_000_000 * self.cl.len() as u64 + 37);
+        self.dead.push(false);
+        let i = self.cl.len() - 1;
+        // Until welcomed (HELLO is repeated every second: with 30 % loss it may take a few).
+        for _ in 0..3000 {
+            if self.cl[i].id.is_some() {
+                break;
+            }
+            self.frame();
+        }
+        assert!(self.cl[i].id.is_some(), "{name} was never welcomed");
+        i
+    }
+
+    fn local(&self, i: usize) -> u64 {
+        self.now + self.skew[i]
+    }
+
+    fn id(&self, i: usize) -> u16 {
+        self.cl[i].id.expect("welcomed")
+    }
+
+    /// 10 ms of everything: arrivals, the server's tick every 50 ms, the clients' frames.
+    fn frame(&mut self) {
+        let now = self.now;
+        for (from, to, b) in self.net.deliver(now) {
+            if to == SERVER {
+                self.core.on_datagram(addr(from), &b, now);
+            } else if !self.dead[to - 1] {
+                let l = self.local(to - 1);
+                self.cl[to - 1].on_datagram(&b, l);
+            }
+        }
+        if now % 50 == 0 {
+            self.core.step(now);
+        }
+        for (a, b) in self.core.take_out() {
+            self.net.send(now, SERVER, (a.port() - 10_000) as usize, b);
+        }
+        for i in 0..self.cl.len() {
+            if self.dead[i] {
+                continue;
+            }
+            let l = self.local(i);
+            for b in self.cl[i].tick(l) {
+                self.net.send(now, i + 1, SERVER, b);
+            }
+        }
+        self.now += 10;
+    }
+
+    /// `ms` of frames; `f` runs before each one.
+    fn run(&mut self, ms: u64, mut f: impl FnMut(&mut World)) {
+        let end = self.now + ms;
+        while self.now < end {
+            f(self);
+            self.frame();
+        }
+    }
+
+    /// Client `i` sends its player's pose at 20 Hz.
+    fn walk(&mut self, i: usize, pose: Pose) {
+        if self.now % 50 == 0 && self.cl[i].id.is_some() {
+            let (id, l) = (self.id(i), self.local(i));
+            self.cl[i].send_move(id, pose, l);
+        }
+    }
+}
+
+fn at(x: f32) -> Pose {
+    Pose { pos: [x, 0.0, 0.0], ..Pose::default() }
+}
+
+#[test]
+fn an_old_client_is_told_to_update() {
+    let mut core = Core::new(Config::default());
+    // A v1 HELLO: version 1, name, u64 model.
+    let v1 = [b'V', b'M', 1, 1, 0, 1, b'a', 0, 0, 0, 0, 0, 0, 0, 0];
+    core.on_datagram(addr(1), &v1, 0);
+    let out = core.take_out();
+    match Msg::decode(&out[0].1) {
+        Some(Msg::Refuse { reason }) => assert!(reason.contains("protocol 1"), "{reason}"),
+        m => panic!("{m:?}"),
+    }
+    assert!(core.player_names().is_empty());
+}
+
+#[test]
+fn the_shared_clock_is_known_within_a_few_ms() {
+    let mut w = World::new(Conditions::bad(0.10), 3);
+    let a = w.add("Ana");
+    w.run(3000, |_| {});
+    let est = w.cl[a].server_now(w.local(a)).unwrap();
+    let err = (est as i64 - w.now as i64).abs();
+    // Delay 40 ms plus up to 80 ms of jitter each way: the quickest exchange is nearly symmetric.
+    assert!(err <= 45, "clock off by {err} ms");
+}
+
+#[test]
+fn a_late_joiner_gets_the_name_and_model_with_30_percent_loss() {
+    for seed in 1..=5 {
+        let mut w = World::new(Conditions::bad(0.30), seed);
+        let a = w.add("Ana");
+        w.run(2000, |w| w.walk(a, at(1.0)));
+        let ida = w.id(a);
+        w.cl[a].set_node(ida, NODE_APPEARANCE, appearance(0xFBF1_DAE4_1545_B75D, 42));
+        w.run(5000, |w| w.walk(a, at(1.0)));
+        let b = w.add("Beto");
+        w.run(5000, |w| w.walk(a, at(1.0)));
+        let r = w.cl[b].remotes.get(&ida).unwrap_or_else(|| panic!("seed {seed}: B does not know A"));
+        assert_eq!(r.nodes[&NODE_IDENTITY].1, b"Ana".to_vec());
+        assert_eq!(read_appearance(&r.nodes[&NODE_APPEARANCE].1), Some((0xFBF1_DAE4_1545_B75D, 42)));
+        assert!(!r.timeline.is_empty());
+    }
+}
+
+#[test]
+fn the_newest_node_wins_whatever_is_lost_or_reordered() {
+    for seed in 1..=5 {
+        let mut w = World::new(Conditions::bad(0.30), seed);
+        let (a, b) = (w.add("Ana"), w.add("Beto"));
+        w.run(2000, |w| w.walk(a, at(0.0)));
+        let ida = w.id(a);
+        let mut n = 0u64;
+        w.run(3000, |w| {
+            w.walk(a, at(0.0));
+            if w.now % 120 == 0 && n < 20 {
+                n += 1;
+                w.cl[a].set_node(ida, NODE_APPEARANCE, appearance(n, 0));
+            }
+        });
+        w.run(5000, |w| w.walk(a, at(0.0)));
+        let got = read_appearance(&w.cl[b].remotes[&ida].nodes[&NODE_APPEARANCE].1);
+        assert_eq!(got, Some((20, 0)), "seed {seed}");
+    }
+}
+
+#[test]
+fn events_arrive_once_in_order_and_on_time_with_30_percent_loss() {
+    for seed in 1..=5 {
+        let mut w = World::new(Conditions::bad(0.30), seed);
+        let (a, b) = (w.add("Ana"), w.add("Beto"));
+        w.run(3000, |w| w.walk(a, at(0.0)));
+        let ida = w.id(a);
+        let mut sent = Vec::new();
+        w.run(5000, |w| {
+            w.walk(a, at(0.0));
+            if w.now % 100 == 0 && sent.len() < 50 {
+                let i = sent.len() as u8 + 1;
+                let l = w.local(a);
+                w.cl[a].event(ida, EVENT_JUMP, vec![i], l);
+                sent.push((i, w.now));
+            }
+        });
+        w.run(8000, |w| w.walk(a, at(0.0)));
+        let got: Vec<(u8, u32)> = w.cl[b].events.iter().map(|e| (e.3[0], e.1)).collect();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (1..=50).collect::<Vec<u8>>(), "seed {seed}");
+        // Each event carries when it happened on the shared clock, however late it arrived.
+        for ((_, t), (_, real)) in got.iter().zip(&sent) {
+            assert!((*t as i64 - *real as i64).abs() <= 45, "seed {seed}: event at {t}, happened at {real}");
+        }
+    }
+}
+
+#[test]
+fn range_decides_who_is_known() {
+    let mut w = World::new(Conditions::bad(0.10), 9);
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    let walk_both = |xa: f32| move |w: &mut World| {
+        w.walk(a, at(xa));
+        w.walk(b, at(1000.0));
+    };
+    w.run(3000, walk_both(0.0));
+    let ida = w.id(a);
+    assert!(!w.cl[b].remotes.contains_key(&ida), "1000 m apart");
+    w.run(3000, walk_both(900.0));
+    assert!(w.cl[b].remotes.contains_key(&ida), "100 m apart");
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&NODE_IDENTITY].1, b"Ana".to_vec());
+    w.run(3000, walk_both(5000.0));
+    assert!(!w.cl[b].remotes.contains_key(&ida), "4 km apart");
+}
+
+#[test]
+fn a_claimed_vehicle_is_shared_and_goes_with_its_owner() {
+    let mut w = World::new(Conditions::bad(0.30), 5);
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    w.run(2000, |w| w.walk(a, at(0.0)));
+    w.cl[a].claim(7, ENTITY_VEHICLE);
+    w.run(3000, |w| w.walk(a, at(0.0)));
+    let car = *w.cl[a].mine.get(&7).expect("A got a network id for its car");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        if w.now % 50 == 0 {
+            let l = w.local(a);
+            w.cl[a].send_move(car, at(3.0), l);
+        }
+    });
+    let ida = w.id(a);
+    let r = &w.cl[b].remotes[&car];
+    assert_eq!((r.owner, r.kind), (ida, ENTITY_VEHICLE));
+    // A leaves: both A and the car go.
+    for _ in 0..3 {
+        let bye = w.cl[a].bye();
+        w.net.send(w.now, a + 1, SERVER, bye);
+    }
+    w.dead[a] = true;
+    w.run(5000, |_| {});
+    assert!(w.cl[b].remotes.is_empty(), "{:?}", w.cl[b].remotes.keys().collect::<Vec<_>>());
+}
+
+/// A real recording (Larp 1, walking, running, a car) through the server, as B would draw it
+/// `delay` ms behind the shared clock: how far from where A really was.
+fn replay(loss: f64, seed: u64, delay: u32) -> (f32, f32) {
+    let (rows, _) = rec::parse(include_str!("../../testdata/rec-larp1.csv"));
+    let mut w = World::new(Conditions::bad(loss), seed);
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    w.run(2000, |w| w.walk(a, rows[0].1));
+    let ida = w.id(a);
+    let start = w.now;
+    let len = rows.last().unwrap().0;
+    let mut errs = Vec::new();
+    w.run(len, |w| {
+        let t = w.now - start;
+        w.walk(a, rec::at(&rows, t));
+        // B draws a frame every 10 ms once A's pose timeline is going.
+        let Some(r) = w.cl[b].remotes.get(&ida) else { return };
+        let Some(st) = w.cl[b].server_now(w.local(b)) else { return };
+        let show = st.wrapping_sub(delay);
+        let (Some(p), true) = (r.timeline.at(show), (show as u64) > start + 500) else { return };
+        let truth = rec::at(&rows, show as u64 - start);
+        errs.push(p.dist2(&truth).sqrt());
+    });
+    errs.sort_by(f32::total_cmp);
+    let avg = errs.iter().sum::<f32>() / errs.len() as f32;
+    let p95 = errs[errs.len() * 95 / 100];
+    println!("replay loss {loss} seed {seed} delay {delay} ms: {} frames, avg {avg:.3} m, p95 {p95:.3} m", errs.len());
+    (avg, p95)
+}
+
+#[test]
+fn a_recording_replays_closely_with_10_percent_loss() {
+    for seed in 1..=3 {
+        let (avg, p95) = replay(0.10, seed, 150);
+        assert!(avg < 0.05 && p95 < 0.20, "avg {avg}, p95 {p95}");
+    }
+}
+
+#[test]
+fn a_recording_replays_closely_with_30_percent_loss() {
+    for seed in 1..=3 {
+        let (avg, p95) = replay(0.30, seed, 150);
+        assert!(avg < 0.08 && p95 < 0.30, "avg {avg}, p95 {p95}");
+    }
+}
+
+// ---- stage 2: vehicles, weapons, health --------------------------------------------------------
+
+use vimp_proto::{
+    health, read_health, read_shot, read_vehicle, read_weapon, shot, vehicle, weapon, ENTITY_PLAYER, EVENT_ENTER_VEHICLE,
+    EVENT_LEAVE_VEHICLE, EVENT_SHOOT, NODE_HEALTH, NODE_VEHICLE, NODE_WEAPON,
+};
+
+/// A ride, with 30 % loss: A gets in its own car and drives; B, coming later, sees the car (A's),
+/// A in its driver's seat and A's getting in; B gets in as a passenger of A's car, and A sees B
+/// in its own car's seat 0; A gets out.
+#[test]
+fn a_ride_in_someone_elses_car() {
+    for seed in 1..=3 {
+        let mut w = World::new(Conditions::bad(0.30), seed);
+        let a = w.add("Ana");
+        let ida = w.id(a);
+        w.run(1000, |w| w.walk(a, at(0.0)));
+        w.cl[a].claim(1, ENTITY_VEHICLE);
+        w.run(3000, |w| w.walk(a, at(0.0)));
+        let car = w.cl[a].mine[&1];
+        w.cl[a].set_node(car, NODE_APPEARANCE, appearance(0xCA4, 0));
+        let l = w.local(a);
+        w.cl[a].event(ida, EVENT_ENTER_VEHICLE, vehicle(car, -1), l);
+        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(car, -1));
+        let drive = |w: &mut World| {
+            if w.now % 50 == 0 {
+                let x = (w.now as f32) / 1000.0;
+                let l = w.local(0);
+                let pose = Pose { pos: [x, 0.0, 0.0], vel: [1.0, 0.0, 0.0], rot: [3.0, -1.0], ..Pose::default() };
+                w.cl[0].send_move(car, pose, l);
+                w.walk(0, pose);
+            }
+        };
+        w.run(2000, drive);
+        let b = w.add("Beto");
+        w.run(4000, |w| {
+            drive(w);
+            w.walk(b, at(5.0));
+        });
+        let rc = w.cl[b].remotes.get(&car).unwrap_or_else(|| panic!("seed {seed}: B does not see the car"));
+        assert_eq!((rc.owner, rc.kind), (ida, ENTITY_VEHICLE));
+        assert_eq!(read_appearance(&rc.nodes[&NODE_APPEARANCE].1), Some((0xCA4, 0)));
+        let last = rc.timeline.at(rc.timeline.last_t().unwrap()).unwrap();
+        assert!(last.rot == [3.0, -1.0], "pitch and roll travel: {:?}", last.rot);
+        let ra = &w.cl[b].remotes[&ida];
+        assert_eq!(ra.kind, ENTITY_PLAYER);
+        assert_eq!(read_vehicle(&ra.nodes[&NODE_VEHICLE].1), Some((car, -1)), "B knows A drives the car");
+        // B joined after A got in: the event is gone, the node is what tells it.
+        assert!(w.cl[b].events.is_empty());
+
+        // B gets in as a passenger of A's car.
+        let (idb, lb) = (w.id(b), w.local(b));
+        w.cl[b].event(idb, EVENT_ENTER_VEHICLE, vehicle(car, 0), lb);
+        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(car, 0));
+        w.run(4000, |w| {
+            drive(w);
+            w.walk(b, at(5.0));
+        });
+        let rb = &w.cl[a].remotes[&idb];
+        assert_eq!(read_vehicle(&rb.nodes[&NODE_VEHICLE].1), Some((car, 0)), "A sees B in its own car's seat 0");
+        assert!(w.cl[a].events.iter().any(|e| e.0 == idb && e.2 == EVENT_ENTER_VEHICLE && read_vehicle(&e.3) == Some((car, 0))));
+
+        // A gets out.
+        let l = w.local(a);
+        w.cl[a].event(ida, EVENT_LEAVE_VEHICLE, car.to_le_bytes().to_vec(), l);
+        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
+        w.run(4000, |w| {
+            w.walk(0, at(2.0));
+            w.walk(b, at(5.0));
+        });
+        assert_eq!(read_vehicle(&w.cl[b].remotes[&ida].nodes[&NODE_VEHICLE].1), Some((0, 0)));
+        assert!(w.cl[b].events.iter().any(|e| e.0 == ida && e.2 == EVENT_LEAVE_VEHICLE));
+        // The car stays A's and stays known while A keeps it.
+        assert!(w.cl[b].remotes.contains_key(&car));
+    }
+}
+
+#[test]
+fn only_the_owner_moves_a_car() {
+    let mut w = World::new(Conditions::PERFECT, 1);
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    w.cl[a].claim(1, ENTITY_VEHICLE);
+    w.run(1000, |w| w.walk(a, at(0.0)));
+    let car = w.cl[a].mine[&1];
+    w.run(1000, |w| {
+        w.walk(a, at(0.0));
+        if w.now % 50 == 0 {
+            let l = w.local(0);
+            w.cl[0].send_move(car, at(10.0), l);
+            // B tries to move A's car, and to change its model.
+            let l = w.local(1);
+            w.cl[1].send_move(car, at(999.0), l);
+        }
+    });
+    w.cl[b].set_node(car, NODE_APPEARANCE, appearance(666, 0));
+    w.run(2000, |w| w.walk(a, at(0.0)));
+    let r = &w.cl[b].remotes[&car];
+    let p = r.timeline.at(r.timeline.last_t().unwrap()).unwrap();
+    assert_eq!(p.pos[0], 10.0);
+    assert!(!r.nodes.contains_key(&NODE_APPEARANCE));
+}
+
+/// Weapon in hand, aiming, shots (shown, nothing is hit) and health, with 30 % loss; a player who
+/// comes later gets the weapon and health as they are.
+#[test]
+fn weapon_shots_and_health() {
+    for seed in 1..=3 {
+        let mut w = World::new(Conditions::bad(0.30), seed);
+        let (a, b) = (w.add("Ana"), w.add("Beto"));
+        let ida = w.id(a);
+        w.run(1000, |w| w.walk(a, at(0.0)));
+        const PISTOL: u64 = 0x1B06_D571_AAAA_0001;
+        w.cl[a].set_node(ida, NODE_WEAPON, weapon(PISTOL, true));
+        let mut fired = Vec::new();
+        w.run(3000, |w| {
+            w.walk(a, at(0.0));
+            if w.now % 150 == 0 && fired.len() < 12 {
+                let target = [fired.len() as f32, 20.0, 1.0];
+                let l = w.local(a);
+                w.cl[a].event(ida, EVENT_SHOOT, shot(target), l);
+                fired.push(target);
+            }
+        });
+        for hp in [200i16, 150, 90, 0] {
+            w.cl[a].set_node(ida, NODE_HEALTH, health(hp, hp == 0));
+            w.run(100, |w| w.walk(a, at(0.0)));
+        }
+        w.run(5000, |w| w.walk(a, at(0.0)));
+        let shots: Vec<[f32; 3]> =
+            w.cl[b].events.iter().filter(|e| e.0 == ida && e.2 == EVENT_SHOOT).filter_map(|e| read_shot(&e.3)).collect();
+        assert_eq!(shots, fired, "seed {seed}: every shot, once, in order");
+        let r = &w.cl[b].remotes[&ida];
+        assert_eq!(read_weapon(&r.nodes[&NODE_WEAPON].1), Some((PISTOL, true)));
+        assert_eq!(read_health(&r.nodes[&NODE_HEALTH].1), Some((0, true)), "seed {seed}: the newest health");
+        // A late joiner gets them as they are now.
+        let c = w.add("Ceci");
+        w.run(4000, |w| w.walk(a, at(0.0)));
+        let r = &w.cl[c].remotes[&ida];
+        assert_eq!(read_weapon(&r.nodes[&NODE_WEAPON].1), Some((PISTOL, true)));
+        assert_eq!(read_health(&r.nodes[&NODE_HEALTH].1), Some((0, true)));
+    }
+}
+
+/// Resources: a client that runs scripts gets every client file and then the start, in order, over
+/// a lossy network; events go both ways; a client that does not run scripts is never sent a blob.
+#[test]
+fn resources_and_script_events_over_a_lossy_network() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::bad(0.30), 11);
+    let big: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    w.core.set_client_resources(vec![vimp_server::ClientResource {
+        name: "voz".into(),
+        files: vec![("voz".into(), "shared.lua".into(), b"Cfg = {}".to_vec()), ("voz".into(), "client/main.lua".into(), big.clone())],
+        scripts: vec!["shared.lua".into(), "client/main.lua".into()],
+    }]);
+    let a = w.add("Ana");
+    let old = w.add("Viejo");
+    w.cl[a].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.cl[a].send_blob(blob::KIND_EVENT, &blob::event("pma-voice:setTalkingMode", &[0x91, 0x02]));
+    w.run(3_000, |_| {});
+    let ida = w.id(a);
+    let mut ins = w.core.take_script_in();
+    assert!(ins.contains(&ScriptIn::ScriptsReady { id: ida }));
+    w.core.send_resources(ida);
+    w.run(20_000, |_| {});
+    let got = std::mem::take(&mut w.cl[a].blobs);
+    assert_eq!(got.len(), 3, "two files and the start");
+    assert_eq!(blob::read_file(&got[0].1).unwrap().1, "shared.lua");
+    let (_, path, bytes) = blob::read_file(&got[1].1).unwrap();
+    assert_eq!((path.as_str(), bytes == big), ("client/main.lua", true));
+    assert_eq!(blob::read_start(&got[2].1), Some(("voz".into(), vec!["shared.lua".into(), "client/main.lua".into()])));
+    ins.extend(w.core.take_script_in());
+    assert!(ins.contains(&ScriptIn::Event { from: ida, name: "pma-voice:setTalkingMode".into(), args: vec![0x91, 0x02] }));
+    w.core.trigger_client(-1, "pma-voice:syncRadioData", &[0x90]);
+    w.run(5_000, |_| {});
+    assert_eq!(w.cl[a].blobs, vec![(blob::KIND_EVENT, blob::event("pma-voice:syncRadioData", &[0x90]))]);
+    assert!(w.cl[old].blobs.is_empty());
+}

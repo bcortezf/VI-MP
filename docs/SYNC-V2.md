@@ -1,0 +1,102 @@
+# VI:MP sync v2 (design, hito 3)
+
+## Why not FiveM's way
+
+FiveM (OneSync) does not copy a player with natives. It hooks GTA V's own online code: the game
+serialises every networked entity as a *sync tree* of *data nodes* (movement, appearance, task tree,
+game state...). FiveM's server stores and forwards those nodes, and the other game builds a *clone*
+from them. The clone runs the game's own clone tasks, so animations, clothes and actions come out
+right without any work of FiveM's.
+
+GTA VI here is the Xbox build under larp. Its binary (`game_scarlett_master.exe`, 120 MB) has no
+class names: `CNetObjPed`, `netSyncTree`, `DataNode`, `rage::` all appear 0 times. Finding the online
+code, if it shipped at all, means reverse engineering without symbols. That is months of work, so we
+take FiveM's *architecture* and drive it with what we can reach: natives through ViceHook.
+
+## What we take from it
+
+1. **Network entities, each with an owner.** Players first; later the vehicle a player drives (the
+   driver owns it) and the NPCs a host chooses to share. Each has a network id, given by the server.
+2. **State in nodes, not one pose.** Each node has its own rate and its own reliability:
+
+   | node        | contents                                     | sent                   | channel    |
+   |-------------|----------------------------------------------|------------------------|------------|
+   | movement    | position, velocity, heading, gait, flags     | 20 Hz                  | unreliable |
+   | appearance  | model, outfit/clothes (when found)           | when it changes        | reliable   |
+   | weapon      | weapon in hand, aiming                       | when it changes        | reliable   |
+   | vehicle     | vehicle net id, seat                         | when it changes        | reliable   |
+   | health      | health, armour, dead                         | when it changes, ≤4 Hz | reliable   |
+   | events      | jump, enter/leave vehicle, shoot, melee hit  | when they happen       | reliable   |
+
+   *Unreliable* means the newest one wins and a lost one is not resent. *Reliable* means a sequence
+   number, the server's ack, and a resend until acked.
+3. **The server keeps the last copy of every node.** A player who joins or comes into range gets the
+   full state at once. Today, a lost PLAYER_INFO leaves a random ped.
+4. **Scoping.** The server sends each player only the entities within range (already 300 m), with
+   rates that drop with distance.
+5. **Sender time, not arrival time.** Each packet carries the sender's clock, synced through
+   PING/PONG. The receiver plays everything (poses and events) on one timeline, a fixed delay behind.
+   A jump then happens where it happened, not when the packet arrived.
+6. **On the receiver, one applicator per node.** Each is measured on its own in the mirror test.
+
+## How each piece is tested
+
+- **Rust, no game:** encode/decode round trips of every message. A simulated network (loss, jitter,
+  reordering, duplication) for the reliable channel and the node store: everything acked arrives once
+  and in order, and a late joiner gets the full state.
+- **Interpolation and timeline, no game:** the C++ playback code moves to its own file. A small test
+  exe feeds it a recorded CSV through the simulated network and checks the position error.
+- **In the game, one instance (mirror=1):** a copy of you 1.5 s behind, driven through the real
+  receiver. Every 10 s the log gives one number per node: position error, gait match, jumps
+  reproduced N/M, vehicle and seat match, model and outfit match.
+- **Experiments that pick themselves:** where a native's arguments are unknown (TASK_JUMP...), the
+  mirror tries each candidate in turn and the log says which works (`jump test:` lines).
+- **Record/replay:** `record=1` writes a CSV and `vimp-bot --replay` plays it as another player, so
+  the same route can be repeated after every change.
+
+## Open questions, answered by probes
+
+- **Clothes.** There is no ped-component native in the known list. Jason and Lucia are
+  "perschars": the probe calls `_GET_PERSCHAR_INDEX_FROM_PED_INDEX` and `_GET_PERSCHAR_OUTFIT` on
+  us, guarded, to find whether the outfit is an id we can send and apply.
+- **Jump.** Which TASK_JUMP form works on a non-player ped (jump test).
+- **Vehicles.** Creating one is `spawnVehicle`. Putting a ped in a seat is `SET_PED_INTO_VEHICLE`.
+  The driving itself is the movement node of the vehicle entity.
+
+## Status
+
+**Stage 1 (done, no game needed):**
+- Protocol 2: entities with owners, versioned nodes, the reliable lane, events and the shared clock
+  (docs/PROTOCOL.md).
+- A server with no socket inside (`server/src/lib.rs`).
+- The protocol client in Rust (`proto/src/client.rs`), used by vimp-bot.
+- The C++ copy (`client/wire.h`), used by vimp.asi.
+- Tests:
+  - `cargo test`: 30+ tests.
+  - Replaying a real recording through the server with 30 % loss: about 3 cm average error, 15 cm
+    at p95, drawn 150 ms behind.
+  - `wire_test.exe`: C++ against a real server with 30 % loss, everything passes.
+- In the game client:
+  - The model goes as the APPEARANCE node, and a model change remakes the ped.
+  - A jump is an EVENT, played on the receiver's timeline at the moment it happened.
+  - Poses are placed by their shared-clock time, not by arrival.
+
+**Stage 2 (done, no game needed for its tests):**
+- Vehicles as entities. The driver CLAIMs its car and sends its pose, with pitch and roll in the
+  pose, and its model. The other games create a copy and place it on its timeline (position,
+  rotation, velocity).
+- Seats: each player's VEHICLE node says which vehicle and seat. The others put its ped in that
+  seat, in the copy or in their own car (a passenger of mine). ENTER/LEAVE_VEHICLE are events.
+- Weapon: the WEAPON node (weapon in hand, aiming), shown on the name tag. It is also put in the
+  ped's hand, guarded (this build has no GIVE_WEAPON_TO_PED, so that may do nothing).
+- Shots: SHOOT events with where they went, shown and logged. Nothing is hit.
+- Health: the HEALTH node, on the name tag.
+- The mirror does all of it: a copy of your car beside you with its copy of you in the same seat.
+  The log gives "in the same seat N%" and how far the car copy is.
+- Tests:
+  - Rust: a ride in someone else's car, a late joiner, only the owner moves a car, weapon, 12 shots
+    in order, the newest health (30 % loss).
+  - wire_test.exe: a car, its pitch and roll, and the VEHICLE node through the C++ side.
+
+**Later:** handing a car to a new driver; giving the weapon for real (find the native); damage; the
+outfit; a pass on driving the ped, measured with the mirror.

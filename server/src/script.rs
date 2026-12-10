@@ -1,0 +1,887 @@
+//! The server's script runtime: one Lua 5.4 state per started resource (as FiveM does), each with
+//! the FiveM API of `prelude.lua` on top of the host functions here. Values cross between
+//! resources, and to and from clients, as msgpack.
+//!
+//! The runtime knows nothing of sockets: main.rs feeds it what players did (`ScriptIn`) and the
+//! players' names and positions, and takes what scripts asked for (`Out`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use mlua::{Function, Lua, MultiValue, Value};
+
+use crate::ace::{self, Acl};
+use crate::luaval;
+use crate::resources::{Manifest, Resource, Val};
+
+const PRELUDE: &str = include_str!("prelude.lua");
+/// The second layer of the FiveM API (ACE, raw state bags, exports as events, metadata...).
+const PRELUDE_COMPAT: &str = include_str!("prelude_compat.lua");
+
+/// What scripts asked the server to do, for main.rs to take.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    /// A line for the console.
+    Print(String),
+    /// TriggerClientEvent: to a player, or every player with -1.
+    ClientEvent { target: i32, name: String, args: Vec<u8> },
+    /// A replicated state bag key changed (value packed; nil packs as 0xc0).
+    State { bag: String, key: String, value: Vec<u8> },
+    /// A replicated convar changed.
+    Convar { name: String, value: String },
+    /// DropPlayer.
+    Drop { id: u16, reason: String },
+}
+
+#[derive(Default, Clone)]
+pub struct PlayerInfo {
+    pub name: String,
+    pub pos: Option<[f32; 3]>,
+    pub endpoint: String,
+}
+
+struct Vm {
+    name: String,
+    dir: PathBuf,
+    lua: Lua,
+    manifest: Manifest,
+}
+
+/// FiveM's metadata of a manifest: `key 'v'` is an entry of `key`; `keys { 'a', 'b' }` (a table
+/// under a name that ends in s) is two entries of `key`.
+fn metadata(m: &Manifest, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in &m.directives {
+        let hit = match v {
+            Val::Str(_) => k == key,
+            Val::List(_) => k.strip_suffix('s').unwrap_or(k) == key || k == key,
+        };
+        if hit {
+            out.extend(v.strings());
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Host {
+    /// name -> (value, replicated)
+    convars: HashMap<String, (String, bool)>,
+    players: BTreeMap<u16, PlayerInfo>,
+    /// bag -> key -> (packed value, replicated)
+    states: HashMap<String, HashMap<String, (Vec<u8>, bool)>>,
+    /// command -> (resource, restricted)
+    commands: HashMap<String, (String, bool)>,
+    out: Vec<Out>,
+    acl: Acl,
+    /// CancelEvent: one flag per event being dispatched, and the flag of the last one that ended.
+    cancel: Vec<bool>,
+    was_canceled: bool,
+}
+
+pub struct Runtime {
+    host: Arc<Mutex<Host>>,
+    vms: Arc<Mutex<Vec<Vm>>>,
+    start: Instant,
+}
+
+fn lerr(e: impl std::fmt::Display) -> mlua::Error {
+    mlua::Error::runtime(e.to_string())
+}
+
+/// GTA's string hash (joaat), lowercased first as the game does.
+pub fn joaat(s: &str) -> u32 {
+    let mut h: u32 = 0;
+    for b in s.to_ascii_lowercase().bytes() {
+        h = h.wrapping_add(b as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// FiveM's console colours (^0-^9) out.
+fn strip_colors(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '^' && it.peek().is_some_and(|d| d.is_ascii_digit()) {
+            it.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Runtime {
+    pub fn new(convars: HashMap<String, (String, bool)>) -> Runtime {
+        let host = Host { convars, ..Default::default() };
+        Runtime { host: Arc::new(Mutex::new(host)), vms: Arc::new(Mutex::new(Vec::new())), start: Instant::now() }
+    }
+
+    fn lua_of(vms: &Arc<Mutex<Vec<Vm>>>, res: &str) -> Option<Lua> {
+        vms.lock().unwrap().iter().find(|v| v.name == res).map(|v| v.lua.clone())
+    }
+
+    fn all_luas(vms: &Arc<Mutex<Vec<Vm>>>) -> Vec<(String, Lua)> {
+        vms.lock().unwrap().iter().map(|v| (v.name.clone(), v.lua.clone())).collect()
+    }
+
+    /// Calls global `f` with `args` in every resource; errors go to the console.
+    fn broadcast(host: &Arc<Mutex<Host>>, vms: &Arc<Mutex<Vec<Vm>>>, f: &str, args: impl Fn(&Lua) -> mlua::Result<MultiValue>) {
+        for (name, lua) in Self::all_luas(vms) {
+            let r = (|| -> mlua::Result<()> {
+                let func: Function = lua.globals().get(f)?;
+                func.call::<()>(args(&lua)?)
+            })();
+            if let Err(e) = r {
+                host.lock().unwrap().out.push(Out::Print(format!("[{name}] error: {e}")));
+            }
+        }
+    }
+
+    fn dispatch(host: &Arc<Mutex<Host>>, vms: &Arc<Mutex<Vec<Vm>>>, name: &str, args: &[u8], src: Option<u16>, net: bool, invoker: Option<&str>) {
+        host.lock().unwrap().cancel.push(false);
+        Self::dispatch_inner(host, vms, name, args, src, net, invoker);
+        let mut h = host.lock().unwrap();
+        h.was_canceled = h.cancel.pop().unwrap_or(false);
+    }
+
+    fn dispatch_inner(host: &Arc<Mutex<Host>>, vms: &Arc<Mutex<Vec<Vm>>>, name: &str, args: &[u8], src: Option<u16>, net: bool, invoker: Option<&str>) {
+        Self::broadcast(host, vms, "__vimp_dispatch", |lua| {
+            Ok(MultiValue::from_iter([
+                Value::String(lua.create_string(name)?),
+                Value::String(lua.create_string(args)?),
+                src.map(|s| Value::Integer(s as i64)).unwrap_or(Value::Nil),
+                Value::Boolean(net),
+                match invoker {
+                    Some(i) => Value::String(lua.create_string(i)?),
+                    None => Value::Nil,
+                },
+            ]))
+        });
+    }
+
+    fn set_state(host: &Arc<Mutex<Host>>, vms: &Arc<Mutex<Vec<Vm>>>, bag: &str, key: &str, value: Vec<u8>, replicated: bool) {
+        {
+            let mut h = host.lock().unwrap();
+            if value == [0xc0] {
+                if let Some(b) = h.states.get_mut(bag) {
+                    b.remove(key);
+                }
+            } else {
+                h.states.entry(bag.to_string()).or_default().insert(key.to_string(), (value.clone(), replicated));
+            }
+            if replicated {
+                h.out.push(Out::State { bag: bag.to_string(), key: key.to_string(), value: value.clone() });
+            }
+        }
+        Self::broadcast(host, vms, "__vimp_statechange", |lua| {
+            Ok(MultiValue::from_iter([
+                Value::String(lua.create_string(bag)?),
+                Value::String(lua.create_string(key)?),
+                Value::String(lua.create_string(&value)?),
+                Value::Boolean(replicated),
+            ]))
+        });
+    }
+
+    /// The host functions one resource's prelude builds on.
+    fn host_table(&self, lua: &Lua, res: &str) -> mlua::Result<mlua::Table> {
+        let t = lua.create_table()?;
+        let host = self.host.clone();
+        let vms = self.vms.clone();
+        let start = self.start;
+        let res = res.to_string();
+
+        let r = res.clone();
+        t.set("resource_name", lua.create_function(move |_, ()| Ok(r.clone()))?)?;
+        t.set("is_server", lua.create_function(|_, ()| Ok(true))?)?;
+        t.set("now", lua.create_function(move |_, ()| Ok(start.elapsed().as_millis() as i64))?)?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "print",
+            lua.create_function(move |_, s: String| {
+                h.lock().unwrap().out.push(Out::Print(format!("[{r}] {}", strip_colors(&s))));
+                Ok(())
+            })?,
+        )?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "error",
+            lua.create_function(move |_, s: String| {
+                h.lock().unwrap().out.push(Out::Print(format!("[{r}] error: {}", strip_colors(&s))));
+                Ok(())
+            })?,
+        )?;
+        let (h, v, r) = (host.clone(), vms.clone(), res.clone());
+        t.set(
+            "trigger_local",
+            lua.create_function(move |_, (name, args): (String, mlua::LuaString)| {
+                Self::dispatch(&h, &v, &name, &args.as_bytes(), None, false, Some(&r));
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "trigger_client",
+            lua.create_function(move |_, (name, target, args): (String, String, mlua::LuaString)| {
+                let target: i32 = target.trim().parse().unwrap_or(0);
+                if target != 0 {
+                    h.lock().unwrap().out.push(Out::ClientEvent { target, name, args: args.as_bytes().to_vec() });
+                }
+                Ok(())
+            })?,
+        )?;
+        let (v, r) = (vms.clone(), res.clone());
+        t.set(
+            "call_export",
+            lua.create_function(move |lua, (target, fname, args): (String, String, mlua::LuaString)| {
+                let other = Self::lua_of(&v, &target).ok_or_else(|| lerr(format!("no such resource {target}")))?;
+                let f: Function = other.globals().get("__vimp_export")?;
+                let packed: mlua::LuaString = f.call((fname, other.create_string(&*args.as_bytes())?, r.clone()))?;
+                lua.create_string(&*packed.as_bytes())
+            })?,
+        )?;
+        let v = vms.clone();
+        t.set(
+            "call_ref",
+            lua.create_function(move |lua, (reference, args): (String, mlua::LuaString)| {
+                let (target, id) = reference.rsplit_once(':').ok_or_else(|| lerr("bad function reference"))?;
+                let other = Self::lua_of(&v, target).ok_or_else(|| lerr(format!("no such resource {target}")))?;
+                let f: Function = other.globals().get("__vimp_callref")?;
+                let packed: mlua::LuaString = f.call((id.to_string(), other.create_string(&*args.as_bytes())?))?;
+                lua.create_string(&*packed.as_bytes())
+            })?,
+        )?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "register_command",
+            lua.create_function(move |_, (name, restricted): (String, bool)| {
+                let mut h = h.lock().unwrap();
+                // FiveM: the resource may always use its own command; everyone may unless restricted.
+                let object = format!("command.{name}");
+                h.acl.add_ace(&format!("resource.{r}"), &object, true);
+                if !restricted {
+                    h.acl.add_ace(ace::EVERYONE, &object, true);
+                }
+                h.commands.insert(name, (r.clone(), restricted));
+                Ok(())
+            })?,
+        )?;
+        let (h, v, r) = (host.clone(), vms.clone(), res.clone());
+        t.set(
+            "execute",
+            lua.create_function(move |_, line: String| {
+                // ExecuteCommand from a script runs as the resource (FiveM: principal resource.<name>).
+                Self::run_command(&h, &v, &line, 0, Some(&format!("resource.{r}")));
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "ace_check",
+            lua.create_function(move |_, (principal, object): (String, String)| Ok(h.lock().unwrap().acl.check(&principal, &object)))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "ace_player",
+            lua.create_function(move |_, (id, object): (u16, String)| {
+                let h = h.lock().unwrap();
+                Ok(h.acl.check_any(&Self::principals(&h, id), &object))
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "cancel_event",
+            lua.create_function(move |_, ()| {
+                if let Some(c) = h.lock().unwrap().cancel.last_mut() {
+                    *c = true;
+                }
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set("was_canceled", lua.create_function(move |_, ()| Ok(h.lock().unwrap().was_canceled))?)?;
+        let v = vms.clone();
+        t.set(
+            "manifest",
+            lua.create_function(move |_, (r, key): (String, String)| {
+                Ok(v.lock().unwrap().iter().find(|x| x.name == r).map(|x| metadata(&x.manifest, &key)))
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "commands",
+            lua.create_function(move |_, ()| {
+                let h = h.lock().unwrap();
+                let mut v: Vec<(String, String)> = h.commands.iter().map(|(n, (r, _))| (n.clone(), r.clone())).collect();
+                v.sort();
+                Ok(v.into_iter().map(|(n, r)| vec![n, r]).collect::<Vec<_>>())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "state_keys",
+            lua.create_function(move |_, bag: String| {
+                let mut v: Vec<String> = h.lock().unwrap().states.get(&bag).map(|b| b.keys().cloned().collect()).unwrap_or_default();
+                v.sort();
+                Ok(v)
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "get_convar",
+            lua.create_function(move |_, name: String| Ok(h.lock().unwrap().convars.get(&name).map(|c| c.0.clone())))?,
+        )?;
+        let (h, vc) = (host.clone(), vms.clone());
+        t.set(
+            "set_convar",
+            lua.create_function(move |_, (name, value, rep): (String, String, bool)| {
+                {
+                    let mut h = h.lock().unwrap();
+                    h.convars.insert(name.clone(), (value.clone(), rep));
+                    if rep {
+                        h.out.push(Out::Convar { name: name.clone(), value });
+                    }
+                }
+                // AddConvarChangeListener, in every resource.
+                Self::broadcast(&h, &vc, "__vimp_convar", |lua| Ok(MultiValue::from_iter([Value::String(lua.create_string(&name)?)])));
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "state_get",
+            lua.create_function(move |lua, (bag, key): (String, String)| {
+                let v = h.lock().unwrap().states.get(&bag).and_then(|b| b.get(&key)).map(|x| x.0.clone());
+                v.map(|b| lua.create_string(&b)).transpose()
+            })?,
+        )?;
+        let (h, v) = (host.clone(), vms.clone());
+        t.set(
+            "state_set",
+            lua.create_function(move |_, (bag, key, value, rep): (String, String, mlua::LuaString, bool)| {
+                Self::set_state(&h, &v, &bag, &key, value.as_bytes().to_vec(), rep);
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set("players", lua.create_function(move |_, ()| Ok(h.lock().unwrap().players.keys().copied().collect::<Vec<u16>>()))?)?;
+        let h = host.clone();
+        t.set(
+            "player_name",
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.name.clone())))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "player_pos",
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).and_then(|p| p.pos).map(|p| p.to_vec())))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "player_endpoint",
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.endpoint.clone())))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "drop_player",
+            lua.create_function(move |_, (id, reason): (u16, String)| {
+                h.lock().unwrap().out.push(Out::Drop { id, reason });
+                Ok(())
+            })?,
+        )?;
+        let v = vms.clone();
+        t.set(
+            "load_file",
+            lua.create_function(move |lua, (r, path): (String, String)| {
+                let dir = v.lock().unwrap().iter().find(|x| x.name == r).map(|x| x.dir.clone());
+                let Some(dir) = dir else { return Ok(None) };
+                if path.contains("..") {
+                    return Ok(None);
+                }
+                Ok(std::fs::read(dir.join(path)).ok().map(|b| lua.create_string(&b)).transpose()?)
+            })?,
+        )?;
+        let v = vms.clone();
+        t.set(
+            "resource_state",
+            lua.create_function(move |_, r: String| {
+                Ok(if v.lock().unwrap().iter().any(|x| x.name == r) { "started" } else { "missing" })
+            })?,
+        )?;
+        let v = vms.clone();
+        t.set(
+            "resource_path",
+            lua.create_function(move |_, r: String| {
+                Ok(v.lock().unwrap().iter().find(|x| x.name == r).map(|x| x.dir.to_string_lossy().to_string()))
+            })?,
+        )?;
+        let v = vms.clone();
+        t.set("resources", lua.create_function(move |_, ()| Ok(v.lock().unwrap().iter().map(|x| x.name.clone()).collect::<Vec<_>>()))?)?;
+        t.set("joaat", lua.create_function(|_, s: String| Ok(joaat(&s) as i32 as i64))?)?;
+        t.set("my_server_id", lua.create_function(|_, ()| Ok(0))?)?;
+        Ok(t)
+    }
+
+    /// Starts a resource: a new Lua state, the prelude, then its server scripts in order.
+    /// JS scripts are skipped (no JS runtime), with a line in the console.
+    pub fn start(&mut self, r: &Resource) -> Result<(), String> {
+        // FiveM gives scripts `debug` (tracebacks); mlua leaves it out of the safe set.
+        let lua = unsafe { Lua::unsafe_new_with(mlua::StdLib::ALL_SAFE | mlua::StdLib::DEBUG, mlua::LuaOptions::default()) };
+        // Known before its prelude runs: the second layer reads the manifest.
+        self.vms.lock().unwrap().push(Vm { name: r.name.clone(), dir: r.dir.clone(), lua: lua.clone(), manifest: r.manifest.clone() });
+        let setup = (|| -> mlua::Result<()> {
+            luaval::install(&lua)?;
+            let host = self.host_table(&lua, &r.name)?;
+            lua.globals().set("__host", host.clone())?;
+            lua.load(PRELUDE).set_name("@vimp/prelude.lua").exec()?;
+            // The prelude takes `__host` away; the second layer gets it again, and takes it away too.
+            lua.globals().set("__host", host)?;
+            lua.load(PRELUDE_COMPAT).set_name("@vimp/prelude_compat.lua").exec()
+        })();
+        if let Err(e) = setup {
+            self.vms.lock().unwrap().retain(|v| v.name != r.name);
+            return Err(format!("{}: prelude: {e}", r.name));
+        }
+        for f in r.server_files() {
+            if f.ends_with(".js") {
+                self.print(format!("[{}] {f}: JS scripts are not supported yet, skipped", r.name));
+                continue;
+            }
+            let path = r.dir.join(&f);
+            let src = match std::fs::read(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.print(format!("[{}] {f}: {e}", r.name));
+                    continue;
+                }
+            };
+            // A script runs as a thread, so its top level may Wait (FiveM allows it).
+            let run = (|| -> mlua::Result<()> {
+                // Through the prelude: FiveM's `hash` literals become numbers first.
+                let loader: Function = lua.globals().get("__vimp_load")?;
+                let (chunk, err): (Option<Function>, Option<String>) =
+                    loader.call((lua.create_string(&src)?, format!("@{}/{f}", r.name)))?;
+                let chunk = chunk.ok_or_else(|| lerr(err.unwrap_or_default()))?;
+                let ct: Function = lua.globals().get("CreateThread")?;
+                ct.call::<()>(chunk)
+            })();
+            if let Err(e) = run {
+                self.print(format!("[{}] {f}: {e}", r.name));
+            }
+        }
+        let name = r.name.clone();
+        let args = luaval_args(&name);
+        Self::dispatch(&self.host, &self.vms, "onResourceStart", &args, None, false, Some(&name));
+        Self::dispatch(&self.host, &self.vms, "onServerResourceStart", &args, None, false, Some(&name));
+        Ok(())
+    }
+
+    fn print(&self, s: String) {
+        self.host.lock().unwrap().out.push(Out::Print(s));
+    }
+
+    /// What a player is for the access lists: `player.<id>` and `identifier.<each identifier>`.
+    fn principals(h: &Host, id: u16) -> Vec<String> {
+        let mut v = vec![format!("player.{id}")];
+        if let Some(p) = h.players.get(&id) {
+            v.push(format!("identifier.vimp:{}", p.name));
+        }
+        v
+    }
+
+    /// A command line (from the console, source 0, or a player). True if it is a known command.
+    /// `as_principal`: who runs it when it is not the console or a player (a resource's ExecuteCommand).
+    fn run_command(host: &Arc<Mutex<Host>>, vms: &Arc<Mutex<Vec<Vm>>>, line: &str, src: u16, as_principal: Option<&str>) -> bool {
+        let line = line.trim().trim_start_matches('/');
+        let words = crate::resources::words(line);
+        let Some(cmd) = words.first().map(|w| w.to_ascii_lowercase()) else { return false };
+        let builtin = Acl::is_command(&cmd);
+        let owner = host.lock().unwrap().commands.get(&cmd).cloned();
+        if owner.is_none() && !builtin {
+            return false;
+        }
+        {
+            let mut h = host.lock().unwrap();
+            let who = match (as_principal, src) {
+                (Some(p), _) => vec![p.to_string()],
+                (None, 0) => vec![ace::CONSOLE.to_string()],
+                (None, id) => Self::principals(&h, id),
+            };
+            if !h.acl.check_any(&who, &format!("command.{cmd}")) {
+                h.out.push(Out::Print(format!("Access denied for command {cmd}.")));
+                return true;
+            }
+            if builtin {
+                match h.acl.command(&words) {
+                    Ok(lines) => h.out.extend(lines.into_iter().map(Out::Print)),
+                    Err(e) => h.out.push(Out::Print(e)),
+                }
+                return true;
+            }
+        }
+        let Some((res, _)) = owner else { return true };
+        if let Some(lua) = Self::lua_of(vms, &res) {
+            let r = (|| -> mlua::Result<()> {
+                let f: Function = lua.globals().get("__vimp_command")?;
+                f.call::<()>((cmd.clone(), src as i64, line.to_string()))
+            })();
+            if let Err(e) = r {
+                host.lock().unwrap().out.push(Out::Print(format!("[{res}] error: {e}")));
+            }
+        }
+        true
+    }
+
+    pub fn command(&mut self, line: &str, src: u16) -> bool {
+        Self::run_command(&self.host, &self.vms, line, src, None)
+    }
+
+    pub fn player_joined(&mut self, id: u16, name: &str, endpoint: &str) {
+        self.host
+            .lock()
+            .unwrap()
+            .players
+            .insert(id, PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string() });
+        // FiveM: playerJoining, source the new id, argument the old (temporary) one.
+        Self::dispatch(&self.host, &self.vms, "playerJoining", &luaval_args(&id.to_string()), Some(id), false, None);
+    }
+
+    pub fn player_dropped(&mut self, id: u16, reason: &str) {
+        Self::dispatch(&self.host, &self.vms, "playerDropped", &luaval_args(reason), Some(id), false, None);
+        let mut h = self.host.lock().unwrap();
+        h.players.remove(&id);
+        h.states.remove(&format!("player:{id}"));
+    }
+
+    pub fn set_player_pos(&mut self, id: u16, pos: Option<[f32; 3]>) {
+        if let Some(p) = self.host.lock().unwrap().players.get_mut(&id) {
+            p.pos = pos;
+        }
+    }
+
+    /// TriggerServerEvent from a player: only handlers of RegisterNetEvent'd names run.
+    pub fn net_event(&mut self, from: u16, name: &str, args: &[u8]) {
+        Self::dispatch(&self.host, &self.vms, name, args, Some(from), true, None);
+    }
+
+    /// A player set a key of its own state bag (LocalPlayer.state:set(k, v, true)). Only its own bag.
+    pub fn client_state(&mut self, from: u16, bag: &str, key: &str, value: Vec<u8>) {
+        if bag == format!("player:{from}") {
+            Self::set_state(&self.host, &self.vms, bag, key, value, true);
+        }
+    }
+
+    /// The replicated state of every bag, for a player that just started its scripts.
+    pub fn replicated_state(&self) -> Vec<(String, String, Vec<u8>)> {
+        let h = self.host.lock().unwrap();
+        let mut v = Vec::new();
+        for (bag, keys) in &h.states {
+            for (k, (val, rep)) in keys {
+                if *rep {
+                    v.push((bag.clone(), k.clone(), val.clone()));
+                }
+            }
+        }
+        v
+    }
+
+    pub fn replicated_convars(&self) -> Vec<(String, String)> {
+        self.host.lock().unwrap().convars.iter().filter(|(_, v)| v.1).map(|(k, v)| (k.clone(), v.0.clone())).collect()
+    }
+
+    /// Wakes the threads that are due, in every resource.
+    pub fn tick(&mut self) {
+        Self::broadcast(&self.host, &self.vms, "__vimp_tick", |_| Ok(MultiValue::new()));
+    }
+
+    pub fn take_out(&mut self) -> Vec<Out> {
+        std::mem::take(&mut self.host.lock().unwrap().out)
+    }
+
+    pub fn resource_names(&self) -> Vec<String> {
+        self.vms.lock().unwrap().iter().map(|v| v.name.clone()).collect()
+    }
+}
+
+/// One string argument, packed as an argument list.
+fn luaval_args(s: &str) -> Vec<u8> {
+    let mut v = vec![0x91];
+    let b = s.as_bytes();
+    if b.len() < 32 {
+        v.push(0xa0 | b.len() as u8);
+    } else {
+        v.push(0xda);
+        v.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    }
+    v.extend_from_slice(b);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::parse_manifest;
+
+    fn res(root: &std::path::Path, name: &str, files: &[(&str, &str)]) -> Resource {
+        let dir = root.join(name);
+        for (p, s) in files {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        }
+        let m = std::fs::read_to_string(dir.join("fxmanifest.lua")).unwrap();
+        Resource { name: name.into(), dir, manifest: parse_manifest(&m) }
+    }
+
+    fn prints(rt: &mut Runtime) -> Vec<String> {
+        rt.take_out()
+            .into_iter()
+            .filter_map(|o| if let Out::Print(s) = o { Some(s) } else { None })
+            .collect()
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vimp-script-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn events_threads_exports_state_and_commands() {
+        let root = tmp("a");
+        let a = res(
+            &root,
+            "a",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 'server.lua'\n"),
+                (
+                    "server.lua",
+                    r#"
+                    exports('sum', function(x, y) return x + y, GetInvokingResource() end)
+                    exports('call', function(cb) return cb(20) end)
+                    RegisterNetEvent('a:hi', function(v, t)
+                        print(('net from %s: %s %s %s'):format(source, tostring(v), t.k, #(v - vector3(0, 0, 0)) ))
+                        TriggerClientEvent('a:back', source, 'ok', { 1, 2, 3 })
+                    end)
+                    AddEventHandler('local:only', function() print('local ran, source ' .. tostring(source)) end)
+                    AddEventHandler('playerJoining', function() print('joining ' .. source .. ' ' .. GetPlayerName(source)) end)
+                    CreateThread(function()
+                        Wait(100)
+                        print('after wait, convar ' .. GetConvar('x', 'none') .. ' ' .. GetConvarInt('n', 0))
+                    end)
+                    RegisterCommand('hello', function(src, args, raw) print('cmd ' .. src .. ' ' .. args[1] .. ' ' .. raw) end, false)
+                    AddStateBagChangeHandler('radio', nil, function(bag, key, value) print('state ' .. bag .. ' ' .. key .. ' ' .. tostring(value)) end)
+                    "#,
+                ),
+            ],
+        );
+        let b = res(
+            &root,
+            "b",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_scripts { 'b.lua', 'mute.js' }\n"),
+                ("mute.js", "RegisterCommand('x', () => {})"),
+                (
+                    "b.lua",
+                    r#"
+                    local s, inv = exports.a:sum(2, 3)
+                    print('sum ' .. s .. ' from ' .. tostring(inv))
+                    print('callback ' .. exports['a']:call(function(x) return x * 2 end))
+                    TriggerEvent('local:only')
+                    local p = Player(7).state
+                    p:set('radio', 30, true)
+                    p.proximity = { index = 2, distance = 7.0 }
+                    print('read back ' .. p.radio .. ' ' .. p.proximity.distance .. ' ' .. tostring(p.nothing))
+                    print(json.encode({ a = 1, b = { 1, 2 } }), json.decode('{"x":[1,2,{"y":true}]}').x[3].y)
+                    print(GetHashKey('adder'), `adder`, '`not`')
+                    "#,
+                ),
+            ],
+        );
+        let mut conv = HashMap::new();
+        conv.insert("x".to_string(), ("yes".to_string(), true));
+        conv.insert("n".to_string(), ("42".to_string(), false));
+        let mut rt = Runtime::new(conv);
+        rt.start(&a).unwrap();
+        rt.start(&b).unwrap();
+        rt.player_joined(7, "Ana", "127.0.0.1:1");
+        let ev = {
+            let lua = Lua::new();
+            luaval::install(&lua).unwrap();
+            lua.load(PRELUDE_TEST_VEC).exec().unwrap();
+            let v: mlua::LuaString = lua.load("return msgpack.pack_args(vector3(3, 4, 0), { k = 'v' })").eval().unwrap();
+            v.as_bytes().to_vec()
+        };
+        rt.net_event(7, "a:hi", &ev);
+        rt.net_event(7, "local:only", &luaval_args("x")); // not a net event: ignored
+        assert!(rt.command("hello world", 0));
+        assert!(!rt.command("nobody", 0));
+        let out = rt.take_out();
+        let p: Vec<String> = out.iter().filter_map(|o| if let Out::Print(s) = o { Some(s.clone()) } else { None }).collect();
+        let has = |s: &str| p.iter().any(|x| x.contains(s));
+        assert!(has("[b] sum 5 from b"), "{p:#?}");
+        assert!(has("[b] callback 40"), "{p:#?}");
+        assert!(has("[a] local ran, source nil"), "{p:#?}");
+        assert!(has("[a] state player:7 radio 30"), "{p:#?}");
+        assert!(has("[b] read back 30 7.0 nil"), "{p:#?}");
+        assert!(has(r#"{"x":[1,2,{"y":true}]}"#) == false);
+        assert!(has("true"), "{p:#?}");
+        assert!(has("JS scripts are not supported"), "{p:#?}");
+        assert!(has("[a] joining 7 Ana"), "{p:#?}");
+        assert!(has("[a] net from 7: vector3(3.0, 4.0, 0.0) v 5.0"), "{p:#?}");
+        assert!(has("[a] cmd 0 world hello world"), "{p:#?}");
+        assert!(!p.iter().any(|x| x.contains("local ran") && x.contains("source 7")), "{p:#?}");
+        assert!(out.iter().any(|o| matches!(o, Out::ClientEvent { target: 7, name, .. } if name == "a:back")));
+        assert!(out.iter().any(|o| matches!(o, Out::State { bag, key, .. } if bag == "player:7" && key == "radio")));
+        // The thread waits 100 ms.
+        rt.tick();
+        assert!(!prints(&mut rt).iter().any(|s| s.contains("after wait")));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        rt.tick();
+        assert!(prints(&mut rt).iter().any(|s| s.contains("[a] after wait, convar yes 42")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compat_layer_ace_exports_as_events_metadata_and_state() {
+        let root = tmp("compat");
+        let a = res(
+            &root,
+            "bridge",
+            &[
+                (
+                    "fxmanifest.lua",
+                    "fx_version 'cerulean'\ngame 'gta5'\nauthor 'me'\nserver_scripts { 'server.lua' }\nserver_export 'Greet'\n",
+                ),
+                (
+                    "server.lua",
+                    r#"
+                    -- A bridge: answers another resource's export through FiveM's export event.
+                    AddEventHandler('__cfx_export_es_extended_getSharedObject', function(setCB)
+                        setCB(function(x) return 'ESX', x end)
+                    end)
+                    function Greet(n) return 'hello ' .. n end
+                    exports('double', function(x) return x * 2 end)
+                    RegisterCommand('kick', function(src, args) print('kick by ' .. src .. ' of ' .. tostring(args[1])) end, true)
+                    RegisterCommand('hello', function(src) print('hello from ' .. src) end, false)
+                    AddEventHandler('compra', function() CancelEvent() end)
+                    AddConvarChangeListener('voice_*', function(name) print('convar changed ' .. name .. ' = ' .. GetConvar(name, '')) end)
+                    "#,
+                ),
+            ],
+        );
+        let b = res(
+            &root,
+            "consumer",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 'b.lua'\n"),
+                (
+                    "b.lua",
+                    r#"
+                    print('bridge', exports.es_extended:getSharedObject(5))
+                    print('manifest export', exports.bridge:Greet('ana'), exports['bridge']:double(4))
+                    local got
+                    TriggerEvent('__cfx_export_bridge_double', function(f) got = f end)
+                    print('by event', got(21))
+                    print('missing', pcall(function() return exports.bridge:nothing() end))
+                    print('meta', GetNumResourceMetadata('bridge', 'server_script'), GetResourceMetadata('bridge', 'server_script', 0),
+                        GetResourceMetadata('bridge', 'author', 0), GetResourceMetadata('bridge', 'game', 0), GetResourceMetadata('bridge', 'nothing', 0))
+                    TriggerEvent('compra')
+                    print('canceled', WasEventCanceled())
+                    TriggerEvent('otra')
+                    print('canceled after', WasEventCanceled())
+                    local t = SetTimeout(10, function() print('timer must not run') end)
+                    ClearTimeout(t)
+                    SetTimeout(10, function() print('timer ran') end)
+                    local st = Player(7).state
+                    st:set('local_only', 1)
+                    st:set('shared', 2, true)
+                    st.direct = 3
+                    print('state', st.local_only, st.shared, st.direct, StateBagHasKey('player:7', 'shared'), GetStateBagValue('player:7', 'direct'),
+                        table.concat(GetStateBagKeys('player:7'), ','))
+                    print('same object', Player(Player(7)).state.shared)
+                    SetConvarReplicated('voice_x', 'yes')
+                    SetConvar('other_thing', '1')
+                    RegisterCommand('acl', function(src)
+                        print('acl', src, IsPlayerAceAllowed(src, 'command.kick'), IsPlayerAceAllowed(src, 'vip.sala'), IsAceAllowed('vip.sala'),
+                            IsPrincipalAceAllowed('group.admin', 'command.kick'), GetPlayerIdentifierByType(src, 'vimp'), DoesPlayerExist(src), DoesPlayerExist(99))
+                    end, false)
+                    local n = 0
+                    for _, c in ipairs(GetRegisteredCommands()) do if c.resource == 'bridge' then n = n + 1 end end
+                    print('commands of bridge', n)
+                    ExecuteCommand('kick from-resource')
+                    "#,
+                ),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        // As server.cfg would: before the resources start.
+        assert!(rt.command("add_ace group.admin command allow", 0));
+        assert!(rt.command("add_ace group.admin vip allow", 0));
+        assert!(rt.command("add_principal identifier.vimp:Ana group.admin", 0));
+        rt.start(&a).unwrap();
+        rt.start(&b).unwrap();
+        rt.player_joined(7, "Ana", "127.0.0.1:1");
+        rt.player_joined(8, "Eva", "127.0.0.1:2");
+        assert!(rt.command("kick eva", 0)); // the console may
+        assert!(rt.command("kick eva", 7)); // Ana is an admin
+        assert!(rt.command("kick ana", 8)); // Eva is not: known command, denied
+        assert!(rt.command("hello", 8)); // not restricted
+        let acl7 = rt.command("acl", 7);
+        if !acl7 {
+            panic!("{:#?}", rt.take_out());
+        }
+        assert!(rt.command("acl", 8));
+        assert!(rt.command("test_ace identifier.vimp:Eva command.kick", 0));
+        assert!(rt.command("add_ace x y allow", 8)); // a player without the right cannot change the lists
+        assert!(rt.command("test_ace x y", 0));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        rt.tick();
+        let out = rt.take_out();
+        let p: Vec<String> = out.iter().filter_map(|o| if let Out::Print(s) = o { Some(s.clone()) } else { None }).collect();
+        let has = |s: &str| p.iter().any(|x| x.contains(s));
+        assert!(has("[consumer] bridge ESX 5"), "{p:#?}");
+        assert!(has("[consumer] manifest export hello ana 8"), "{p:#?}");
+        assert!(has("[consumer] by event 42"), "{p:#?}");
+        assert!(has("[consumer] missing false") && has("No such export nothing in resource bridge"), "{p:#?}");
+        assert!(has("[consumer] meta 1 server.lua me gta5 nil"), "{p:#?}");
+        assert!(has("[consumer] canceled true"), "{p:#?}");
+        assert!(has("[consumer] canceled after false"), "{p:#?}");
+        assert!(has("[consumer] timer ran") && !has("timer must not run"), "{p:#?}");
+        assert!(has("[consumer] state 1 2 3 true 3 direct,local_only,shared"), "{p:#?}");
+        assert!(has("[consumer] same object 2"), "{p:#?}");
+        assert!(has("[bridge] convar changed voice_x = yes") && !has("convar changed other_thing"), "{p:#?}");
+        assert!(has("[consumer] commands of bridge 2"), "{p:#?}");
+        // A resource's ExecuteCommand runs as the resource: it may not use another's restricted command.
+        assert!(!has("kick by 0 of from-resource"), "{p:#?}");
+        assert!(has("[bridge] kick by 0 of eva"), "{p:#?}");
+        assert!(has("[bridge] kick by 7 of eva"), "{p:#?}");
+        assert!(!has("kick by 8"), "{p:#?}");
+        assert!(has("Access denied for command kick."), "{p:#?}");
+        assert!(has("[bridge] hello from 8"), "{p:#?}");
+        assert!(has("[consumer] acl 7 true true true true vimp:Ana true false"), "{p:#?}");
+        assert!(has("[consumer] acl 8 false false false true vimp:Eva true false"), "{p:#?}");
+        assert!(has("identifier.vimp:Eva -> command.kick = false"), "{p:#?}");
+        assert!(has("Access denied for command add_ace.") && has("x -> y = false"), "{p:#?}");
+        // Only what was set as replicated goes to the clients: `shared` and, on the server, `direct`.
+        let sent: Vec<&str> = out.iter().filter_map(|o| if let Out::State { key, .. } = o { Some(key.as_str()) } else { None }).collect();
+        assert_eq!(sent, vec!["shared", "direct"]);
+        assert!(out.iter().any(|o| matches!(o, Out::Convar { name, .. } if name == "voice_x")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const PRELUDE_TEST_VEC: &str = "function vector3(x,y,z) return setmetatable({x,y,z}, {__vimp_vec=3}) end";
+
+    #[test]
+    fn joaat_matches_the_game() {
+        assert_eq!(joaat("adder"), 0xB779A091);
+        assert_eq!(joaat("ADDER"), 0xB779A091);
+    }
+}

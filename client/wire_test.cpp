@@ -1,0 +1,343 @@
+// wire_test: the client's C++ protocol (wire.h) against a real vimp-server, with no game.
+//
+//   vimp-server --bind 127.0.0.1:7799        (and, optionally, vimp-bot --server 127.0.0.1:7799 ...)
+//   wire_test [127.0.0.1:7799] [loss 0.3]
+//
+// Two clients, A and B, in this process, each on its own socket, and datagrams dropped at random
+// both ways (`loss`). A says its model, walks and jumps 10 times; B must learn A's name and model,
+// get A's poses on the shared clock and all 10 jumps, once each and in order. Then A leaves and B
+// must be told. Exit code 0 when everything held.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <cstdio>
+#include <random>
+#include <set>
+
+#include "wire.h"
+
+#pragma comment(lib, "ws2_32.lib")
+
+using namespace wire;
+
+namespace {
+
+std::mt19937 g_rng(12345);
+double g_loss = 0.3;
+bool lose() { return std::uniform_real_distribution<double>(0, 1)(g_rng) < g_loss; }
+uint64_t nowMs() { return GetTickCount64(); }
+
+struct Remote {
+    std::string name;
+    uint8_t kind = 0;
+    uint16_t owner = 0;
+    uint16_t vehNet = 0;
+    int8_t seat = 0;
+    uint64_t model = 0;
+    std::deque<std::pair<uint32_t, Pose>> samples;
+    std::vector<std::pair<uint32_t, uint8_t>> events;
+};
+
+struct Client {
+    const char* label;
+    SOCKET s = INVALID_SOCKET;
+    sockaddr_in server{};
+    int id = -1;
+    RelSend tx;
+    RelRecv rx;
+    ClockSync clock;
+    std::map<uint16_t, Remote> remotes;
+    std::set<uint16_t> gone;
+    uint32_t seq = 0;
+    uint16_t car = 0;  // the network id of our claimed car (A)
+
+    void send(const Writer& w) {
+        if (lose()) return;
+        sendto(s, reinterpret_cast<const char*>(w.b.data()), static_cast<int>(w.b.size()), 0,
+               reinterpret_cast<const sockaddr*>(&server), sizeof server);
+    }
+
+    void onItem(const Item& it) {
+        switch (it.kind) {
+        case ITEM_ENTITY:
+            if (it.owner == id && it.local == 1) car = it.net;
+            else if (it.net != id) {
+                remotes[it.net].kind = it.entityKind;
+                remotes[it.net].owner = it.owner;
+            }
+            break;
+        case ITEM_GONE:
+            remotes.erase(it.net);
+            gone.insert(it.net);
+            break;
+        case ITEM_NODE: {
+            auto f = remotes.find(it.net);
+            if (f == remotes.end()) break;
+            if (it.node == NODE_IDENTITY) f->second.name.assign(it.data.begin(), it.data.end());
+            if (it.node == NODE_APPEARANCE && it.data.size() >= 8) std::memcpy(&f->second.model, it.data.data(), 8);
+            if (it.node == NODE_VEHICLE && it.data.size() >= 3) {
+                std::memcpy(&f->second.vehNet, it.data.data(), 2);
+                f->second.seat = static_cast<int8_t>(it.data[2]);
+            }
+            break;
+        }
+        case ITEM_EVENT: {
+            auto f = remotes.find(it.net);
+            if (f != remotes.end()) f->second.events.push_back({it.t, static_cast<uint8_t>(it.data.empty() ? 0 : it.data[0])});
+            break;
+        }
+        }
+    }
+
+    void receive(uint64_t now) {
+        uint8_t buf[1500];
+        for (;;) {
+            int n = recv(s, reinterpret_cast<char*>(buf), sizeof buf, 0);
+            if (n <= 0) break;
+            if (lose() || n < 3) continue;
+            Reader r{buf + 3, static_cast<size_t>(n - 3)};
+            switch (buf[2]) {
+            case WELCOME: {
+                uint16_t got = r.get<uint16_t>();
+                r.get<uint16_t>();
+                uint64_t sm = r.get<uint64_t>();
+                if (r.ok && id < 0) {
+                    id = got;
+                    if (!clock.have) {
+                        clock.offset = static_cast<int64_t>(sm) - static_cast<int64_t>(now);
+                        clock.have = true;
+                    }
+                    printf("%s: welcome, id %d\n", label, id);
+                }
+                break;
+            }
+            case REFUSE:
+                printf("%s: refused: %s\n", label, r.str().c_str());
+                exit(2);
+            case PONG: {
+                uint64_t t = r.get<uint64_t>(), sm = r.get<uint64_t>();
+                if (r.ok) clock.onPong(t, sm, now);
+                break;
+            }
+            case SNAPSHOT: {
+                r.get<uint32_t>();
+                uint8_t count = r.get<uint8_t>();
+                for (int i = 0; i < count && r.ok; ++i) {
+                    uint16_t net = r.get<uint16_t>();
+                    uint32_t t = r.get<uint32_t>();
+                    Pose p = r.pose();
+                    auto f = remotes.find(net);
+                    if (r.ok && f != remotes.end()) {
+                        f->second.samples.push_back({t, p});
+                        if (f->second.samples.size() > 64) f->second.samples.pop_front();
+                    }
+                }
+                break;
+            }
+            case REL: {
+                uint32_t sq = r.get<uint32_t>();
+                Item it = r.item();
+                if (r.ok)
+                    for (const Item& got : rx.onRel(sq, std::move(it))) onItem(got);
+                break;
+            }
+            case ACK: {
+                uint32_t upto = r.get<uint32_t>(), mask = r.get<uint32_t>();
+                if (r.ok) tx.onAck(upto, mask);
+                break;
+            }
+            }
+        }
+    }
+
+    void tick(uint64_t now) {
+        static uint64_t lastHello[2] = {0, 0}, lastPing[2] = {0, 0};
+        int k = label[0] == 'A' ? 0 : 1;
+        if (id < 0 && now - lastHello[k] >= 300) {
+            Writer w(HELLO);
+            w.put<uint16_t>(kVersion);
+            w.str(std::string("cpp") + label);
+            send(w);
+            lastHello[k] = now;
+        }
+        if (now - lastPing[k] >= 250) {
+            Writer w(PING);
+            w.put<uint64_t>(now);
+            send(w);
+            lastPing[k] = now;
+        }
+        if (id >= 0) tx.due(now, 32, [this](const Writer& w) { send(w); });
+        if (rx.ackDue) {
+            send(rx.ack());
+            rx.ackDue = false;
+        }
+    }
+
+    void move(const Pose& p, uint64_t now, int net = -1) {
+        if (id < 0) return;
+        Writer w(MOVE);
+        w.put<uint16_t>(static_cast<uint16_t>(net >= 0 ? net : id));
+        w.put<uint32_t>(++seq);
+        w.put<uint32_t>(clock.serverNow(now));
+        w.pose(p);
+        send(w);
+    }
+};
+
+bool open(Client& c, const char* host, const char* port) {
+    c.s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    u_long nb = 1;
+    ioctlsocket(c.s, FIONBIO, &nb);
+    BOOL off = FALSE;
+    DWORD ret = 0;
+    WSAIoctl(c.s, _WSAIOW(IOC_VENDOR, 12), &off, sizeof off, nullptr, 0, &ret, nullptr, nullptr);
+    c.server.sin_family = AF_INET;
+    c.server.sin_port = htons(static_cast<u_short>(atoi(port)));
+    return inet_pton(AF_INET, host, &c.server.sin_addr) == 1;
+}
+
+int fails = 0;
+void check(bool ok, const char* what) {
+    printf("%s %s\n", ok ? "  ok  " : "  FAIL", what);
+    if (!ok) ++fails;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string addr = argc > 1 ? argv[1] : "127.0.0.1:7799";
+    if (argc > 2) g_loss = atof(argv[2]);
+    std::string host = addr.substr(0, addr.find(':')), port = addr.substr(addr.find(':') + 1);
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    Client a{"A"}, b{"B"};
+    if (!open(a, host.c_str(), port.c_str()) || !open(b, host.c_str(), port.c_str())) return 2;
+    printf("wire_test against %s, %.0f %% loss each way\n", addr.c_str(), g_loss * 100);
+
+    const uint64_t model = 0xFBF1DAE41545B75Dull;
+    uint64_t start = nowMs(), lastMove = 0;
+    int jumps = 0;
+    bool modelSet = false;
+    std::vector<uint32_t> jumpTimes;
+    while (nowMs() - start < 15000) {
+        uint64_t now = nowMs();
+        a.receive(now);
+        b.receive(now);
+        if (a.id >= 0 && !modelSet) {
+            Item it;
+            it.kind = ITEM_NODE;
+            it.net = static_cast<uint16_t>(a.id);
+            it.node = NODE_APPEARANCE;
+            it.version = 1;
+            it.data.resize(16, 0);
+            std::memcpy(it.data.data(), &model, 8);
+            a.tx.push(it);
+            Item claim;  // and a car of A's
+            claim.kind = ITEM_CLAIM;
+            claim.local = 1;
+            claim.entityKind = ENTITY_VEHICLE;
+            a.tx.push(claim);
+            modelSet = true;
+        }
+        static bool inCar = false;
+        if (a.car && !inCar) {  // A drives its car: the VEHICLE node says so
+            Item it;
+            it.kind = ITEM_NODE;
+            it.net = static_cast<uint16_t>(a.id);
+            it.node = NODE_VEHICLE;
+            it.version = 2;
+            it.data = {static_cast<uint8_t>(a.car & 0xFF), static_cast<uint8_t>(a.car >> 8), 0xFF};
+            a.tx.push(it);
+            inCar = true;
+        }
+        if (now - lastMove >= 50) {
+            float t = static_cast<float>(now - start) / 1000.0f;
+            Pose p;
+            p.pos[0] = -2023.0f + t;
+            p.pos[1] = -5686.0f;
+            p.pos[2] = 3.0f;
+            p.vel[0] = 1.0f;
+            p.flags = 1;
+            a.move(p, now);
+            if (a.car) {
+                Pose c = p;
+                c.rot[0] = 2.5f;
+                c.rot[1] = -1.25f;
+                a.move(c, now, a.car);
+            }
+            Pose q = p;
+            q.pos[0] += 5.0f;
+            b.move(q, now);
+            lastMove = now;
+        }
+        // Ten jumps, one every 400 ms, from second 3.
+        if (a.id >= 0 && now - start > 3000 && jumps < 10 && now - start > 3000 + static_cast<uint64_t>(jumps) * 400) {
+            Item it;
+            it.kind = ITEM_EVENT;
+            it.net = static_cast<uint16_t>(a.id);
+            it.t = a.clock.serverNow(now);
+            it.event = EVENT_JUMP;
+            it.data = {static_cast<uint8_t>(jumps + 1)};
+            a.tx.push(it);
+            jumpTimes.push_back(it.t);
+            ++jumps;
+        }
+        a.tick(now);
+        b.tick(now);
+        Sleep(5);
+    }
+
+    printf("results:\n");
+    check(a.id >= 0 && b.id >= 0, "both welcomed");
+    auto f = b.remotes.find(static_cast<uint16_t>(a.id));
+    check(f != b.remotes.end(), "B knows A");
+    if (f != b.remotes.end()) {
+        const Remote& r = f->second;
+        check(r.name == "cppA", "B has A's name");
+        check(r.model == model, "B has A's model");
+        check(r.samples.size() > 20, "B gets A's poses");
+        check(a.car != 0, "A got a network id for its car");
+        auto c = b.remotes.find(a.car);
+        check(c != b.remotes.end() && c->second.kind == ENTITY_VEHICLE && c->second.owner == a.id, "B knows A's car, A's");
+        check(c != b.remotes.end() && !c->second.samples.empty() && c->second.samples.back().second.rot[0] == 2.5f &&
+                  c->second.samples.back().second.rot[1] == -1.25f,
+              "the car's pitch and roll arrive");
+        check(r.vehNet == a.car && r.seat == -1, "B knows A drives it");
+        bool ordered = r.events.size() == 10;
+        for (size_t i = 0; ordered && i < r.events.size(); ++i) ordered = r.events[i].second == i + 1;
+        check(ordered, "B got the 10 jumps once each, in order");
+        int32_t worst = 0;
+        for (size_t i = 0; i < r.events.size() && i < jumpTimes.size(); ++i)
+            worst = std::max(worst, std::abs(tdiff(r.events[i].first, jumpTimes[i])));
+        check(worst == 0, "each jump keeps the moment it happened");
+        if (!r.samples.empty()) {
+            int32_t lag = tdiff(b.clock.serverNow(nowMs()), r.samples.back().first);
+            printf("        newest pose of A is %d ms old on B's clock (rtt %d ms)\n", lag, b.clock.rttMs);
+            check(lag >= -20 && lag < 400, "A's poses are on B's clock");
+        }
+    }
+    check(a.tx.pending.empty(), "everything A sent was acked");
+
+    // A leaves (BYE three times: it may be lost): B is told.
+    for (int i = 0; i < 3; ++i) {
+        Writer w(BYE);
+        sendto(a.s, reinterpret_cast<const char*>(w.b.data()), static_cast<int>(w.b.size()), 0,
+               reinterpret_cast<const sockaddr*>(&a.server), sizeof a.server);
+    }
+    uint64_t t0 = nowMs();
+    while (nowMs() - t0 < 4000 && !b.gone.count(static_cast<uint16_t>(a.id))) {
+        b.receive(nowMs());
+        b.tick(nowMs());
+        Sleep(5);
+    }
+    check(b.gone.count(static_cast<uint16_t>(a.id)) == 1, "B is told A left");
+    for (auto& [net, r] : b.remotes)
+        printf("        B also sees %u '%s' model 0x%016llX, %zu poses\n", net, r.name.c_str(), (unsigned long long)r.model,
+               r.samples.size());
+    Writer bye(BYE);
+    sendto(b.s, reinterpret_cast<const char*>(bye.b.data()), static_cast<int>(bye.b.size()), 0,
+           reinterpret_cast<const sockaddr*>(&b.server), sizeof b.server);
+    printf(fails ? "wire_test: %d FAILED\n" : "wire_test: all ok\n", fails);
+    return fails ? 1 : 0;
+}

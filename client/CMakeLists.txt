@@ -1,0 +1,73 @@
+# vimp.asi: build against a built ViceHook (larp-support branch of ACDevkit/vicehook).
+#   cmake -S client -B build/client -A x64 -DVICEHOOK_DIR=C:/vicehook
+#   cmake --build build/client --config Release
+cmake_minimum_required(VERSION 3.21)
+project(vimp C CXX RC)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+
+set(VICEHOOK_DIR "" CACHE PATH "ViceHook source folder (with sdk/inc and build/Release/ViceHook.lib)")
+if(NOT EXISTS "${VICEHOOK_DIR}/sdk/inc/main.h")
+  message(FATAL_ERROR "set -DVICEHOOK_DIR to the ViceHook source folder")
+endif()
+find_library(VICEHOOK_LIB ViceHook PATHS "${VICEHOOK_DIR}/build/Release" "${VICEHOOK_DIR}/build" NO_DEFAULT_PATH REQUIRED)
+
+# Lua 5.4 (MIT, lua.org) for the resources' client scripts.
+file(GLOB LUA_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/*.c")
+add_library(lua54 STATIC ${LUA_SOURCES})
+target_include_directories(lua54 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua")
+target_compile_options(lua54 PRIVATE /W0)
+
+# The scripts' preludes are the server's (server/src/prelude.lua, then prelude_compat.lua), each
+# embedded as a string: kPreludeLua and kPreludeCompatLua.
+function(embed_lua SRC NAME VAR)
+  set(OUT_H "${CMAKE_CURRENT_BINARY_DIR}/gen/${NAME}.h")
+  file(READ "${SRC}" TEXT)
+  string(LENGTH "${TEXT}" LEN)
+  set(OUT "// Generated from ${SRC} by CMake. Do not edit.
+#pragma once
+static const char ${VAR}[] =
+")
+  set(POS 0)
+  while(POS LESS LEN)
+    string(SUBSTRING "${TEXT}" ${POS} 8000 PIECE)
+    string(APPEND OUT "R\"VIMPLUA(${PIECE})VIMPLUA\"
+")
+    math(EXPR POS "${POS} + 8000")
+  endwhile()
+  string(APPEND OUT ";
+")
+  file(WRITE "${OUT_H}.tmp" "${OUT}")
+  configure_file("${OUT_H}.tmp" "${OUT_H}" COPYONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SRC}")
+endfunction()
+embed_lua("${CMAKE_CURRENT_SOURCE_DIR}/../server/src/prelude.lua" prelude_lua kPreludeLua)
+embed_lua("${CMAKE_CURRENT_SOURCE_DIR}/../server/src/prelude_compat.lua" prelude_compat_lua kPreludeCompatLua)
+
+add_library(vimp SHARED vimp.cpp scripts.cpp ui_fonts.rc)
+target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
+target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54)
+target_compile_options(vimp PRIVATE /W4 /EHsc /utf-8)
+set_target_properties(vimp PROPERTIES SUFFIX ".asi")
+
+# wire_test: the C++ protocol (wire.h) against a real vimp-server, no game (see wire_test.cpp).
+add_executable(wire_test wire_test.cpp)
+target_link_libraries(wire_test PRIVATE ws2_32)
+target_compile_options(wire_test PRIVATE /W4 /EHsc /utf-8)
+
+# follow_test: replays a recording through follow.h (how a remote ped follows its poses), no game.
+add_executable(follow_test follow_test.cpp)
+target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
+
+# ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
+add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
+target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)
+# scripts_test: the client scripts (scripts.cpp) against a real vimp-server, natives stubbed, no game.
+add_executable(scripts_test scripts_test.cpp scripts.cpp)
+target_compile_definitions(scripts_test PRIVATE VICEHOOK_BUILDING)
+target_include_directories(scripts_test PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
+target_link_libraries(scripts_test PRIVATE ws2_32 lua54)
+target_compile_options(scripts_test PRIVATE /W4 /EHsc /utf-8)

@@ -1,0 +1,65 @@
+/* VI:MP identity tokens. client/ui_kit.h holds the same values for the overlay. */
+@font-face { font-family: "Barlow Condensed"; font-weight: 500; src: url("../assets/fonts/BarlowCondensed-Medium.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 600; src: url("../assets/fonts/BarlowCondensed-SemiBold.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 700; src: url("../assets/fonts/BarlowCondensed-Bold.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 800; src: url("../assets/fonts/BarlowCondensed-ExtraBold.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 800; font-style: italic; src: url("../assets/fonts/BarlowCondensed-ExtraBoldItalic.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 900; src: url("../assets/fonts/BarlowCondensed-Black.ttf"); }
+@font-face { font-family: "Barlow Condensed"; font-weight: 900; font-style: italic; src: url("../assets/fonts/BarlowCondensed-BlackItalic.ttf"); }
+@font-face { font-family: "Barlow"; font-weight: 400; src: url("../assets/fonts/Barlow-Regular.ttf"); }
+@font-face { font-family: "Barlow"; font-weight: 500; src: url("../assets/fonts/Barlow-Medium.ttf"); }
+@font-face { font-family: "Barlow"; font-weight: 600; src: url("../assets/fonts/Barlow-SemiBold.ttf"); }
+@font-face { font-family: "Barlow"; font-weight: 700; src: url("../assets/fonts/Barlow-Bold.ttf"); }
+@font-face { font-family: "Mr Dafoe"; src: url("../assets/fonts/MrDafoe-Regular.ttf"); }
+
+:root {
+  /* Night: backgrounds. Ink with a touch of violet, like the Vice City sky after sunset. */
+  --night-0: #0b0914;
+  --night-1: #131022;
+  --night-2: #1c1730;
+  --night-3: #2a2344;
+  --line: #3a3158;
+  /* Accents. Flamingo leads; sunset and aqua support it. */
+  --flamingo: #ff4f8b;
+  --sunset: #ff9a4d;
+  --aqua: #27d3c3;
+  --sun: #ffd166;
+  /* Text */
+  --sand: #fff3e4;
+  --mist: #a99fc2;
+  --mist-2: #6f668c;
+  /* States */
+  --ok: #3ee0a1;
+  --warn: #ffc247;
+  --danger: #ff5a3c;
+
+  --display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --body: "Barlow", "Segoe UI", sans-serif;
+  --script: "Mr Dafoe", cursive;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: var(--night-0); color: var(--sand); font-family: var(--body); -webkit-font-smoothing: antialiased; }
+
+/* ---- Wordmark ------------------------------------------------------------------------------------ */
+.vimp { font-family: var(--display); font-weight: 900; font-style: italic; letter-spacing: -0.01em; line-height: 0.8;
+  display: inline-flex; align-items: center; color: var(--sand); white-space: nowrap; }
+.vimp .dp { display: inline-flex; flex-direction: column; justify-content: center; gap: 0.16em; margin: 0 0.085em 0 0.075em;
+  transform: skewX(-12deg); height: 0.72em; }
+.vimp .dp i { display: block; width: 0.17em; height: 0.17em; }
+.vimp .dp i:first-child { background: var(--flamingo); }
+.vimp .dp i:last-child { background: var(--aqua); }
+.vimp.mono .dp i { background: currentColor; }
+/* "VI" with the sunset bands (flat, no gradient) */
+.vimp .vi.sun { color: transparent; -webkit-background-clip: text; background-clip: text; padding-right: 0.06em; margin-right: -0.06em;
+  background-image: linear-gradient(180deg, var(--sun) 0 30%, var(--sunset) 30% 52%, var(--flamingo) 52% 74%, #c2378f 74% 100%); }
+
+/* The stripe: the brand signature. Three slanted bands. */
+.stripe { display: flex; height: 4px; }
+.stripe i { display: block; height: 100%; transform: skewX(-24deg); }
+.stripe i:nth-child(1) { background: var(--flamingo); flex: 5; }
+.stripe i:nth-child(2) { background: var(--sunset); flex: 2; margin-left: 3px; }
+.stripe i:nth-child(3) { background: var(--aqua); flex: 1; margin-left: 3px; }
+
+.caps { font-family: var(--display); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; }
+.num { font-family: var(--display); font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: 0.02em; }

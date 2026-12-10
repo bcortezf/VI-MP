@@ -1,0 +1,104 @@
+# VI:MP protocol, version 2
+
+UDP. One datagram is one message. Each one starts with the magic `VM` (2 bytes) and a type byte.
+Numbers are little-endian; floats are IEEE f32 and must be finite. A string is a length byte (at most 32)
+and that many UTF-8 bytes; *data* is a length byte (at most 200) and that many bytes.
+
+- Reference implementation: `proto/src/lib.rs`, with the client side in `proto/src/client.rs`.
+- The game client's C++ copy: `client/wire.h`.
+- Design: `docs/SYNC-V2.md`.
+
+A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks 2: update vimp.asi".
+
+## Concepts
+
+- **Entity**: anything the network knows. It has a network id (`net`, u16) and an owner (the player whose
+  game drives it). A player's own entity has the player's id as its `net`. A client gets more entities
+  (its car, later) with a CLAIM.
+- **Shared clock**: the server's milliseconds since it started (u32 on the wire, wrapping). Each client
+  estimates it from PING/PONG. Of the last 8 answers it keeps the one with the quickest round trip,
+  and assumes the way there took half of it. Every pose and event carries the moment it happened on
+  this clock. A receiver plays them all on one timeline, `delay_ms` (120) behind.
+- **Pose**: 37 bytes. Position x, y, z (f32, game metres); heading (f32, degrees); velocity x, y, z
+  (f32, m/s); flags (u8); pitch and roll (f32, degrees: a vehicle on a slope, 0 for a ped). Flags bits 0-1 are the gait: 0 still, 1 walk, 2 run, 3 sprint. The other
+  bits: 2 jumping, 3 falling or ragdoll, 4 ducking, 5 in a vehicle, 6 swimming, 7 climbing.
+- **Reliable lane**: REL carries one *item* with a sequence number (from 1, one counter per direction
+  and per client). The receiver hands items over once each and in order, and answers ACK. The sender
+  sends again every 200 ms until an ACK covers the item.
+
+## Messages
+
+| Type | Name | Body | Direction, when |
+|---|---|---|---|
+| 1 | HELLO | u16 version (2), string name | client: every 1 s until WELCOME or REFUSE |
+| 2 | MOVE | u16 net, u32 seq, u32 t, pose | client: 20 Hz, for each entity it owns; the server drops a seq not newer than the last |
+| 3 | BYE | (none) | client, on leaving |
+| 4 | PING | u64 client time (ms) | client: every 1 s (from its own thread: also keeps it alive) |
+| 5 | PONG | u64 the PING's time, u64 server ms | server, answer to PING |
+| 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms | server, answer to HELLO (again if HELLO repeats) |
+| 11 | REFUSE | string reason | server: wrong version, server full |
+| 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram |
+| 6 | INFO | u64 asker's time | anyone, no HELLO needed: the server list (`vimp servers`) and freeroam |
+| 13 | INFO_REPLY | u64 the INFO's time, u16 version, string server name, u8 players, u8 max, u8 has spawn, then if 1: f32 x, y, z, heading | server, answer to INFO |
+| 20 | REL | u32 seq, item | both ways |
+| 21 | ACK | u32 upto, u32 mask | both ways: every item ≤ upto arrived; bit i of mask: item upto + 2 + i arrived |
+
+## Items (inside REL)
+
+| Kind | Name | Body | Meaning |
+|---|---|---|---|
+| 1 | ENTITY | u16 net, u16 owner, u8 kind, u16 local | server: this entity is in your range (kind 1 player, 2 vehicle, 3 ped). `local` echoes the owner's CLAIM, only to the owner |
+| 2 | GONE | u16 net | server: it left, or is out of your range. Client: I drop this entity of mine |
+| 3 | NODE | u16 net, u8 node, u16 version, data | a state node of the entity (below). The server keeps the newest version of each and gives them all to whoever starts to see the entity |
+| 4 | EVENT | u16 net, u32 t, u8 event, data | something that happened at `t`: 1 jump, 2 enter vehicle, 3 leave vehicle, 4 shoot |
+| 5 | CLAIM | u16 local, u8 kind | client: give me a network id for an entity of mine |
+| 6 | BLOB | u8 kind, u8 more, data | a piece of a blob (below); `more` 1: further pieces follow |
+
+Nodes:
+
+| Node | Name | Data | Sent by |
+|---|---|---|---|
+| 1 | IDENTITY | the name (UTF-8) | the server, from HELLO (a client cannot change it) |
+| 2 | APPEARANCE | u64 model key, u64 outfit (0: unknown) | the owner, when it changes |
+| 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming) | the owner, when it changes |
+| 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
+| 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
+
+Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
+SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit).
+
+Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
+its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone
+else's vehicle only says so in its VEHICLE node. The owner stays the owner: there is no handing over
+yet.
+
+Blobs (`proto/src/blob.rs`) carry what does not fit in one item: resource files and script events.
+The lane is in order, so the receiver appends pieces until one has `more` 0. Strings inside a blob are a
+u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
+
+| Kind | Name | Body | Direction |
+|---|---|---|---|
+| 1 | HELLO_SCRIPTS | (none) | client: I run scripts. Until then the server sends this client no BLOB, so an older vimp.asi never gets an item it cannot read |
+| 2 | EVENT | string name, msgpack arguments | both ways: TriggerServerEvent / TriggerClientEvent |
+| 3 | FILE | string resource, string path, bytes | server: a client file of a started resource |
+| 4 | START | resource name | server: every file of it was sent; start it |
+| 5 | STOP | resource name | server: stop it |
+
+## Rules
+
+- Range: an entity enters your view within 300 m and leaves beyond 350 m (`--range`). A player with
+  no pose yet sees every entity that has one. Entering sends ENTITY and then every node; leaving
+  sends GONE.
+- A player who sends nothing for 20 s is dropped, with all its entities. A client that hears nothing
+  from the server for 8 s joins again. A client that gets no pose of an entity for 5 s removes it.
+- The server never simulates anything. It keeps the latest pose and the newest nodes of each entity,
+  and forwards events.
+
+## Tests
+
+- `cargo test`: round trips; the reliable lane over a simulated network (10 % and 30 % loss, delay,
+  jitter, duplicates); the server with simulated clients. The server tests cover the late joiner, the
+  newest node, events in order and on time, range, claimed vehicles, and a real recording replayed
+  and measured.
+- `wire_test.exe`: the C++ side (`client/wire.h`) against a running server, with datagrams dropped
+  both ways.

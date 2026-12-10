@@ -1,0 +1,918 @@
+//! `vimp`: everything around the game for VI:MP, from a terminal or from a launcher.
+//!
+//! - `vimp servers`: the saved servers, each asked who it is (INFO), with players and ping.
+//! - `vimp install` / `remove` / `status`: the client (ViceHook.dll, vimp.asi, vimp.ini) in larp's mods folder.
+//! - `vimp play [server]`: installs, then starts larp with the graphics asked for and the server, name and
+//!   mode (freeroam by default) for the client. A launcher passes its own graphics as LARP_* variables
+//!   (they are kept) or as flags; `vimp` adds the multiplayer part.
+//! - `vimp host` / `bots`: vimp-server and vimp-bot, beside vimp.exe.
+//!
+//! Settings are in config.ini (`vimp config` says where). Std only.
+
+mod ini;
+
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use ini::Ini;
+use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
+
+const USAGE: &str = "\
+vimp: VI:MP for larp (GTA VI multiplayer)
+
+  vimp servers [--json] [--timeout ms]   saved servers, with name, players and ping
+  vimp servers add <name> <host[:port]>
+  vimp servers remove <name>
+  vimp info <host[:port]> [--json]       ask one server
+  vimp install [--larp DIR]              copy ViceHook.dll, vimp.asi (and vimp.ini once) into DIR\\mods
+  vimp remove  [--larp DIR]              take them out
+  vimp status  [--larp DIR] [--json]     is VI:MP installed there, and up to date?
+  vimp play [server] [options]           install, then start the game connected
+  vimp host [--lan] [--port 7788] [--name N] [--spawn x,y,z[,h]] [--max 32]   run vimp-server here
+  vimp bots [vimp-bot options]           run vimp-bot here (test players)
+  vimp config [key [value]]              show or change config.ini ([vimp] section)
+
+play options:
+  server               a saved name, host or host:port (default: config server, else 127.0.0.1:7788)
+  --larp DIR           larp folder (with bin\\larp.exe)          --game EXE   game_scarlett_master.exe
+  --name NAME          your name over your head (default: config name, else this PC's name)
+  --freeroam | --story freeroam (default): the client turns the story off and starts you where the
+                       server says; story: your save as it is
+  --resolution WxH     e.g. 2560x1440 or 4k      --fps N        frame rate cap
+  --upscaler off|dlss|fsr|dittosr                --quality native|quality|balanced|performance|...
+  --fg off|2x|3x|4x    frame generation          --fg-gen dlss|fsr|mvfg|ditto
+  --controls mnk|pad   --console x|s             --data DIR --cache DIR   larp's save and cache folders
+  --fresh              no save game: a data folder of VI:MP's own (<larp>\\vimp\\data), made once from
+                       larp's without the saves (settings and profile kept); your story is never touched
+  --set KEY=VALUE      any variable for the game (LARP_PERF_OVERLAY=1...)
+  --vimp key=value     any client setting of vimp.ini for this start (debug=0, tags=0...)
+  --log FILE           larp's output (default: <larp>\\vimp-play.log)
+  --wait               stay until the game ends (a launcher can then stop it by stopping vimp)
+  --no-install         start without copying the client
+  --dry-run            print what would start, start nothing
+  -- ARGS              more arguments for larp.exe run (e.g. --stream-budget 4096)
+Ray tracing: larp always uses the host's on NVIDIA; there is no switch.
+";
+
+fn fail(msg: impl AsRef<str>) -> ExitCode {
+    eprintln!("vimp: {}", msg.as_ref());
+    ExitCode::from(1)
+}
+
+// ---- where things are ---------------------------------------------------------------------------
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// config.ini: VIMP_CONFIG, else beside vimp.exe if one is there (a portable copy), else %APPDATA%\VI:MP.
+fn config_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("VIMP_CONFIG") {
+        return PathBuf::from(p);
+    }
+    let beside = exe_dir().join("config.ini");
+    if beside.exists() {
+        return beside;
+    }
+    match std::env::var_os("APPDATA") {
+        Some(a) => PathBuf::from(a).join("ViMP").join("config.ini"),
+        None => beside,
+    }
+}
+
+struct Ctx {
+    cfg: Ini,
+    cfg_path: PathBuf,
+}
+
+impl Ctx {
+    fn load() -> Ctx {
+        let cfg_path = config_path();
+        Ctx { cfg: Ini::load(&cfg_path), cfg_path }
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        self.cfg.get("vimp", key)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        self.cfg.save(&self.cfg_path).map_err(|e| format!("cannot write {}: {e}", self.cfg_path.display()))
+    }
+
+    /// The first file that exists: the config's key, then each candidate.
+    fn find(&self, key: &str, candidates: &[PathBuf]) -> Option<PathBuf> {
+        if let Some(p) = self.get(key) {
+            let p = PathBuf::from(p);
+            return p.exists().then_some(p);
+        }
+        candidates.iter().find(|p| p.exists()).cloned()
+    }
+
+    /// vimp.asi: beside vimp.exe (a release), or the repo's build (vimp.exe in target\release).
+    fn asi(&self) -> Option<PathBuf> {
+        let d = exe_dir();
+        self.find("asi", &[d.join("vimp.asi"), d.join("mods").join("vimp.asi"), d.join(r"..\..\build\client\Release\vimp.asi")])
+    }
+
+    fn vicehook(&self) -> Option<PathBuf> {
+        let d = exe_dir();
+        self.find(
+            "vicehook",
+            &[d.join("ViceHook.dll"), d.join("mods").join("ViceHook.dll"), d.join(r"..\..\..\vicehook\build\Release\ViceHook.dll")],
+        )
+    }
+
+    fn ini_example(&self) -> Option<PathBuf> {
+        let d = exe_dir();
+        [d.join("vimp.ini.example"), d.join(r"..\..\client\vimp.ini.example")].into_iter().find(|p| p.exists())
+    }
+
+    /// The larp folder: --larp, the config's, else the usual test folder if it is there.
+    fn larp(&self, given: Option<String>) -> Result<PathBuf, String> {
+        let p = given
+            .or_else(|| self.get("larp"))
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("VIMP_LARP").map(PathBuf::from).filter(|p| is_larp(p)))
+            .ok_or("no larp folder: pass --larp DIR or run `vimp config larp DIR`")?;
+        if !is_larp(&p) {
+            return Err(format!("{} is not a larp folder (no bin\\larp.exe)", p.display()));
+        }
+        Ok(p)
+    }
+}
+
+fn is_larp(p: &Path) -> bool {
+    p.join("bin").join("larp.exe").is_file()
+}
+
+// ---- install ------------------------------------------------------------------------------------
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Copied {
+    Same,
+    Copied,
+    /// It differs, but a running game holds the old one: that one stays.
+    InUse,
+}
+
+fn copy_if_changed(from: &Path, to: &Path) -> Result<Copied, String> {
+    if to.exists() && same_file(from, to) {
+        return Ok(Copied::Same);
+    }
+    match std::fs::copy(from, to) {
+        Ok(_) => Ok(Copied::Copied),
+        Err(e) if to.exists() && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) => {
+            Ok(Copied::InUse)
+        }
+        Err(e) => Err(format!("cannot copy {} to {}: {e}", from.display(), to.display())),
+    }
+}
+
+/// Copies the client into larp\mods. Ok(notes) says what happened to each file.
+fn install(ctx: &Ctx, larp: &Path) -> Result<Vec<String>, String> {
+    let asi = ctx.asi().ok_or("vimp.asi not found (build it with tools\\build.cmd, or set `vimp config asi <file>`)")?;
+    let vh = ctx.vicehook().ok_or("ViceHook.dll not found (set `vimp config vicehook <file>`)")?;
+    let mods = larp.join("mods");
+    std::fs::create_dir_all(&mods).map_err(|e| format!("cannot make {}: {e}", mods.display()))?;
+    let mut notes = Vec::new();
+    for (from, name) in [(&vh, "ViceHook.dll"), (&asi, "vimp.asi")] {
+        notes.push(match copy_if_changed(from, &mods.join(name))? {
+            Copied::Same => format!("{name}: up to date"),
+            Copied::Copied => format!("{name}: copied from {}", from.display()),
+            Copied::InUse => format!("{name}: a running game holds it; the installed one stays"),
+        });
+    }
+    let ini = mods.join("vimp.ini");
+    if !ini.exists() {
+        if let Some(ex) = ctx.ini_example() {
+            std::fs::copy(&ex, &ini).map_err(|e| format!("cannot copy vimp.ini: {e}"))?;
+            notes.push("vimp.ini: made from vimp.ini.example".into());
+        }
+    }
+    Ok(notes)
+}
+
+fn cmd_install(ctx: &Ctx, a: &mut Args) -> ExitCode {
+    let larp = match ctx.larp(a.opt("--larp")) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    a.done();
+    match install(ctx, &larp) {
+        Ok(notes) => {
+            println!("VI:MP in {}", larp.join("mods").display());
+            notes.iter().for_each(|n| println!("  {n}"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn cmd_remove(ctx: &Ctx, a: &mut Args) -> ExitCode {
+    let larp = match ctx.larp(a.opt("--larp")) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    a.done();
+    for f in ["ViceHook.dll", "vimp.asi", "vimp.ini"] {
+        let p = larp.join("mods").join(f);
+        if p.exists() {
+            if let Err(e) = std::fs::remove_file(&p) {
+                return fail(format!("cannot remove {}: {e} (is the game running?)", p.display()));
+            }
+            println!("removed {}", p.display());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_status(ctx: &Ctx, a: &mut Args) -> ExitCode {
+    let json = a.flag("--json");
+    let larp = match ctx.larp(a.opt("--larp")) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    a.done();
+    let mods = larp.join("mods");
+    let state = |src: Option<PathBuf>, name: &str| -> &'static str {
+        let dst = mods.join(name);
+        match (src, dst.exists()) {
+            (_, false) => "missing",
+            (Some(s), true) if same_file(&s, &dst) => "current",
+            (Some(_), true) => "old",
+            (None, true) => "installed",
+        }
+    };
+    let (asi, vh) = (state(ctx.asi(), "vimp.asi"), state(ctx.vicehook(), "ViceHook.dll"));
+    let installed = asi != "missing" && vh != "missing";
+    if json {
+        println!(
+            "{{\"larp\":{},\"installed\":{installed},\"vimp_asi\":\"{asi}\",\"vicehook\":\"{vh}\",\"ini\":{}}}",
+            jstr(&larp.display().to_string()),
+            mods.join("vimp.ini").exists()
+        );
+    } else {
+        println!("{}: vimp.asi {asi}, ViceHook.dll {vh}", mods.display());
+    }
+    if installed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+// ---- servers ------------------------------------------------------------------------------------
+
+fn resolve(addr: &str) -> Option<SocketAddr> {
+    let a = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{DEFAULT_PORT}") };
+    a.to_socket_addrs().ok()?.find(|s| s.is_ipv4())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Asks every address at once; the answers that come within `timeout`, with their round trip.
+fn ask(addrs: &[SocketAddr], timeout: Duration) -> BTreeMap<SocketAddr, (ServerInfo, u64)> {
+    let mut got = BTreeMap::new();
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return got };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(20)));
+    let start = Instant::now();
+    let mut next_send = start;
+    let mut buf = [0u8; 512];
+    while start.elapsed() < timeout && got.len() < addrs.len() {
+        // Ask again every 300 ms, in case a datagram was lost.
+        if Instant::now() >= next_send {
+            for a in addrs.iter().filter(|a| !got.contains_key(*a)) {
+                let _ = sock.send_to(&info_request(now_ms()), a);
+            }
+            next_send += Duration::from_millis(300);
+        }
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Some(info) = ServerInfo::decode(&buf[..n]) {
+                let rtt = now_ms().saturating_sub(info.t);
+                got.entry(from).or_insert((info, rtt));
+            }
+        }
+    }
+    got
+}
+
+fn jstr(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn info_json(label: &str, addr: &str, r: Option<&(ServerInfo, u64)>) -> String {
+    match r {
+        Some((i, rtt)) => format!(
+            "{{\"label\":{},\"address\":{},\"online\":true,\"name\":{},\"players\":{},\"max\":{},\"ping_ms\":{rtt},\"compatible\":{}}}",
+            jstr(label),
+            jstr(addr),
+            jstr(&i.name),
+            i.players,
+            i.max,
+            i.version == VERSION
+        ),
+        None => format!("{{\"label\":{},\"address\":{},\"online\":false}}", jstr(label), jstr(addr)),
+    }
+}
+
+fn info_line(label: &str, addr: &str, r: Option<&(ServerInfo, u64)>) -> String {
+    match r {
+        Some((i, rtt)) => format!(
+            "{label:<16} {addr:<22} {:<20} {:>2}/{:<3} {rtt:>4} ms{}",
+            i.name,
+            i.players,
+            i.max,
+            if i.version == VERSION { "" } else { "  (other protocol version)" }
+        ),
+        None => format!("{label:<16} {addr:<22} (no answer)"),
+    }
+}
+
+fn saved_servers(ctx: &Ctx) -> Vec<(String, String)> {
+    let mut list = ctx.cfg.pairs("servers");
+    if list.is_empty() {
+        list.push(("Local".into(), format!("127.0.0.1:{DEFAULT_PORT}")));
+    }
+    list
+}
+
+fn cmd_servers(ctx: &mut Ctx, a: &mut Args) -> ExitCode {
+    match a.peek().as_deref() {
+        Some("add") => {
+            a.next();
+            let (Some(name), Some(addr)) = (a.next(), a.next()) else { return fail("usage: vimp servers add <name> <host[:port]>") };
+            a.done();
+            let addr = if addr.contains(':') { addr } else { format!("{addr}:{DEFAULT_PORT}") };
+            ctx.cfg.set("servers", &name, &addr);
+            if let Err(e) = ctx.save() {
+                return fail(e);
+            }
+            println!("saved {name} = {addr}");
+            return ExitCode::SUCCESS;
+        }
+        Some("remove") => {
+            a.next();
+            let Some(name) = a.next() else { return fail("usage: vimp servers remove <name>") };
+            a.done();
+            if !ctx.cfg.remove("servers", &name) {
+                return fail(format!("no saved server {name}"));
+            }
+            if let Err(e) = ctx.save() {
+                return fail(e);
+            }
+            println!("removed {name}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let json = a.flag("--json");
+    let timeout = Duration::from_millis(a.opt("--timeout").and_then(|t| t.parse().ok()).unwrap_or(1200));
+    a.done();
+    let list = saved_servers(ctx);
+    let addrs: Vec<Option<SocketAddr>> = list.iter().map(|(_, v)| resolve(v)).collect();
+    let got = ask(&addrs.iter().flatten().copied().collect::<Vec<_>>(), timeout);
+    let rows: Vec<String> = list
+        .iter()
+        .zip(&addrs)
+        .map(|((label, addr), sa)| {
+            let r = sa.and_then(|s| got.get(&s));
+            if json {
+                info_json(label, addr, r)
+            } else {
+                info_line(label, addr, r)
+            }
+        })
+        .collect();
+    if json {
+        println!("[{}]", rows.join(","));
+    } else {
+        rows.iter().for_each(|r| println!("{r}"));
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_info(a: &mut Args) -> ExitCode {
+    let json = a.flag("--json");
+    let Some(addr) = a.next() else { return fail("usage: vimp info <host[:port]>") };
+    a.done();
+    let Some(sa) = resolve(&addr) else { return fail(format!("cannot resolve {addr}")) };
+    let got = ask(&[sa], Duration::from_millis(1500));
+    let r = got.get(&sa);
+    if json {
+        println!("{}", info_json(&addr, &addr, r));
+    } else {
+        println!("{}", info_line(&addr, &addr, r));
+        if let Some((ServerInfo { spawn: Some(s), .. }, _)) = r {
+            println!("freeroam spawn: {:.1}, {:.1}, {:.1} (heading {:.0})", s[0], s[1], s[2], s[3]);
+        }
+    }
+    if r.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(4)
+    }
+}
+
+// ---- play ---------------------------------------------------------------------------------------
+
+/// The server's address from a saved name, host or host:port.
+fn server_address(ctx: &Ctx, given: Option<String>) -> String {
+    let s = given.or_else(|| ctx.get("server")).unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}"));
+    if let Some((_, v)) = ctx.cfg.pairs("servers").into_iter().find(|(k, _)| k.eq_ignore_ascii_case(&s)) {
+        return v;
+    }
+    if s.contains(':') {
+        s
+    } else {
+        format!("{s}:{DEFAULT_PORT}")
+    }
+}
+
+/// The game exe: --game, the config's, larp\game-dir.txt.
+fn game_exe(ctx: &Ctx, larp: &Path, given: Option<String>) -> Result<PathBuf, String> {
+    if let Some(g) = given.or_else(|| ctx.get("game")) {
+        let p = PathBuf::from(g);
+        return if p.is_file() { Ok(p) } else { Err(format!("{} not found", p.display())) };
+    }
+    let dir = std::fs::read_to_string(larp.join("game-dir.txt")).unwrap_or_default();
+    let p = PathBuf::from(dir.lines().next().unwrap_or("").trim()).join("game_scarlett_master.exe");
+    if p.is_file() {
+        Ok(p)
+    } else if let Some(g) = std::env::var_os("VIMP_GAME").map(PathBuf::from).filter(|p| p.is_file()) {
+        Ok(g)
+    } else {
+        Err("game_scarlett_master.exe not found: pass --game EXE or `vimp config game EXE`".into())
+    }
+}
+
+// Last guesses come from the environment: VIMP_LARP (the larp folder), VIMP_GAME (the game executable) and
+// VIMP_STREAMLINE (the folder of NVIDIA Streamline's 64-bit binaries, for DLSS).
+
+fn quote(s: &str) -> String {
+    format!("\"{s}\"")
+}
+
+fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
+    let mut set: Vec<(String, String)> = Vec::new();
+    let mut put = |k: &str, v: String| set.push((k.to_string(), v));
+    let larp = match ctx.larp(a.opt("--larp")) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let game = a.opt("--game");
+    let name = a.opt("--name").or_else(|| ctx.get("name")).or_else(|| std::env::var("COMPUTERNAME").ok());
+    let story = a.flag("--story");
+    let freeroam = a.flag("--freeroam") || !story;
+    let console = a.opt("--console").unwrap_or_else(|| ctx.get("console").unwrap_or_else(|| "x".into()));
+    let log = a.opt("--log").map(PathBuf::from).unwrap_or_else(|| larp.join("vimp-play.log"));
+    let wait = a.flag("--wait");
+    let dry = a.flag("--dry-run");
+    let no_install = a.flag("--no-install");
+    let fresh = a.flag("--fresh");
+    if let Some(v) = a.opt("--resolution") {
+        put("LARP_RESOLUTION", v);
+    }
+    if let Some(v) = a.opt("--fps") {
+        put("LARP_FRAME_RATE", v);
+    }
+    let upscaler = a.opt("--upscaler");
+    if let Some(v) = &upscaler {
+        put("LARP_UPSCALER", v.clone());
+    }
+    if let Some(v) = a.opt("--quality") {
+        put("LARP_UPSCALER_SCALE", v);
+    }
+    let fg = a.opt("--fg");
+    let fg_gen = a.opt("--fg-gen");
+    match fg.as_deref() {
+        Some("off") => put("LARP_FRAME_GENERATION", String::new()),
+        Some(v) => {
+            put("LARP_FRAME_GENERATION", v.to_string());
+            put("LARP_FRAME_GENERATOR", fg_gen.clone().unwrap_or_else(|| "dlss".into()));
+        }
+        None => {}
+    }
+    if let Some(v) = a.opt("--controls") {
+        put("LARP_PROMPTS", if v == "mnk" { "keys".into() } else { "xbox".into() });
+        put("LARP_CONTROLS", v);
+    }
+    if let Some(v) = a.opt("--data") {
+        put("LARP_DATA_DIR", v);
+    }
+    if let Some(v) = a.opt("--cache") {
+        put("LARP_CACHE_DIR", v);
+    }
+    let mut vimp: Vec<(String, String)> = Vec::new();
+    while let Some(kv) = a.opt("--set") {
+        match kv.split_once('=') {
+            Some((k, v)) => set.push((k.trim().to_string(), v.trim().to_string())),
+            None => return fail(format!("--set {kv}: KEY=VALUE")),
+        }
+    }
+    while let Some(kv) = a.opt("--vimp") {
+        match kv.split_once('=') {
+            Some((k, v)) => vimp.push((format!("VIMP_{}", k.trim().to_uppercase()), v.trim().to_string())),
+            None => return fail(format!("--vimp {kv}: key=value")),
+        }
+    }
+    let extra = a.rest_after_dashes();
+    let server = server_address(ctx, a.next());
+    a.done();
+
+    let game = match game_exe(ctx, &larp, game) {
+        Ok(g) => g,
+        Err(e) => return fail(e),
+    };
+
+    // The environment: what we were given (a launcher's LARP_*), then the flags, then VI:MP's.
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let inherited = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let defaults = [
+        ("LARP_DATA_DIR", larp.join("data").display().to_string()),
+        ("LARP_CACHE_DIR", larp.join("cache").display().to_string()),
+        ("LARP_RESOLUTION", "2560x1440".into()),
+        ("LARP_UPSCALER", "off".into()),
+        ("LARP_CONTROLS", "mnk".into()),
+        ("LARP_PROMPTS", "keys".into()),
+        ("NO_COLOR", "1".into()),
+    ];
+    for (k, v) in defaults {
+        if inherited(k).is_none() {
+            env.insert(k.into(), v);
+        }
+    }
+    for (k, v) in set {
+        env.insert(k, v);
+    }
+    if fresh {
+        let from = env.get("LARP_DATA_DIR").cloned().or_else(|| inherited("LARP_DATA_DIR")).unwrap_or_default();
+        let to = larp.join("vimp").join("data");
+        if !dry {
+            if let Err(e) = fresh_data(Path::new(&from), &to) {
+                return fail(e);
+            }
+        }
+        env.insert("LARP_DATA_DIR".into(), to.display().to_string());
+    }
+    let get = |k: &str, env: &BTreeMap<String, String>| env.get(k).cloned().or_else(|| inherited(k)).unwrap_or_default();
+    let bin = larp.join("bin");
+    let wants_dlss = get("LARP_UPSCALER", &env) == "dlss"
+        || (!get("LARP_FRAME_GENERATION", &env).is_empty() && get("LARP_FRAME_GENERATOR", &env) == "dlss");
+    if get("LARP_DLSS_PATH", &env).is_empty() {
+        let own = bin.join("dlss");
+        if own.is_dir() && std::fs::read_dir(&own).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            env.insert("LARP_DLSS_PATH".into(), own.display().to_string());
+        } else if let Some(sl) = std::env::var("VIMP_STREAMLINE").ok().filter(|p| wants_dlss && Path::new(p).is_dir()) {
+            env.insert("LARP_DLSS_PATH".into(), sl);
+        }
+    }
+    if get("LARP_CONTROLS", &env) == "mnk" && get("LARP_CONTROLS_INI", &env).is_empty() && larp.join("controls.ini").is_file() {
+        env.insert("LARP_CONTROLS_INI".into(), larp.join("controls.ini").display().to_string());
+    }
+    env.insert("VIMP_SERVER".into(), server.clone());
+    if let Some(n) = &name {
+        env.insert("VIMP_NAME".into(), n.clone());
+    }
+    env.insert("VIMP_FREEROAM".into(), if freeroam { "1" } else { "0" }.into());
+    for (k, v) in vimp {
+        env.insert(k, v);
+    }
+
+    let mut args = format!("run {} --console series-{} --execute", quote(&game.display().to_string()), if console == "s" { "s" } else { "x" });
+    for e in &extra {
+        args.push(' ');
+        args.push_str(&if e.contains(' ') { quote(e) } else { e.clone() });
+    }
+    let larp_exe = bin.join("larp.exe");
+    let line = format!("/d /c \"{} {args} > {} 2>&1\"", quote(&larp_exe.display().to_string()), quote(&log.display().to_string()));
+
+    println!("server {server} as {} ({})", name.as_deref().unwrap_or("?"), if freeroam { "freeroam" } else { "story" });
+    if dry {
+        for (k, v) in &env {
+            println!("  {k}={v}");
+        }
+        println!("cmd.exe {line}");
+        return ExitCode::SUCCESS;
+    }
+    if !no_install {
+        match install(ctx, &larp) {
+            Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
+            Err(e) => return fail(e),
+        }
+    }
+    if let Some(sa) = resolve(&server) {
+        match ask(&[sa], Duration::from_millis(800)).get(&sa) {
+            Some((i, rtt)) => println!("  {}: {}/{} players, {rtt} ms", i.name, i.players, i.max),
+            None => println!("  {server} does not answer yet; the game keeps trying"),
+        }
+    }
+
+    // Our own stdout/stderr may be a pipe a caller reads to the end: the game must not inherit it, or the
+    // caller waits until the game closes.
+    no_inherit_std();
+    let mut c = Command::new("cmd.exe");
+    c.current_dir(&bin).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for (k, v) in &env {
+        if v.is_empty() {
+            c.env_remove(k);
+        } else {
+            c.env(k, v);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(&line);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        // Detached: the game outlives this terminal, unless --wait (then stopping vimp stops it).
+        let flags = CREATE_NO_WINDOW | if wait { 0 } else { CREATE_NEW_PROCESS_GROUP };
+        c.creation_flags(flags | if wait { 0 } else { CREATE_BREAKAWAY_FROM_JOB });
+        let child = c.spawn().or_else(|_| {
+            c.creation_flags(flags);
+            c.spawn()
+        });
+        let mut child = match child {
+            Ok(ch) => ch,
+            Err(e) => return fail(format!("cannot start larp: {e}")),
+        };
+        println!("started larp (pid {}), log {}", child.id(), log.display());
+        if wait {
+            return match child.wait() {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
+                Err(e) => fail(e.to_string()),
+            };
+        }
+        ExitCode::SUCCESS
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (c, wait, line);
+        fail("vimp play runs on Windows only")
+    }
+}
+
+/// A data folder with no save game: a copy of `from` without the save slots (SARC*) and temp files, made once.
+/// The profile (and the legal screens it accepted) and the settings stay, so the game goes straight to a new game.
+fn fresh_data(from: &Path, to: &Path) -> Result<(), String> {
+    let mark = to.with_extension("made");
+    if mark.exists() {
+        return Ok(());
+    }
+    if !from.is_dir() {
+        return Err(format!("--fresh: no data folder to start from ({})", from.display()));
+    }
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("SARC") || name.eq_ignore_ascii_case("temp") || name.ends_with(".inuse") {
+                continue;
+            }
+            if e.file_type()?.is_dir() {
+                copy(&e.path(), &to.join(&name))?;
+            } else {
+                std::fs::copy(e.path(), to.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+    copy(from, to).map_err(|e| format!("--fresh: cannot copy {} to {}: {e}", from.display(), to.display()))?;
+    std::fs::write(&mark, from.display().to_string()).map_err(|e| e.to_string())?;
+    println!("  made {} (no save game) from {}", to.display(), from.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn no_inherit_std() {
+    extern "system" {
+        fn GetStdHandle(n: u32) -> isize;
+        fn SetHandleInformation(h: isize, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for n in [-10i32 as u32, -11i32 as u32, -12i32 as u32] {
+        // SAFETY: plain Win32 calls on this process's own standard handles.
+        unsafe {
+            let h = GetStdHandle(n);
+            if h != 0 && h != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn no_inherit_std() {}
+
+// ---- host and bots ------------------------------------------------------------------------------
+
+fn run_beside(exe: &str, args: &[String]) -> ExitCode {
+    let path = exe_dir().join(exe);
+    if !path.is_file() {
+        return fail(format!("{} not found beside vimp.exe", path.display()));
+    }
+    match Command::new(&path).args(args).status() {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(e) => fail(format!("cannot start {exe}: {e}")),
+    }
+}
+
+fn cmd_host(a: &mut Args) -> ExitCode {
+    let lan = a.flag("--lan");
+    let port = a.opt("--port").unwrap_or_else(|| DEFAULT_PORT.to_string());
+    let mut args = vec!["--bind".to_string(), a.opt("--bind").unwrap_or_else(|| format!("{}:{port}", if lan { "0.0.0.0" } else { "127.0.0.1" }))];
+    for k in ["--name", "--spawn", "--max", "--range"] {
+        if let Some(v) = a.opt(k) {
+            args.push(k.into());
+            args.push(v);
+        }
+    }
+    a.done();
+    run_beside("vimp-server.exe", &args)
+}
+
+// ---- config -------------------------------------------------------------------------------------
+
+fn cmd_config(ctx: &mut Ctx, a: &mut Args) -> ExitCode {
+    let (key, value) = (a.next(), a.next());
+    a.done();
+    match (key, value) {
+        (None, _) => {
+            println!("{}", ctx.cfg_path.display());
+            for (k, v) in ctx.cfg.pairs("vimp") {
+                println!("  {k}={v}");
+            }
+            for (k, v) in ctx.cfg.pairs("servers") {
+                println!("  server {k}={v}");
+            }
+            println!("found: vimp.asi {:?}, ViceHook.dll {:?}", ctx.asi(), ctx.vicehook());
+            ExitCode::SUCCESS
+        }
+        (Some(k), None) => {
+            println!("{}", ctx.get(&k).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        (Some(k), Some(v)) => {
+            if v.is_empty() {
+                ctx.cfg.remove("vimp", &k);
+            } else {
+                ctx.cfg.set("vimp", &k, &v);
+            }
+            match ctx.save() {
+                Ok(()) => {
+                    println!("{k}={v}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+    }
+}
+
+// ---- arguments ----------------------------------------------------------------------------------
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn flag(&mut self, f: &str) -> bool {
+        match self.0.iter().position(|a| a == f) {
+            Some(i) if !self.after_dashes(i) => {
+                self.0.remove(i);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn after_dashes(&self, i: usize) -> bool {
+        self.0.iter().position(|a| a == "--").is_some_and(|d| d < i)
+    }
+
+    /// `--key value` or `--key=value`; the first one, taken out.
+    fn opt(&mut self, k: &str) -> Option<String> {
+        let eq = format!("{k}=");
+        let i = self.0.iter().position(|a| a == k || a.starts_with(&eq))?;
+        if self.after_dashes(i) {
+            return None;
+        }
+        let a = self.0.remove(i);
+        if let Some(v) = a.strip_prefix(&eq) {
+            return Some(v.to_string());
+        }
+        (i < self.0.len()).then(|| self.0.remove(i))
+    }
+
+    fn rest_after_dashes(&mut self) -> Vec<String> {
+        match self.0.iter().position(|a| a == "--") {
+            Some(d) => {
+                let rest = self.0.split_off(d + 1);
+                self.0.pop();
+                rest
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> Option<String> {
+        self.0.first().cloned()
+    }
+
+    /// The next positional argument.
+    fn next(&mut self) -> Option<String> {
+        let i = self.0.iter().position(|a| !a.starts_with("--"))?;
+        Some(self.0.remove(i))
+    }
+
+    /// Anything left is a mistake.
+    fn done(&self) {
+        if let Some(a) = self.0.first() {
+            eprintln!("vimp: unknown argument {a}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let mut a = Args(std::env::args().skip(1).collect());
+    let Some(cmd) = (!a.0.is_empty()).then(|| a.0.remove(0)) else {
+        print!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let mut ctx = Ctx::load();
+    match cmd.as_str() {
+        "servers" | "list" => cmd_servers(&mut ctx, &mut a),
+        "info" => cmd_info(&mut a),
+        "install" => cmd_install(&ctx, &mut a),
+        "remove" | "uninstall" => cmd_remove(&ctx, &mut a),
+        "status" => cmd_status(&ctx, &mut a),
+        "play" | "connect" => cmd_play(&ctx, &mut a),
+        "host" => cmd_host(&mut a),
+        "bots" => run_beside("vimp-bot.exe", &a.0.clone()),
+        "config" => cmd_config(&mut ctx, &mut a),
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprint!("vimp: unknown command {cmd}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Args {
+        Args(s.split_whitespace().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn options_flags_and_passthrough() {
+        let mut a = args("Home --name=Alex --fg 2x --wait -- --stream-budget 4096 --wait");
+        assert_eq!(a.rest_after_dashes(), vec!["--stream-budget", "4096", "--wait"]);
+        assert!(a.flag("--wait"));
+        assert_eq!(a.opt("--name").as_deref(), Some("Alex"));
+        assert_eq!(a.opt("--fg").as_deref(), Some("2x"));
+        assert_eq!(a.next().as_deref(), Some("Home"));
+        assert!(a.0.is_empty());
+    }
+
+    #[test]
+    fn server_names_resolve_from_the_list() {
+        let ctx = Ctx { cfg: Ini::parse("[vimp]\nserver=Home\n[servers]\nHome=10.0.0.5:7788\n"), cfg_path: PathBuf::new() };
+        assert_eq!(server_address(&ctx, None), "10.0.0.5:7788");
+        assert_eq!(server_address(&ctx, Some("home".into())), "10.0.0.5:7788");
+        assert_eq!(server_address(&ctx, Some("1.2.3.4".into())), "1.2.3.4:7788");
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(jstr("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+}

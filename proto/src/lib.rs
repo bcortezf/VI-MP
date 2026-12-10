@@ -1,0 +1,820 @@
+//! VI:MP wire protocol, version 2 (docs/PROTOCOL.md, design in docs/SYNC-V2.md).
+//!
+//! One UDP datagram is one message. Every message starts with the magic
+//! `b"VM"` and a type byte; numbers are little-endian, floats are IEEE f32.
+//! The C++ client (client/vimp.cpp) speaks the same layout by hand.
+//!
+//! What travels:
+//! - **Entities**: anything the network knows (a player, later a vehicle or a ped). Each has a
+//!   network id (`net`) and an owner, the player whose game drives it. A player's own entity has
+//!   the player's id as its `net`.
+//! - **Movement**: unreliable, 20 Hz (MOVE up, SNAPSHOT down), stamped with the shared clock.
+//! - **Reliable items** (REL/ACK, see [`RelSend`] and [`RelRecv`]): entity info, state nodes
+//!   (name, model, weapon, vehicle, health: sent when they change, kept by the server for late
+//!   joiners) and events (a jump, getting into a car), delivered once and in order.
+//! - **The shared clock**: the server's milliseconds. PING/PONG let each client estimate it
+//!   ([`ClockSync`]), so every pose and event carries the moment it happened on one timeline.
+
+pub mod blob;
+pub mod client;
+pub mod rec;
+pub mod sim;
+mod timeline;
+pub use timeline::Timeline;
+
+use std::collections::BTreeMap;
+
+pub const MAGIC: [u8; 2] = *b"VM";
+pub const VERSION: u16 = 2;
+pub const DEFAULT_PORT: u16 = 7788;
+pub const MAX_NAME: usize = 32;
+/// The most bytes of data in one node or event.
+pub const MAX_DATA: usize = 200;
+
+// Message types. Client to server: HELLO, MOVE, BYE, PING; server to client: PONG, WELCOME,
+// REFUSE, SNAPSHOT; both ways: REL, ACK.
+pub const HELLO: u8 = 1;
+pub const MOVE: u8 = 2;
+pub const BYE: u8 = 3;
+pub const PING: u8 = 4;
+pub const PONG: u8 = 5;
+pub const WELCOME: u8 = 10;
+pub const REFUSE: u8 = 11;
+pub const SNAPSHOT: u8 = 12;
+pub const REL: u8 = 20;
+pub const ACK: u8 = 21;
+/// Anyone to server, no HELLO needed: what are you? (u64 asker's time). Answered with INFO_REPLY.
+pub const INFO: u8 = 6;
+pub const INFO_REPLY: u8 = 13;
+
+// Reliable item kinds.
+pub const ITEM_ENTITY: u8 = 1;
+pub const ITEM_GONE: u8 = 2;
+pub const ITEM_NODE: u8 = 3;
+pub const ITEM_EVENT: u8 = 4;
+pub const ITEM_CLAIM: u8 = 5;
+/// A piece of a blob (resources and script events): see `blob`.
+pub const ITEM_BLOB: u8 = 6;
+
+// Entity kinds.
+pub const ENTITY_PLAYER: u8 = 1;
+pub const ENTITY_VEHICLE: u8 = 2;
+pub const ENTITY_PED: u8 = 3;
+
+// Node kinds (the state of an entity that changes now and then).
+/// The player's name (UTF-8, at most 32 bytes).
+pub const NODE_IDENTITY: u8 = 1;
+/// u64 model key, u64 outfit (0: unknown).
+pub const NODE_APPEARANCE: u8 = 2;
+/// u64 weapon (0: unarmed), u8 flags (bit 0 aiming).
+pub const NODE_WEAPON: u8 = 3;
+/// u16 vehicle net id (0: on foot), i8 seat (-1 driver, as the game counts).
+pub const NODE_VEHICLE: u8 = 4;
+/// i16 health, u8 dead.
+pub const NODE_HEALTH: u8 = 5;
+
+// Event kinds (things that happen at a moment).
+pub const EVENT_JUMP: u8 = 1;
+pub const EVENT_ENTER_VEHICLE: u8 = 2;
+pub const EVENT_LEAVE_VEHICLE: u8 = 3;
+pub const EVENT_SHOOT: u8 = 4;
+
+// Pose flags: bits 0-1 the gait (0 still, 1 walk, 2 run, 3 sprint), then states.
+pub const GAIT_MASK: u8 = 3;
+pub const F_JUMP: u8 = 1 << 2;
+pub const F_FALL: u8 = 1 << 3;
+pub const F_DUCK: u8 = 1 << 4;
+pub const F_VEHICLE: u8 = 1 << 5;
+pub const F_SWIM: u8 = 1 << 6;
+pub const F_CLIMB: u8 = 1 << 7;
+
+/// Where an entity is and how it moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pose {
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub vel: [f32; 3],
+    pub flags: u8,
+    /// Pitch and roll, degrees (a vehicle on a slope; 0 for a ped).
+    pub rot: [f32; 2],
+}
+
+impl Pose {
+    pub const SIZE: usize = 4 * 7 + 1 + 4 * 2;
+
+    pub fn dist2(&self, o: &Pose) -> f32 {
+        let d = [self.pos[0] - o.pos[0], self.pos[1] - o.pos[1], self.pos[2] - o.pos[2]];
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    }
+}
+
+/// One entry of a snapshot: an entity's pose at shared-clock time `t`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moved {
+    pub net: u16,
+    pub t: u32,
+    pub pose: Pose,
+}
+
+/// What a reliable message carries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// An entity exists (server to client). `local` is the owner's own number for it (from its
+    /// CLAIM), sent only to the owner; 0 otherwise.
+    Entity { net: u16, owner: u16, kind: u8, local: u16 },
+    /// An entity is gone, or out of your range.
+    Gone { net: u16 },
+    /// A state node. The server keeps the newest `version` of each (net, node).
+    Node { net: u16, node: u8, version: u16, data: Vec<u8> },
+    /// Something that happened at shared-clock time `t`.
+    Event { net: u16, t: u32, event: u8, data: Vec<u8> },
+    /// Client to server: give me a network id for an entity of mine (`local`: my number for it).
+    Claim { local: u16, kind: u8 },
+    /// A piece of a blob of `kind` (`blob::KIND_*`); `more`: further pieces follow. The lane is in
+    /// order, so the pieces of one blob arrive one after another.
+    Blob { kind: u8, more: bool, data: Vec<u8> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Msg {
+    Hello { version: u16, name: String },
+    Move { net: u16, seq: u32, t: u32, pose: Pose },
+    Bye,
+    Ping { t: u64 },
+    Pong { t: u64, server_ms: u64 },
+    Welcome { id: u16, tick_hz: u16, server_ms: u64 },
+    Refuse { reason: String },
+    Snapshot { tick: u32, moved: Vec<Moved> },
+    Rel { seq: u32, item: Item },
+    /// Every reliable item up to `upto` arrived; bit i of `mask`: item `upto + 2 + i` arrived too.
+    Ack { upto: u32, mask: u32 },
+}
+
+/// Is version `a` newer than `b` (16-bit, wrapping)?
+pub fn newer16(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) > 0
+}
+
+/// `a - b` for shared-clock times (wrapping u32 milliseconds).
+pub fn tdiff(a: u32, b: u32) -> i32 {
+    a.wrapping_sub(b) as i32
+}
+
+struct W(Vec<u8>);
+impl W {
+    fn new(t: u8) -> W {
+        W(vec![MAGIC[0], MAGIC[1], t])
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v)
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn str(&mut self, s: &str) {
+        let b = clip(s).as_bytes();
+        self.u8(b.len() as u8);
+        self.0.extend_from_slice(b);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        let b = &b[..b.len().min(MAX_DATA)];
+        self.u8(b.len() as u8);
+        self.0.extend_from_slice(b);
+    }
+    fn pose(&mut self, p: &Pose) {
+        for v in p.pos {
+            self.f32(v)
+        }
+        self.f32(p.heading);
+        for v in p.vel {
+            self.f32(v)
+        }
+        self.u8(p.flags);
+        self.f32(p.rot[0]);
+        self.f32(p.rot[1]);
+    }
+    fn item(&mut self, it: &Item) {
+        match it {
+            Item::Entity { net, owner, kind, local } => {
+                self.u8(ITEM_ENTITY);
+                self.u16(*net);
+                self.u16(*owner);
+                self.u8(*kind);
+                self.u16(*local);
+            }
+            Item::Gone { net } => {
+                self.u8(ITEM_GONE);
+                self.u16(*net);
+            }
+            Item::Node { net, node, version, data } => {
+                self.u8(ITEM_NODE);
+                self.u16(*net);
+                self.u8(*node);
+                self.u16(*version);
+                self.bytes(data);
+            }
+            Item::Event { net, t, event, data } => {
+                self.u8(ITEM_EVENT);
+                self.u16(*net);
+                self.u32(*t);
+                self.u8(*event);
+                self.bytes(data);
+            }
+            Item::Claim { local, kind } => {
+                self.u8(ITEM_CLAIM);
+                self.u16(*local);
+                self.u8(*kind);
+            }
+            Item::Blob { kind, more, data } => {
+                self.u8(ITEM_BLOB);
+                self.u8(*kind);
+                self.u8(*more as u8);
+                self.bytes(data);
+            }
+        }
+    }
+}
+
+/// A name cut to `MAX_NAME` bytes on a character boundary.
+pub fn clip(s: &str) -> &str {
+    if s.len() <= MAX_NAME {
+        return s;
+    }
+    let mut end = MAX_NAME;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+struct R<'a>(&'a [u8]);
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        let v = f32::from_le_bytes(self.take(4)?.try_into().ok()?);
+        v.is_finite().then_some(v)
+    }
+    fn str(&mut self) -> Option<String> {
+        let n = self.u8()? as usize;
+        if n > MAX_NAME {
+            return None;
+        }
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.u8()? as usize;
+        if n > MAX_DATA {
+            return None;
+        }
+        Some(self.take(n)?.to_vec())
+    }
+    fn pose(&mut self) -> Option<Pose> {
+        Some(Pose {
+            pos: [self.f32()?, self.f32()?, self.f32()?],
+            heading: self.f32()?,
+            vel: [self.f32()?, self.f32()?, self.f32()?],
+            flags: self.u8()?,
+            rot: [self.f32()?, self.f32()?],
+        })
+    }
+    fn item(&mut self) -> Option<Item> {
+        Some(match self.u8()? {
+            ITEM_ENTITY => Item::Entity { net: self.u16()?, owner: self.u16()?, kind: self.u8()?, local: self.u16()? },
+            ITEM_GONE => Item::Gone { net: self.u16()? },
+            ITEM_NODE => Item::Node { net: self.u16()?, node: self.u8()?, version: self.u16()?, data: self.bytes()? },
+            ITEM_EVENT => Item::Event { net: self.u16()?, t: self.u32()?, event: self.u8()?, data: self.bytes()? },
+            ITEM_CLAIM => Item::Claim { local: self.u16()?, kind: self.u8()? },
+            ITEM_BLOB => Item::Blob { kind: self.u8()?, more: self.u8()? != 0, data: self.bytes()? },
+            _ => return None,
+        })
+    }
+}
+
+impl Msg {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Msg::Hello { version, name } => {
+                let mut w = W::new(HELLO);
+                w.u16(*version);
+                w.str(name);
+                w.0
+            }
+            Msg::Move { net, seq, t, pose } => {
+                let mut w = W::new(MOVE);
+                w.u16(*net);
+                w.u32(*seq);
+                w.u32(*t);
+                w.pose(pose);
+                w.0
+            }
+            Msg::Bye => W::new(BYE).0,
+            Msg::Ping { t } => {
+                let mut w = W::new(PING);
+                w.u64(*t);
+                w.0
+            }
+            Msg::Pong { t, server_ms } => {
+                let mut w = W::new(PONG);
+                w.u64(*t);
+                w.u64(*server_ms);
+                w.0
+            }
+            Msg::Welcome { id, tick_hz, server_ms } => {
+                let mut w = W::new(WELCOME);
+                w.u16(*id);
+                w.u16(*tick_hz);
+                w.u64(*server_ms);
+                w.0
+            }
+            Msg::Refuse { reason } => {
+                let mut w = W::new(REFUSE);
+                w.str(reason);
+                w.0
+            }
+            Msg::Snapshot { tick, moved } => {
+                let mut w = W::new(SNAPSHOT);
+                w.u32(*tick);
+                w.u8(moved.len().min(255) as u8);
+                for m in moved.iter().take(255) {
+                    w.u16(m.net);
+                    w.u32(m.t);
+                    w.pose(&m.pose);
+                }
+                w.0
+            }
+            Msg::Rel { seq, item } => {
+                let mut w = W::new(REL);
+                w.u32(*seq);
+                w.item(item);
+                w.0
+            }
+            Msg::Ack { upto, mask } => {
+                let mut w = W::new(ACK);
+                w.u32(*upto);
+                w.u32(*mask);
+                w.0
+            }
+        }
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Msg> {
+        if b.len() < 3 || b[..2] != MAGIC {
+            return None;
+        }
+        let mut r = R(&b[3..]);
+        let m = match b[2] {
+            HELLO => Msg::Hello { version: r.u16()?, name: r.str()? },
+            MOVE => Msg::Move { net: r.u16()?, seq: r.u32()?, t: r.u32()?, pose: r.pose()? },
+            BYE => Msg::Bye,
+            PING => Msg::Ping { t: r.u64()? },
+            PONG => Msg::Pong { t: r.u64()?, server_ms: r.u64()? },
+            WELCOME => Msg::Welcome { id: r.u16()?, tick_hz: r.u16()?, server_ms: r.u64()? },
+            REFUSE => Msg::Refuse { reason: r.str()? },
+            SNAPSHOT => {
+                let tick = r.u32()?;
+                let n = r.u8()? as usize;
+                let mut moved = Vec::with_capacity(n);
+                for _ in 0..n {
+                    moved.push(Moved { net: r.u16()?, t: r.u32()?, pose: r.pose()? });
+                }
+                Msg::Snapshot { tick, moved }
+            }
+            REL => Msg::Rel { seq: r.u32()?, item: r.item()? },
+            ACK => Msg::Ack { upto: r.u32()?, mask: r.u32()? },
+            _ => return None,
+        };
+        Some(m)
+    }
+
+    /// The protocol version a HELLO asks for, even from a client too old to decode (v1 HELLO
+    /// is u16 version, name, u64 model: the version is in the same place).
+    pub fn hello_version(b: &[u8]) -> Option<u16> {
+        if b.len() < 5 || b[..2] != MAGIC || b[2] != HELLO {
+            return None;
+        }
+        Some(u16::from_le_bytes([b[3], b[4]]))
+    }
+}
+
+// ---- server info (the server list and freeroam spawn) ------------------------------------------
+
+/// What a server says about itself to anyone who asks with INFO (the `vimp servers` list, and the
+/// game client in freeroam, which asks where to put the player). Not part of a session: no HELLO needed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerInfo {
+    /// The asker's INFO time, echoed (round trip).
+    pub t: u64,
+    pub version: u16,
+    pub name: String,
+    pub players: u8,
+    pub max: u8,
+    /// Where a freeroam player starts (x, y, z, heading), if the server says.
+    pub spawn: Option<[f32; 4]>,
+}
+
+/// INFO: u64 the asker's time.
+pub fn info_request(t: u64) -> Vec<u8> {
+    let mut w = W::new(INFO);
+    w.u64(t);
+    w.0
+}
+
+/// The time of an INFO, or None if `b` is not one.
+pub fn read_info_request(b: &[u8]) -> Option<u64> {
+    if b.len() < 3 || b[..2] != MAGIC || b[2] != INFO {
+        return None;
+    }
+    R(&b[3..]).u64()
+}
+
+impl ServerInfo {
+    /// INFO_REPLY: u64 t, u16 version, string name, u8 players, u8 max, u8 has spawn, then if so 4 × f32.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::new(INFO_REPLY);
+        w.u64(self.t);
+        w.u16(self.version);
+        w.str(&self.name);
+        w.u8(self.players);
+        w.u8(self.max);
+        match self.spawn {
+            Some(s) => {
+                w.u8(1);
+                for v in s {
+                    w.f32(v)
+                }
+            }
+            None => w.u8(0),
+        }
+        w.0
+    }
+
+    pub fn decode(b: &[u8]) -> Option<ServerInfo> {
+        if b.len() < 3 || b[..2] != MAGIC || b[2] != INFO_REPLY {
+            return None;
+        }
+        let mut r = R(&b[3..]);
+        let (t, version, name, players, max) = (r.u64()?, r.u16()?, r.str()?, r.u8()?, r.u8()?);
+        let spawn = if r.u8()? != 0 { Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?]) } else { None };
+        Some(ServerInfo { t, version, name, players, max, spawn })
+    }
+}
+
+// ---- typed node data ------------------------------------------------------------------------------
+
+pub fn appearance(model: u64, outfit: u64) -> Vec<u8> {
+    let mut v = model.to_le_bytes().to_vec();
+    v.extend_from_slice(&outfit.to_le_bytes());
+    v
+}
+
+pub fn read_appearance(d: &[u8]) -> Option<(u64, u64)> {
+    let model = u64::from_le_bytes(d.get(0..8)?.try_into().ok()?);
+    let outfit = d.get(8..16).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    Some((model, outfit))
+}
+
+/// WEAPON: the weapon in hand (0: unarmed) and whether it is aimed.
+pub fn weapon(hash: u64, aiming: bool) -> Vec<u8> {
+    let mut v = hash.to_le_bytes().to_vec();
+    v.push(aiming as u8);
+    v
+}
+
+pub fn read_weapon(d: &[u8]) -> Option<(u64, bool)> {
+    Some((u64::from_le_bytes(d.get(0..8)?.try_into().ok()?), d.get(8).is_some_and(|b| b & 1 != 0)))
+}
+
+/// HEALTH: health points and dead.
+pub fn health(hp: i16, dead: bool) -> Vec<u8> {
+    let mut v = hp.to_le_bytes().to_vec();
+    v.push(dead as u8);
+    v
+}
+
+pub fn read_health(d: &[u8]) -> Option<(i16, bool)> {
+    Some((i16::from_le_bytes(d.get(0..2)?.try_into().ok()?), *d.get(2)? != 0))
+}
+
+/// SHOOT event data: where the shot went (x, y, z). Nothing is hit: it is shown, not simulated.
+pub fn shot(target: [f32; 3]) -> Vec<u8> {
+    target.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+pub fn read_shot(d: &[u8]) -> Option<[f32; 3]> {
+    let f = |i: usize| -> Option<f32> { Some(f32::from_le_bytes(d.get(i * 4..i * 4 + 4)?.try_into().ok()?)) };
+    Some([f(0)?, f(1)?, f(2)?])
+}
+
+/// VEHICLE node and ENTER_VEHICLE event data: the vehicle's net id (0: on foot) and the seat
+/// (-1 the driver, as the game counts). LEAVE_VEHICLE carries the vehicle's net id alone.
+pub fn vehicle(net: u16, seat: i8) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.push(seat as u8);
+    v
+}
+
+pub fn read_vehicle(d: &[u8]) -> Option<(u16, i8)> {
+    Some((u16::from_le_bytes(d.get(0..2)?.try_into().ok()?), *d.get(2)? as i8))
+}
+
+// ---- the reliable channel -------------------------------------------------------------------------
+
+/// The sending half of a reliable channel: items numbered from 1, sent again every `resend_ms`
+/// until an ACK covers them.
+#[derive(Debug)]
+pub struct RelSend {
+    next: u32,
+    pending: BTreeMap<u32, (Item, Option<u64>)>,
+    pub resend_ms: u64,
+    /// How many items went out more than once (for the stats and the tests).
+    pub resent: u64,
+}
+
+impl Default for RelSend {
+    fn default() -> Self {
+        RelSend { next: 1, pending: BTreeMap::new(), resend_ms: 200, resent: 0 }
+    }
+}
+
+impl RelSend {
+    pub fn push(&mut self, item: Item) -> u32 {
+        let seq = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.pending.insert(seq, (item, None));
+        seq
+    }
+
+    /// The messages to send now: new items, and old ones not acked within `resend_ms`.
+    /// At most `max` (a burst limit), oldest first.
+    pub fn due(&mut self, now_ms: u64, max: usize) -> Vec<Msg> {
+        let mut out = Vec::new();
+        for (&seq, (item, sent)) in self.pending.iter_mut() {
+            if out.len() >= max {
+                break;
+            }
+            match sent {
+                Some(t) if now_ms.saturating_sub(*t) < self.resend_ms => continue,
+                Some(_) => self.resent += 1,
+                None => {}
+            }
+            *sent = Some(now_ms);
+            out.push(Msg::Rel { seq, item: item.clone() });
+        }
+        out
+    }
+
+    pub fn on_ack(&mut self, upto: u32, mask: u32) {
+        self.pending.retain(|&s, _| s > upto);
+        for i in 0..32 {
+            if mask & (1 << i) != 0 {
+                self.pending.remove(&upto.wrapping_add(2 + i));
+            }
+        }
+    }
+
+    pub fn unacked(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// The receiving half: hands items over once each, in order, and says what to ack.
+#[derive(Debug)]
+pub struct RelRecv {
+    next: u32,
+    early: BTreeMap<u32, Item>,
+    ack_due: bool,
+}
+
+impl Default for RelRecv {
+    fn default() -> Self {
+        RelRecv { next: 1, early: BTreeMap::new(), ack_due: false }
+    }
+}
+
+impl RelRecv {
+    /// The items now ready, in order (none for a repeat, or one that comes before a gap).
+    pub fn on_rel(&mut self, seq: u32, item: Item) -> Vec<Item> {
+        self.ack_due = true;
+        let ahead = seq.wrapping_sub(self.next);
+        if ahead >= 4096 {
+            return Vec::new(); // already delivered, or absurdly far ahead
+        }
+        if ahead > 0 {
+            self.early.insert(seq, item);
+            return Vec::new();
+        }
+        let mut out = vec![item];
+        self.next = self.next.wrapping_add(1);
+        while let Some(it) = self.early.remove(&self.next) {
+            out.push(it);
+            self.next = self.next.wrapping_add(1);
+        }
+        out
+    }
+
+    pub fn ack(&self) -> Msg {
+        let upto = self.next.wrapping_sub(1);
+        let mut mask = 0u32;
+        for i in 0..32 {
+            if self.early.contains_key(&upto.wrapping_add(2 + i)) {
+                mask |= 1 << i;
+            }
+        }
+        Msg::Ack { upto, mask }
+    }
+
+    /// An ACK, if anything arrived since the last one.
+    pub fn take_ack(&mut self) -> Option<Msg> {
+        std::mem::take(&mut self.ack_due).then(|| self.ack())
+    }
+}
+
+// ---- the shared clock -----------------------------------------------------------------------------
+
+/// The client's estimate of the server's clock, from PING/PONG: of the last 8 answers, the one
+/// with the shortest round trip (the least queueing), assuming the way there took half of it.
+#[derive(Debug, Default)]
+pub struct ClockSync {
+    samples: Vec<(u64, i64)>,
+    pub offset: Option<i64>,
+    pub rtt_ms: Option<u64>,
+}
+
+impl ClockSync {
+    pub fn on_pong(&mut self, sent_local: u64, server_ms: u64, now_local: u64) {
+        let rtt = now_local.saturating_sub(sent_local);
+        let off = server_ms as i64 + (rtt / 2) as i64 - now_local as i64;
+        self.samples.push((rtt, off));
+        if self.samples.len() > 8 {
+            self.samples.remove(0);
+        }
+        let best = self.samples.iter().min_by_key(|s| s.0).unwrap();
+        self.rtt_ms = Some(best.0);
+        self.offset = Some(best.1);
+    }
+
+    /// The shared clock now (u32 milliseconds, as the messages carry it).
+    pub fn server_now(&self, now_local: u64) -> Option<u32> {
+        Some((now_local as i64 + self.offset?) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(x: f32) -> Pose {
+        Pose { pos: [x, -5531.26, 7.01], heading: 90.0, vel: [1.0, 0.0, 0.0], flags: 1, rot: [2.0, -1.5] }
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        let all = vec![
+            Msg::Hello { version: VERSION, name: "Zoë".into() },
+            Msg::Move { net: 3, seq: 7, t: 123_456, pose: pose(-2349.14) },
+            Msg::Bye,
+            Msg::Ping { t: 123 },
+            Msg::Pong { t: 456, server_ms: 789 },
+            Msg::Welcome { id: 3, tick_hz: 20, server_ms: 1000 },
+            Msg::Refuse { reason: "server full".into() },
+            Msg::Snapshot { tick: 99, moved: vec![Moved { net: 1, t: 5, pose: pose(1.0) }, Moved { net: 2, t: 6, pose: pose(2.0) }] },
+            Msg::Rel { seq: 1, item: Item::Entity { net: 4, owner: 3, kind: ENTITY_VEHICLE, local: 9 } },
+            Msg::Rel { seq: 2, item: Item::Gone { net: 4 } },
+            Msg::Rel { seq: 3, item: Item::Node { net: 3, node: NODE_APPEARANCE, version: 2, data: appearance(0xFBF1_DAE4_1545_B75D, 7) } },
+            Msg::Rel { seq: 4, item: Item::Event { net: 3, t: 99, event: EVENT_JUMP, data: vec![] } },
+            Msg::Rel { seq: 5, item: Item::Claim { local: 1, kind: ENTITY_VEHICLE } },
+            Msg::Rel { seq: 6, item: Item::Blob { kind: blob::KIND_EVENT, more: true, data: vec![1, 2, 3] } },
+            Msg::Ack { upto: 10, mask: 0b101 },
+        ];
+        for m in all {
+            assert_eq!(Msg::decode(&m.encode()), Some(m));
+        }
+    }
+
+    #[test]
+    fn the_move_message_has_the_size_the_client_expects() {
+        // magic 2 + type 1 + net 2 + seq 4 + t 4 + pose 37
+        assert_eq!(Msg::Move { net: 0, seq: 0, t: 0, pose: Pose::default() }.encode().len(), 50);
+        assert_eq!(Pose::SIZE, 37);
+    }
+
+    #[test]
+    fn garbage_and_truncated_messages_are_refused() {
+        assert_eq!(Msg::decode(b"XX\x01"), None);
+        let mut b = Msg::Move { net: 1, seq: 1, t: 0, pose: pose(0.0) }.encode();
+        b.pop();
+        assert_eq!(Msg::decode(&b), None);
+        let mut nan = Msg::Move { net: 1, seq: 1, t: 0, pose: pose(0.0) }.encode();
+        nan[13..17].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(Msg::decode(&nan), None);
+        assert_eq!(Msg::decode(&[b'V', b'M', REL, 1, 0, 0, 0, 99]), None);
+    }
+
+    #[test]
+    fn an_old_hello_shows_its_version() {
+        // v1: version 1, name "a", u64 model.
+        let v1 = [b'V', b'M', HELLO, 1, 0, 1, b'a', 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(Msg::hello_version(&v1), Some(1));
+        assert_eq!(Msg::hello_version(&Msg::Hello { version: VERSION, name: "x".into() }.encode()), Some(2));
+    }
+
+    #[test]
+    fn server_info_round_trips() {
+        assert_eq!(read_info_request(&info_request(77)), Some(77));
+        assert_eq!(read_info_request(&Msg::Ping { t: 77 }.encode()), None);
+        for spawn in [None, Some([1.0, -2.5, 30.0, 90.0])] {
+            let i = ServerInfo { t: 5, version: VERSION, name: "Home".into(), players: 3, max: 32, spawn };
+            assert_eq!(ServerInfo::decode(&i.encode()), Some(i));
+        }
+        assert_eq!(Msg::decode(&info_request(1)), None);
+    }
+
+    #[test]
+    fn long_names_are_cut_on_a_character_boundary() {
+        let s = "ñ".repeat(40);
+        assert!(clip(&s).len() <= MAX_NAME);
+        assert!(clip(&s).chars().all(|c| c == 'ñ'));
+    }
+
+    #[test]
+    fn node_data_round_trips() {
+        assert_eq!(read_appearance(&appearance(5, 6)), Some((5, 6)));
+        assert_eq!(read_vehicle(&vehicle(300, -1)), Some((300, -1)));
+        assert_eq!(read_weapon(&weapon(0xDEAD_BEEF_0000_0001, true)), Some((0xDEAD_BEEF_0000_0001, true)));
+        assert_eq!(read_health(&health(-5, true)), Some((-5, true)));
+        assert_eq!(read_shot(&shot([1.5, -2.0, 3.25])), Some([1.5, -2.0, 3.25]));
+        assert_eq!(read_shot(&[0, 1]), None);
+    }
+
+    #[test]
+    fn versions_and_times_wrap() {
+        assert!(newer16(1, 0));
+        assert!(newer16(0, 65535));
+        assert!(!newer16(5, 5));
+        assert!(!newer16(4, 5));
+        assert_eq!(tdiff(5, u32::MAX), 6);
+    }
+
+    #[test]
+    fn the_receiver_orders_and_drops_repeats() {
+        let mut r = RelRecv::default();
+        let it = |n: u16| Item::Gone { net: n };
+        assert!(r.on_rel(2, it(2)).is_empty());
+        assert_eq!(r.ack(), Msg::Ack { upto: 0, mask: 1 });
+        assert_eq!(r.on_rel(1, it(1)), vec![it(1), it(2)]);
+        assert!(r.on_rel(1, it(1)).is_empty());
+        assert_eq!(r.ack(), Msg::Ack { upto: 2, mask: 0 });
+    }
+
+    #[test]
+    fn the_sender_resends_until_acked() {
+        let mut s = RelSend::default();
+        s.push(Item::Gone { net: 1 });
+        s.push(Item::Gone { net: 2 });
+        assert_eq!(s.due(0, 64).len(), 2);
+        assert_eq!(s.due(100, 64).len(), 0);
+        s.on_ack(0, 1); // the 2nd arrived
+        let again = s.due(250, 64);
+        assert_eq!(again, vec![Msg::Rel { seq: 1, item: Item::Gone { net: 1 } }]);
+        s.on_ack(2, 0);
+        assert_eq!(s.unacked(), 0);
+    }
+
+    #[test]
+    fn the_clock_uses_the_quickest_answer() {
+        let mut c = ClockSync::default();
+        c.on_pong(1000, 50_000, 1100); // rtt 100
+        c.on_pong(2000, 51_005, 2010); // rtt 10: server is 49_000 ahead
+        assert_eq!(c.rtt_ms, Some(10));
+        assert_eq!(c.offset, Some(49_000));
+        assert_eq!(c.server_now(3000), Some(52_000));
+    }
+}

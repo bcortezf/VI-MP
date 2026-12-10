@@ -1,0 +1,382 @@
+//! vimp-bot: fake players for testing VI:MP on one PC.
+//!
+//! Each bot is a client with its own UDP socket that speaks the real
+//! protocol. By default the bots wait for the first player whose name does
+//! not start with the bot prefix, then walk in circles around where that
+//! player stood when found (`--center x,y,z` sets the place instead).
+//! `--wander` makes them walk a figure eight and stop now and then, so
+//! walking, stopping and turning are all seen.
+
+use vimp_proto::blob;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant};
+
+use vimp_proto::client::Client;
+use vimp_proto::{
+    appearance, health, rec, weapon, Pose, DEFAULT_PORT, EVENT_JUMP, F_JUMP, NODE_APPEARANCE, NODE_HEALTH, NODE_IDENTITY,
+    NODE_WEAPON,
+};
+
+/// a_m_m_aa_bigshot_beachpop_mixed_high_00 (gta6-coop's default; Jason and
+/// Lucia can't have a second copy).
+const DEFAULT_MODEL: u64 = 0x32ED_CFD0_1740_03E8;
+const SEND_HZ: u64 = 20;
+
+struct Cfg {
+    server: SocketAddr,
+    count: usize,
+    prefix: String,
+    radius: f32,
+    speed: f32,
+    center: Option<[f32; 3]>,
+    model: u64,
+    wander: bool,
+    seconds: Option<u64>,
+    /// Ghost mode: replay this player's poses `delay` seconds later.
+    ghost: Option<String>,
+    delay: f32,
+    offset: [f32; 2],
+    /// Replay mode: one bot that plays a client's recording (record=1, vimp-rec-<name>.csv), in a loop.
+    replay: Option<String>,
+    /// --names Ana,Mateo: the bots' names (the rest get prefix + number).
+    names: Vec<String>,
+    /// --showcase: the bots show what the name tags can show (health going down and up, a pistol, aiming).
+    showcase: bool,
+    /// --scripts: say HELLO_SCRIPTS and print what scripts send; --event name:hex sends a script
+    /// event (msgpack arguments in hex, e.g. 9105 for (5)) once in.
+    scripts: bool,
+    events: Vec<(String, Vec<u8>)>,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "vimp-bot [--server 127.0.0.1:{DEFAULT_PORT}] [--count 3] [--prefix bot] [--radius 5] [--speed 1.4]\n\
+         \x20        [--center x,y,z] [--model 0x32EDCFD0174003E8] [--wander] [--seconds N] [--names Ana,Mateo] [--showcase]\n\
+         \x20        [--ghost <player name> [--delay 3] [--offset 1.5,0]]   (one bot that repeats that player)
+\n                  [--replay vimp-rec-<name>.csv [--offset 1.5,0]]   (one bot that plays a recording, in a loop)"
+    );
+    std::process::exit(2)
+}
+
+fn cfg() -> Cfg {
+    let mut c = Cfg {
+        server: format!("127.0.0.1:{DEFAULT_PORT}").parse().unwrap(),
+        count: 3,
+        prefix: "bot".into(),
+        radius: 5.0,
+        speed: 1.4,
+        center: None,
+        model: DEFAULT_MODEL,
+        wander: false,
+        seconds: None,
+        ghost: None,
+        delay: 3.0,
+        offset: [1.5, 0.0],
+        replay: None,
+        names: Vec::new(),
+        showcase: false,
+        scripts: false,
+        events: Vec::new(),
+    };
+    let mut a = std::env::args().skip(1);
+    while let Some(k) = a.next() {
+        if k == "--showcase" {
+            c.showcase = true;
+            continue;
+        }
+        if k == "--wander" {
+            c.wander = true;
+            continue;
+        }
+        if k == "--scripts" {
+            c.scripts = true;
+            continue;
+        }
+        let v = a.next().unwrap_or_else(|| usage());
+        match k.as_str() {
+            "--server" => {
+                c.server = v.to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage())
+            }
+            "--count" => c.count = v.parse().unwrap_or_else(|_| usage()),
+            "--prefix" => c.prefix = v,
+            "--names" => c.names = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--radius" => c.radius = v.parse().unwrap_or_else(|_| usage()),
+            "--speed" => c.speed = v.parse().unwrap_or_else(|_| usage()),
+            "--replay" => {
+                c.replay = Some(v);
+                c.count = 1;
+            }
+            "--ghost" => {
+                c.ghost = Some(v);
+                c.count = 1;
+            }
+            "--delay" => c.delay = v.parse().unwrap_or_else(|_| usage()),
+            "--offset" => {
+                let p: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if p.len() != 2 {
+                    usage()
+                }
+                c.offset = [p[0], p[1]];
+            }
+            "--event" => {
+                let (name, hex) = v.rsplit_once(':').unwrap_or((v.as_str(), ""));
+                let bytes: Option<Vec<u8>> =
+                    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+                c.events.push((name.to_string(), bytes.unwrap_or_else(|| usage())));
+                c.scripts = true;
+            }
+            "--seconds" => c.seconds = Some(v.parse().unwrap_or_else(|_| usage())),
+            "--model" => {
+                c.model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage())
+            }
+            "--center" => {
+                let p: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if p.len() != 3 {
+                    usage()
+                }
+                c.center = Some([p[0], p[1], p[2]]);
+            }
+            _ => usage(),
+        }
+    }
+    c
+}
+
+/// Where a bot is `t` seconds into its walk around `c`.
+fn place(c: [f32; 3], radius: f32, speed: f32, phase: f32, t: f32, wander: bool) -> [f32; 3] {
+    let w = speed / radius.max(0.5);
+    let a = phase + w * t;
+    if wander {
+        // Figure eight; stands still 3 s out of every 15.
+        let cycle = t % 15.0;
+        let a = if cycle > 12.0 { phase + w * (t - cycle + 12.0) } else { a };
+        [c[0] + radius * a.sin(), c[1] + radius * a.sin() * a.cos(), c[2]]
+    } else {
+        [c[0] + radius * a.cos(), c[1] + radius * a.sin(), c[2]]
+    }
+}
+
+struct Bot {
+    sock: UdpSocket,
+    cl: Client,
+    phase: f32,
+    prev: Option<[f32; 3]>,
+    model_set: bool,
+    shown: (i16, bool, u64, bool),
+    last_show: u64,
+}
+
+/// The gait flags a client sends (bits 0-1: 1 walk, 2 run, 3 sprint).
+fn gait(vel: [f32; 3]) -> u8 {
+    let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+    if speed < 0.3 { 0 } else if speed < 2.2 { 1 } else if speed < 4.5 { 2 } else { 3 }
+}
+
+fn main() {
+    let mut c = cfg();
+    let recording = c.replay.as_deref().map(|path| {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("cannot read {path}: {e}");
+            std::process::exit(1)
+        });
+        let (rows, model) = rec::parse(&text);
+        if rows.is_empty() {
+            eprintln!("{path}: no rows");
+            std::process::exit(1)
+        }
+        if let Some(m) = model {
+            c.model = m;
+        }
+        println!("replay: {} rows, {:.1} s, model 0x{:016X}", rows.len(), rows.last().unwrap().0 as f32 / 1000.0, c.model);
+        rows
+    });
+    let mut bots: Vec<Bot> = (0..c.count)
+        .map(|i| {
+            let sock = UdpSocket::bind("0.0.0.0:0").expect("socket");
+            sock.set_nonblocking(true).expect("nonblocking");
+            let phase = i as f32 * std::f32::consts::TAU / c.count.max(1) as f32;
+            let name = c.names.get(i).cloned().unwrap_or_else(|| format!("{}{}", c.prefix, i + 1));
+            Bot {
+                sock,
+                cl: Client::new(&name),
+                phase,
+                prev: None,
+                model_set: false,
+                shown: (i16::MIN, false, u64::MAX, false),
+                last_show: 0,
+            }
+        })
+        .collect();
+    let start = Instant::now();
+    let ms = || start.elapsed().as_millis() as u64;
+    let mut center = c.center;
+    let mut walk_start: Option<u64> = None;
+    let mut replay_start: Option<u64> = None;
+    let mut last_flags = 0u8;
+    let mut ghost_net: Option<u16> = None;
+    let period = Duration::from_millis(1000 / SEND_HZ);
+    let mut buf = [0u8; 1500];
+    println!("{} bot(s) -> {}", c.count, c.server);
+    loop {
+        let now = ms();
+        if c.seconds.is_some_and(|s| now / 1000 >= s) {
+            for b in bots.iter_mut() {
+                let _ = b.sock.send_to(&b.cl.bye(), c.server);
+            }
+            println!("done: bye sent");
+            return;
+        }
+        for b in bots.iter_mut() {
+            while let Ok((n, _)) = b.sock.recv_from(&mut buf) {
+                let had = b.cl.id;
+                b.cl.on_datagram(&buf[..n], now);
+                if had.is_none() {
+                    if let Some(id) = b.cl.id {
+                        println!("{}: welcome, id {id}", b.cl.name);
+                    }
+                }
+            }
+            if let Some(r) = &b.cl.refused {
+                eprintln!("{}: refused: {r}", b.cl.name);
+                std::process::exit(1)
+            }
+            b.cl.events.clear();
+            let Some(id) = b.cl.id else {
+                for d in b.cl.tick(now) {
+                    let _ = b.sock.send_to(&d, c.server);
+                }
+                continue;
+            };
+            if !b.model_set {
+                b.cl.set_node(id, NODE_APPEARANCE, appearance(c.model, 0));
+                b.model_set = true;
+                if c.scripts {
+                    b.cl.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+                    for (name, args) in &c.events {
+                        b.cl.send_blob(blob::KIND_EVENT, &blob::event(name, args));
+                    }
+                }
+            }
+            for (kind, body) in std::mem::take(&mut b.cl.blobs) {
+                let hex = |x: &[u8]| x.iter().take(48).map(|v| format!("{v:02x}")).collect::<String>();
+                match kind {
+                    blob::KIND_EVENT => {
+                        if let Some((n, a)) = blob::read_event(&body) {
+                            println!("{}: event {n} {}", b.cl.name, hex(&a));
+                        }
+                    }
+                    blob::KIND_FILE => {
+                        if let Some((r, p, x)) = blob::read_file(&body) {
+                            println!("{}: file {r}/{p} ({} bytes)", b.cl.name, x.len());
+                        }
+                    }
+                    blob::KIND_START => {
+                        if let Some((r, s)) = blob::read_start(&body) {
+                            println!("{}: start {r}: {}", b.cl.name, s.join(", "));
+                        }
+                    }
+                    blob::KIND_STATE => {
+                        if let Some((bag, k, v)) = blob::read_state(&body) {
+                            println!("{}: state {bag}.{k} = {}", b.cl.name, hex(&v));
+                        }
+                    }
+                    blob::KIND_CONVAR => {
+                        if let Some((n, v)) = blob::read_convar(&body) {
+                            println!("{}: convar {n} = {v}", b.cl.name);
+                        }
+                    }
+                    k => println!("{}: blob kind {k}, {} bytes", b.cl.name, body.len()),
+                }
+            }
+            if c.showcase && now - b.last_show >= 250 {
+                b.last_show = now;
+                let k = (b.phase / std::f32::consts::TAU * c.count.max(1) as f32).round() as usize % 3;
+                let t = now / 1000;
+                // 0: health goes down to 20 and back up, then down for good for 4 s; 1: a pistol, aiming half the
+                // time; 2: unhurt.
+                let want: (i16, bool, u64, bool) = match k {
+                    0 => {
+                        let s = (t % 30) as i16;
+                        if s >= 26 {
+                            (0, true, 0, false)
+                        } else {
+                            (164 - (if s < 13 { s } else { 26 - s }) * 11, false, 0, false)
+                        }
+                    }
+                    1 => (120, false, 0x362C_337E, t % 8 >= 4),
+                    _ => (164, false, 0, false),
+                };
+                if want.0 != b.shown.0 || want.1 != b.shown.1 {
+                    b.cl.set_node(id, NODE_HEALTH, health(want.0, want.1));
+                }
+                if want.2 != b.shown.2 || want.3 != b.shown.3 {
+                    b.cl.set_node(id, NODE_WEAPON, weapon(want.2, want.3));
+                }
+                b.shown = want;
+            }
+            let name_of = |cl: &Client, net: u16| {
+                cl.remotes.get(&net).and_then(|r| r.nodes.get(&NODE_IDENTITY)).map(|n| String::from_utf8_lossy(&n.1).into_owned())
+            };
+            if let Some(rows) = &recording {
+                let rs = *replay_start.get_or_insert(now);
+                let len = rows.last().unwrap().0.max(1);
+                // A loop, with a 1 s pause on the last pose.
+                let at = (now - rs) % (len + 1000);
+                let i = rows.partition_point(|(t, _)| *t <= at).saturating_sub(1);
+                let mut q = rows[i].1;
+                q.pos[0] += c.offset[0];
+                q.pos[1] += c.offset[1];
+                if q.flags & F_JUMP != 0 && last_flags & F_JUMP == 0 {
+                    b.cl.event(id, EVENT_JUMP, vec![], now);
+                }
+                last_flags = q.flags;
+                b.cl.send_move(id, q, now);
+            } else if let Some(want) = &c.ghost {
+                if ghost_net.is_none() {
+                    ghost_net = b.cl.remotes.keys().copied().find(|&n| name_of(&b.cl, n).as_deref() == Some(want.as_str()));
+                    if let Some(n) = ghost_net {
+                        println!("ghost of {want} (net {n}), {:.1} s behind", c.delay);
+                    }
+                }
+                let show = b.cl.server_now(now).map(|t| t.wrapping_sub((c.delay * 1000.0) as u32));
+                let p = ghost_net.and_then(|n| b.cl.remotes.get(&n)).zip(show).and_then(|(r, t)| r.timeline.at(t));
+                if let Some(mut q) = p {
+                    q.pos[0] += c.offset[0];
+                    q.pos[1] += c.offset[1];
+                    b.cl.send_move(id, q, now);
+                }
+            } else {
+                if center.is_none() {
+                    // Beside the first player who is not a bot.
+                    let human = b.cl.remotes.iter().find(|(&n, r)| {
+                        !r.timeline.is_empty() && name_of(&b.cl, n).is_some_and(|s| !s.starts_with(&c.prefix) && !c.names.contains(&s))
+                    });
+                    if let Some((&n, r)) = human {
+                        let p = r.timeline.at(r.timeline.last_t().unwrap()).unwrap();
+                        println!("following {} (net {n}): circles around {:.1} {:.1} {:.1}", name_of(&b.cl, n).unwrap(), p.pos[0], p.pos[1], p.pos[2]);
+                        center = Some([p.pos[0] + c.radius + 2.0, p.pos[1], p.pos[2]]);
+                    }
+                }
+                if let Some(ctr) = center {
+                    let ws = *walk_start.get_or_insert(now);
+                    let t = (now - ws) as f32 / 1000.0;
+                    let p = place(ctr, c.radius, c.speed, b.phase, t, c.wander);
+                    let dt = 1.0 / SEND_HZ as f32;
+                    let vel = b.prev.map_or([0.0; 3], |q| [(p[0] - q[0]) / dt, (p[1] - q[1]) / dt, 0.0]);
+                    b.prev = Some(p);
+                    // GTA heading: degrees, 0 = north (+y), counter-clockwise.
+                    let heading = if vel[0].abs() + vel[1].abs() > 0.01 {
+                        (-vel[0]).atan2(vel[1]).to_degrees().rem_euclid(360.0)
+                    } else {
+                        0.0
+                    };
+                    b.cl.send_move(id, Pose { pos: p, heading, vel, flags: gait(vel), rot: [0.0; 2] }, now);
+                }
+            }
+            for d in b.cl.tick(now) {
+                let _ = b.sock.send_to(&d, c.server);
+            }
+        }
+        std::thread::sleep(period);
+    }
+}

@@ -1,0 +1,57 @@
+; VI:MP client settings. Copy to vimp.ini beside vimp.asi (in Larp\mods\).
+[vimp]
+; The vimp-server to join (host:port).
+server=127.0.0.1:7788
+; Your name over your head in the others' games. Default: this PC's name.
+name=
+; The ped the others see you as: auto (your own ped's model, Jason or Lucia included) or a 64-bit key (hex).
+model=auto
+; What to show a player whose model can't be created here (Jason and Lucia can't, for now).
+fallback_model=32EDCFD0174003E8
+; Test bench (hito 2). probe: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
+probe=1
+; mirror=1: a copy of you, mirror_delay_ms behind and mirror_offset (x,y m) aside, driven as a remote player is;
+; every 10 s vimp.log says how far off it is. Works with no server and one game.
+mirror=0
+mirror_delay_ms=1500
+mirror_offset=2,0
+; and the mirror's copy of your vehicle, further aside
+mirror_vehicle_offset=5,0
+; record=1: your pose and flags at 20 Hz into vimp-rec-<name>.csv (vimp-bot --replay plays it back).
+record=0
+; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
+move=lead
+; Name tags over remote players (1/0) and how high above their position.
+tags=1
+tag_height=1.0
+; How far behind real time remote players are shown, to smooth them out.
+delay_ms=120
+; Beyond this distance from where it should be, a remote ped is placed instead of walking.
+teleport_m=8
+
+; debug panel and world marks (pose crosses, a YO tag over you)
+debug=1
+; the key that shows and hides them (larp uses F5 to F10; ViceHook F4)
+debug_key=F11
+
+; Interface (client\ui.h). Name tags show up to tag_range metres away, smaller and fainter further off.
+tag_range=150
+; The player list, top right (1/0), and the key that shows and hides it.
+players_list=1
+players_key=F3
+; Corner notices when a player comes near or leaves and when the connection drops or comes back (1/0).
+notices=1
+; Everything bigger or smaller (0.5 to 3).
+ui_scale=1
+
+; freeroam=1 (`vimp play` sets it unless --story): no police, the server's spawn point, and the game's
+; scripts listed in vimp.log so the story's can be ended. 0: your save as it is.
+freeroam=0
+; freeroam_spawn=x,y,z,heading: start here instead of where the server says
+freeroam_spawn=
+; freeroam_kill=hash,hash: script threads (hex, as vimp.log lists them) to end whenever they run
+freeroam_kill=
+; freeroam_wanted=1 keeps the police; freeroam_peds / freeroam_cars (0..1) thin out people and traffic
+freeroam_wanted=0
+freeroam_peds=
+freeroam_cars=

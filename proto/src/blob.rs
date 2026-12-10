@@ -1,0 +1,213 @@
+//! Blobs: messages larger than one item (script events, resource files), cut into BLOB items
+//! of at most `MAX_DATA` bytes. The reliable lane hands items over in order, so a receiver just
+//! appends pieces until one says there are no more.
+//!
+//! A client that has not sent a blob is never sent one: an older vimp.asi does not know the item,
+//! and an item it cannot read would hold its lane. A client that runs scripts says so with HELLO_SCRIPTS.
+
+use crate::{Item, MAX_DATA};
+
+/// Client to server, first thing: "I run scripts" (body: nothing).
+pub const KIND_HELLO_SCRIPTS: u8 = 1;
+/// A script event, both ways: string name, then the arguments (msgpack, as FiveM packs them).
+pub const KIND_EVENT: u8 = 2;
+/// Server to client: a file of a resource. string resource, string path, then the bytes.
+pub const KIND_FILE: u8 = 3;
+/// Server to client: start a resource whose files were sent: string resource, then its client scripts
+/// in the order they run (strings). KIND_STOP: string resource.
+pub const KIND_START: u8 = 4;
+pub const KIND_STOP: u8 = 5;
+/// Both ways: a state bag key. string bag ("player:3", "global", "entity:12"), string key, msgpack
+/// value (nil: removed). A client may only set keys of its own player bag.
+pub const KIND_STATE: u8 = 6;
+/// Server to client: a replicated convar. string name, string value.
+pub const KIND_CONVAR: u8 = 7;
+
+/// The largest blob a receiver accepts (a resource file, a big event).
+pub const MAX_BLOB: usize = 4 << 20;
+
+/// The items that carry `body` as a blob of `kind`. An empty body is one empty item.
+pub fn split(kind: u8, body: &[u8]) -> Vec<Item> {
+    if body.is_empty() {
+        return vec![Item::Blob { kind, more: false, data: vec![] }];
+    }
+    let n = body.len().div_ceil(MAX_DATA);
+    body.chunks(MAX_DATA)
+        .enumerate()
+        .map(|(i, c)| Item::Blob { kind, more: i + 1 < n, data: c.to_vec() })
+        .collect()
+}
+
+/// Puts the pieces back together (one per direction and peer).
+#[derive(Debug, Default)]
+pub struct Asm {
+    kind: Option<u8>,
+    buf: Vec<u8>,
+    /// Too big: the rest of this blob is dropped.
+    skip: bool,
+}
+
+impl Asm {
+    /// A BLOB item's fields; the whole blob once its last piece is in.
+    pub fn push(&mut self, kind: u8, more: bool, data: &[u8]) -> Option<(u8, Vec<u8>)> {
+        if self.kind != Some(kind) {
+            // A new blob (a piece of another kind cannot belong to the one being built).
+            self.buf.clear();
+            self.skip = false;
+            self.kind = Some(kind);
+        }
+        if !self.skip {
+            if self.buf.len() + data.len() > MAX_BLOB {
+                self.skip = true;
+                self.buf = Vec::new();
+            } else {
+                self.buf.extend_from_slice(data);
+            }
+        }
+        if more {
+            return None;
+        }
+        self.kind = None;
+        let skipped = std::mem::replace(&mut self.skip, false);
+        let body = std::mem::take(&mut self.buf);
+        (!skipped).then_some((kind, body))
+    }
+}
+
+/// Strings inside a blob body: u16 length and UTF-8 (names can be longer than a protocol string).
+pub fn put_str(out: &mut Vec<u8>, s: &str) {
+    let b = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+/// Reads a string written by `put_str` off the front of `b`.
+pub fn take_str<'a>(b: &mut &'a [u8]) -> Option<&'a str> {
+    if b.len() < 2 {
+        return None;
+    }
+    let n = u16::from_le_bytes([b[0], b[1]]) as usize;
+    if b.len() < 2 + n {
+        return None;
+    }
+    let s = std::str::from_utf8(&b[2..2 + n]).ok()?;
+    *b = &b[2 + n..];
+    Some(s)
+}
+
+/// A script event's body: its name and its packed arguments.
+pub fn event(name: &str, args: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(2 + name.len() + args.len());
+    put_str(&mut v, name);
+    v.extend_from_slice(args);
+    v
+}
+
+pub fn read_event(mut b: &[u8]) -> Option<(String, Vec<u8>)> {
+    let name = take_str(&mut b)?.to_string();
+    Some((name, b.to_vec()))
+}
+
+/// A resource file's body.
+pub fn file(resource: &str, path: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + resource.len() + path.len() + bytes.len());
+    put_str(&mut v, resource);
+    put_str(&mut v, path);
+    v.extend_from_slice(bytes);
+    v
+}
+
+pub fn state(bag: &str, key: &str, value: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    put_str(&mut v, bag);
+    put_str(&mut v, key);
+    v.extend_from_slice(value);
+    v
+}
+
+pub fn read_state(b: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    read_file(b)
+}
+
+pub fn convar(name: &str, value: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    put_str(&mut v, name);
+    put_str(&mut v, value);
+    v
+}
+
+pub fn read_convar(mut b: &[u8]) -> Option<(String, String)> {
+    Some((take_str(&mut b)?.to_string(), take_str(&mut b)?.to_string()))
+}
+
+pub fn start(resource: &str, scripts: &[String]) -> Vec<u8> {
+    let mut v = Vec::new();
+    put_str(&mut v, resource);
+    for s in scripts {
+        put_str(&mut v, s);
+    }
+    v
+}
+
+pub fn read_start(mut b: &[u8]) -> Option<(String, Vec<String>)> {
+    let r = take_str(&mut b)?.to_string();
+    let mut s = Vec::new();
+    while !b.is_empty() {
+        s.push(take_str(&mut b)?.to_string());
+    }
+    Some((r, s))
+}
+
+pub fn read_file(mut b: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    let r = take_str(&mut b)?.to_string();
+    let p = take_str(&mut b)?.to_string();
+    Some((r, p, b.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(a: &mut Asm, items: Vec<Item>) -> Vec<(u8, Vec<u8>)> {
+        items
+            .into_iter()
+            .filter_map(|it| match it {
+                Item::Blob { kind, more, data } => a.push(kind, more, &data),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blobs_of_every_size_come_back_whole() {
+        let mut a = Asm::default();
+        for n in [0, 1, MAX_DATA - 1, MAX_DATA, MAX_DATA + 1, 5 * MAX_DATA, 12_345] {
+            let body: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+            let items = split(KIND_FILE, &body);
+            assert_eq!(items.len(), n.div_ceil(MAX_DATA).max(1));
+            assert_eq!(feed(&mut a, items), vec![(KIND_FILE, body)]);
+        }
+    }
+
+    #[test]
+    fn back_to_back_blobs_stay_apart() {
+        let mut a = Asm::default();
+        let mut items = split(KIND_EVENT, &event("pma-voice:setTalkingMode", &[0x91, 0x02]));
+        items.extend(split(KIND_FILE, &file("pma-voice", "client/main.lua", &[b'x'; 500])));
+        items.extend(split(KIND_START, &start("pma-voice", &["shared.lua".into(), "client/main.lua".into()])));
+        let got = feed(&mut a, items);
+        assert_eq!(got.len(), 3);
+        assert_eq!(read_event(&got[0].1), Some(("pma-voice:setTalkingMode".into(), vec![0x91, 0x02])));
+        let (r, p, b) = read_file(&got[1].1).unwrap();
+        assert_eq!((r.as_str(), p.as_str(), b.len()), ("pma-voice", "client/main.lua", 500));
+        assert_eq!(read_start(&got[2].1), Some(("pma-voice".into(), vec!["shared.lua".into(), "client/main.lua".into()])));
+    }
+
+    #[test]
+    fn too_big_is_dropped_and_the_next_one_still_arrives() {
+        let mut a = Asm::default();
+        let mut items = split(KIND_FILE, &vec![0u8; MAX_BLOB + 1]);
+        items.extend(split(KIND_FILE, b"ok"));
+        assert_eq!(feed(&mut a, items), vec![(KIND_FILE, b"ok".to_vec())]);
+    }
+}

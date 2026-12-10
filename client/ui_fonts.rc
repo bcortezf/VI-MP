@@ -1,0 +1,5 @@
+// The interface's fonts (SIL OFL 1.1, assets/fonts/LICENCIAS.md), read by ui_kit.h in this order.
+101 RCDATA "../assets/fonts/BarlowCondensed-SemiBold.ttf"
+102 RCDATA "../assets/fonts/BarlowCondensed-Bold.ttf"
+103 RCDATA "../assets/fonts/BarlowCondensed-ExtraBold.ttf"
+104 RCDATA "../assets/fonts/BarlowCondensed-BlackItalic.ttf"

@@ -1,0 +1,432 @@
+# VI:MP: FiveM compatibility specification
+
+Version 1, 2026-12-10.
+
+The goal of VI:MP is that a resource written for FiveM can be copied into `resources\` and work: the same client
+and server functions, the same events, exports, state bags, convars and permissions. This document says, area by
+area, what exists today, what can be done, what cannot and why, and what still needs research. The numbers come
+from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` generates.
+
+## Summary
+
+| Area | Today | Verdict |
+|---|---|---|
+| Lua (server and client) | Runs pma-voice unchanged | Fully possible. FiveM's own syntax (`+=`, `?.`) and native vectors are missing |
+| JavaScript | None | Possible, expensive. It blocks the most resources (oxmysql, txAdmin) |
+| C# | None | Possible in theory. Not for now |
+| Events | The basics | Fully possible. Missing: `playerConnecting` with deferrals, resource and game events |
+| Exports | Done between Lua resources | Fully possible, including the `__cfx_export_` scheme bridges use |
+| Game natives | 1501 by name | Partial forever: GTA VI shares only 26 % of GTA V's names |
+| FiveM's own functions | 122 of 388 | Those that do not depend on the game are possible. Entity ones depend on sync |
+| State bags | Player, global, entity | Fully possible |
+| Resources | `fxmanifest`, `server.cfg` | Possible. Missing: manifest as real Lua, hot start and stop, cached download |
+| NUI | Empty functions | Possible with an embedded browser. One has to be chosen |
+| Voice | Functions that only keep state | Possible with our own voice. It will not be real Mumble |
+| Entities and OneSync | Players synced by hand | Partial. There is no game netcode: each thing is synced separately |
+| ACE permissions | Done | Complete |
+| txAdmin | None | Not for now. It needs JavaScript, NUI and FXServer's process interface |
+| Cfx.re services | Do not apply | Not possible: licences, server list, `license:`/`steam:` identifiers, Tebex |
+
+## 0. What shapes everything
+
+**The game is not GTA V.** GTA VI has 6829 known natives, and only 2053 have a name (1501 reviewed, 552 unreviewed
+guide names). FiveM names 3629 GTA V natives and only 978 exist in GTA VI under the same name. A resource that
+calls a native the game does not have cannot work, unless VI:MP emulates it with others.
+
+**Handles are different.** In GTA V an entity is an integer. In GTA VI it is a 128-bit GUID. `vimp.asi` already
+translates them to integers for scripts.
+
+**GTA VI here is a single-player game.** There is no online session and no netcode we can use. FiveM leans on GTA
+Online's code to sync entities. VI:MP syncs on its own, through natives (see `SYNC-V2.md`). Everything FiveM gets
+for free from the networked game has to be done by hand.
+
+**FiveM's licence.** The repository has two licences. `code/components/citizen-*`, `code/client/shared`,
+`citicore`, `vfs-core` and `code/tools` are LGPL 2. Everything else, including `data/` (the `scheduler.lua` and the
+native loaders) and `ext/`, is under Rockstar's platform agreement, which does not allow reuse. The rule for VI:MP:
+names, signatures and behaviour are used as an API reference, and everything is written from scratch. No file is
+copied.
+
+## 1. Scripting
+
+### Lua
+
+**Exists.** Lua 5.4 on the server (mlua) and in `vimp.asi`, one state per resource, with the same prelude
+(`server/src/prelude.lua`). Threads (`CreateThread`, `Wait`, `SetTimeout`), basic promises, `Citizen.Await`,
+`Citizen.InvokeNative` with its result markers, `msgpack`, `json`, vectors as tables, `` `hash` `` literals and
+`debug`.
+
+**Possible and clear.**
+
+- `Citizen.CreateThreadNow` with a name, full `promise` (chained `next`, `promise.all`), `Citizen.Trace` without
+  the extra newline, `os.time`/`os.clock`/`os.date` and nothing else from `os` or `io` (as in FiveM).
+- `source` as in FiveM: a number in network events, an empty string in local ones.
+- Errors shaped `SCRIPT ERROR: ...` with a traceback, which is what people look for in the console.
+
+**Possible, needs research.** FiveM does not use standard Lua but CfxLua, a variant with extra syntax: compound
+operators (`+=`, `-=`, `..=`), safe navigation (`a?.b`), unpacking with `in`, and vectors and quaternions as native
+types (`type(v) == 'vector3'`, `#v`, `v.xy`). Modern resources with `lua54 'yes'` (ox_lib, ox_inventory) use that
+syntax and do not compile in VI:MP today. Two paths:
+
+1. Build VI:MP against CfxLua (`citizenfx/lua`, branch `luaglm-dev-cfx`, MIT like Lua). Exact compatibility. It
+   needs checking whether mlua accepts an external Lua and what it costs in `vimp.asi`.
+2. Keep standard Lua and rewrite the syntax before compiling, as is already done for hash literals. Cheap for `+=`,
+   fragile for `?.`, and vectors would stay tables.
+
+Path 1 is the recommended one.
+
+### JavaScript
+
+**Does not exist.** `.js` scripts are skipped with a warning.
+
+**Possible, expensive.** FiveM uses V8 with Node on the server and V8 without Node on the client. The server JS
+resources that matter (oxmysql, Discord bridges, txAdmin) use Node modules, so a JS engine without Node is not
+enough. Options:
+
+1. One Node process per server (Node installed separately), holding the JS resources, with a bridge to the VI:MP
+   server. FiveM's functions are synchronous, so the bridge has to block. This unlocks the most resources.
+2. Embed V8 (`rusty_v8`/`deno_core`). Good for simple JS and for the client. It does not give Node.
+3. Skip JS and cover what matters natively: an internal resource that **provides** `oxmysql` with its same exports
+   (`query`, `single`, `scalar`, `insert`, `update`, `prepare`, `transaction`), written in Rust. ESX, QBCore and ox
+   depend on it, and it is the first thing a real server needs.
+
+The recommendation is to start with option 3, which is bounded, and decide on option 1 later.
+
+### C#
+
+**Does not exist. Not for now.** FiveM loads Mono inside the game and the server. Mono or .NET can be embedded, but
+it is a lot of work and most resources today are Lua.
+
+## 2. Events
+
+**Exists.** `AddEventHandler`, `RemoveEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerClientEvent` (to
+one, or to all with -1), `TriggerServerEvent`, network event protection, `source`, `GetInvokingResource`,
+`CancelEvent`, `WasEventCanceled`, and the events `playerJoining`, `playerDropped`, `onResourceStart` and
+`onServerResourceStart`.
+
+**Possible and clear.**
+
+| Missing | Note |
+|---|---|
+| `playerConnecting(name, setKickReason, deferrals)` | With `deferrals.defer/update/done/presentCard/handover`. This is where servers do whitelists and bans. It needs a connection step before entering the game. `presentCard` (adaptive cards) depends on the launcher UI |
+| `onResourceStop`, `onResourceStarting`, `onClientResourceStart`, `onClientResourceStop`, `onResourceListRefresh` | They come with hot start and stop |
+| Latent events (`TriggerLatentClientEvent`) | An alias today. Splitting and rate limiting are missing |
+| Size and rate limits for network events | Server protection |
+| `playerEnteredScope`, `playerLeftScope` | The server already filters by distance (300 m): it only has to emit the event |
+| `rconCommand`, `__cfx_internal:commandFallback` | The second is what the `chat` resource uses for unknown commands |
+
+**Depends on sync.** `entityCreating`, `entityCreated`, `entityRemoved`, `onPlayerBucketChange` and
+`onEntityBucketChange` need the server's entity registry (section 9).
+
+**Needs research.** `gameEventTriggered` and the `CEventNetwork...` events (damage, death, entering a vehicle) come
+from GTA V's network event system. In GTA VI the equivalent has to be found, or emulated by comparing state every
+frame. The `baseevents` resource (`baseevents:onPlayerDied`, `enteredVehicle`) is pure Lua over natives and will
+work as soon as those natives exist.
+
+## 3. Exports
+
+**Exists.** `exports('name', fn)`, `exports.resource:name(...)`, `exports['resource']:name(...)`, functions as
+arguments between resources, and exports that wait (`Wait` inside).
+
+- FiveM implements exports as events: asking for `exports.a:b` triggers `__cfx_export_a_b` with a function that
+  receives the export. "Bridge" resources (the ones that pose as `es_extended` or `qb-core`) listen to that event
+  directly to offer exports under another resource's name. VI:MP does the same: `exports()` also registers that
+  event, and an export that is not found is looked up through it.
+- Exports declared in the manifest (`export 'fn'`, `server_export 'fn'`): the global function with that name is
+  exported.
+
+**Possible and clear.**
+
+- `provide`: a resource that says `provide 'mysql-async'` answers `exports['mysql-async']`.
+- Forgetting a resource's exports when it stops. It comes with hot stop.
+
+**Depends on something else.** Exports between Lua and JS or C#.
+
+## 4. Natives
+
+### The game's
+
+**Exists.** `vimp.asi` exposes, under their FiveM names, the 1501 GTA VI natives with a reviewed name
+(`GET_ENTITY_COORDS` as `GetEntityCoords`), with types, vectors and handle translation. `Citizen.InvokeNative`
+accepts the GTA VI identifier.
+
+**The real state.** Of 273 natives heavily used by resources, 169 exist (158 under the same name and 11 provided by
+VI:MP) and 104 do not exist under that name. The full list is in FIVEM-NATIVES.md. By group:
+
+| Group | Same name in VI | Reading |
+|---|---|---|
+| ENTITY 73 %, CLOCK 86 %, FIRE 80 %, DECORATOR 83 % | High | They work almost directly |
+| TASK/BRAIN 53 %, STREAMING 44 %, PED 40 %, CAM 36 %, VEHICLE 33 %, WEAPON 33 % | Medium | The basics are there. Many are missing |
+| PLAYER 23 %, GRAPHICS 17 %, AUDIO 17 %, MISC 17 % | Low | They have to be emulated |
+| HUD 4 %, NETWORK 5 % | Almost nothing | GTA VI's interface and network are different |
+| STATS, NETWORKCASH, NETSHOP, SOCIALCLUB, MOBILE, APP, DATAFILE, CUTSCENE | 0 % | They belong to GTA Online. They do not exist |
+
+**Possible and clear: emulate with other natives or with VI:MP's own data.**
+
+- Network: `NetworkGetNetworkIdFromEntity`, `NetworkGetEntityFromNetworkId`, `NetworkDoesNetworkIdExist`,
+  `NetworkHasControlOfEntity`, `NetworkGetEntityOwner`, `NetworkIsSessionStarted`. They come from VI:MP's entity
+  registry, not from the game.
+- Maths: `GetDistanceBetweenCoords`, and `GetEntityVelocity` if there is another way to read it.
+- The "disabled" variants of the controls (`IsDisabledControlPressed`): the game has the normal ones.
+- Creation: GTA VI creates asynchronously (`VI_CREATE_PED_ASYNC`, `VI_CREATE_VEHICLE_ASYNC`,
+  `VI_CREATE_OBJECT_ASYNC`). `CreatePed`, `CreateVehicle` and `CreateObject` can be offered with FiveM's signature
+  by waiting inside the script's thread. The arguments of the vehicle one are not decoded yet.
+
+**Needs research, one by one.**
+
+- On-screen text and drawing (`DrawText`, `SetTextFont`, `BeginTextCommand...`, `DrawMarker`, `DrawLine`): GTA VI
+  does not have GTA V's. There are `DRAW_RECT_RT` and `DRAW_SPRITE` (DRAW group). The realistic route is for VI:MP
+  to draw with its own overlay and offer these functions on top. 3D markers need projecting to the screen.
+- Blips: GTA VI has `BLIP_ADD_FOR_COORDS`, `BLIP_ADD_FOR_ENTITY`, `BLIP_ADD_FOR_RADIUS`, `SET_BLIP_SPRITE`,
+  `SET_BLIP_SCALE`. `AddBlipForCoord` and friends can be offered on top. Icon and colour numbers will not be GTA
+  V's.
+- Clothing: there is no `SetPedComponentVariation`. There are `_GET_PERSCHAR_OUTFIT` and `_SET_PERSCHAR_OUTFIT` and
+  an inventory system (ITEMDATABASE, INVENTORY). FiveM clothing resources will not work as they are: the component
+  numbers belong to GTA Online's models.
+- Weapons (`GiveWeaponToPed`, ammo), animations (`TaskPlayAnim`: VI has `PLAY_ENTITY_SCRIPTED_ANIM`), vehicle mods,
+  plates, fuel, weather, sounds, screen fades (`DoScreenFadeOut`), notifications and on-screen help.
+- The 552 natives with a guide name (they start with `_`) are not exposed to scripts. They can be, with an
+  "unreviewed" warning.
+
+**Not possible.**
+
+- Calling natives by their GTA V identifier (`Citizen.InvokeNative(0x...)` with GTA V numbers): those numbers do
+  not exist in GTA VI. The identifier can be translated to a name for the 978 that match, with a table. The rest
+  fail.
+- All of GTA Online: money, stats, shop, Social Club, phone.
+- GTA V data: names of GTA V models, animations, weapons, zones, icons and controls. A resource that asks for the
+  model `adder` or the animation `missheist...` will not find them even if the native exists. This is not fixed in
+  VI:MP: it is fixed in the resource.
+
+### FiveM's own
+
+There are 388 that do not depend on GTA V, and VI:MP has 122. The missing ones fall into these groups:
+
+| Group | Verdict |
+|---|---|
+| ACE, resource metadata, raw state bags, convars with change listeners, registered commands | Done |
+| Players (`GetPlayerIdentifierByType`, `GetPlayerToken`, `DoesPlayerExist`, `GetPlayerPing`, `SetPlayerName`, `TempBanPlayer`, `GetPlayerTimeOnline`) | Possible and clear |
+| Resources (`StartResource`, `StopResource`, `SaveResourceFile`, `ScheduleResourceTick`) | Possible and clear |
+| HTTP (`PerformHttpRequest`, `SetHttpHandler`) | Possible. It needs an HTTP library |
+| Entities on the server (about 110: `GetEntityHealth`, `GetVehiclePedIsIn`, `GetAllVehicles`...) | Depends on what VI:MP syncs. Each fact the server knows gives a function |
+| Buckets and culling (`SetPlayerRoutingBucket`, `SetEntityRoutingBucket`, `SetPlayerCullingRadius`) | Possible and clear: it is filtering on the server |
+| Colshapes | Possible: pure geometry on the server |
+| Raw keys (`IsRawKeyDown`...), `GetCurrentServerEndpoint`, `IsNuiFocused` | Possible and clear in `vimp.asi` |
+| NUI and DUI | Section 7 |
+| Mumble | Section 8 |
+| Timecycles, runtime textures, fonts, handling, doors (the `gta5` ones) | Research. They touch game memory |
+| Commerce (`DoesPlayerOwnSku`...), Discord, `GetPlayerGuid` | Do not apply. They can stay as functions that answer "no" |
+
+## 5. State bags
+
+**Exists.** `Player(id).state`, `LocalPlayer.state`, `Entity(id).state`, `GlobalState`, `:set(k, v, replicated)`,
+`AddStateBagChangeHandler`, replication to clients, and the client can write its own player bag.
+
+- As in FiveM, `LocalPlayer.state.x = v` on the client is **not** replicated: only `:set(k, v, true)` reaches the
+  server.
+- `GetStateBagValue`, `SetStateBagValue`, `StateBagHasKey`, `GetStateBagKeys`, `EnsureEntityStateBag`.
+- `Player()` and `Entity()` accept an already created object, as in FiveM.
+
+**Possible and clear.**
+
+- The client can only write bags of entities it controls. Today, only its own player bag.
+- Read-only `GlobalState` on the client.
+- Entity bags by network identifier (`entity:<netId>`) and local ones (`localEntity:<handle>`).
+- Sending entity bags only to those who have the entity in range.
+- Rate and size limits.
+- Deleting the bag when the entity goes away.
+
+## 6. Resources
+
+**Exists.** `fxmanifest.lua` and `__resource.lua`, globs, `dependency`, `server.cfg` with `ensure`, `start`,
+`stop`, `exec`, `set`, `setr`, `sets`, `[category]` folders, sending client scripts, `LoadResourceFile`,
+`GetResourceState`, `GetResourcePath`, `GetResourceMetadata`, `GetNumResourceMetadata`.
+
+**Possible and clear.**
+
+| Missing | Note |
+|---|---|
+| Manifest executed as Lua | It is read as text today. FiveM runs it, so a manifest with `if`, loops or variables is not understood. The fix is to run it in an isolated Lua where any global name is a directive |
+| `restart`, `refresh`, `StartResource`, `StopResource`, `onResourceStop` | Hot stop: close the Lua state, remove commands, events and exports, tell the clients |
+| `provide` | A resource alias |
+| `dependency` constraints (`/server:5000`, `/onesync`, `/gameBuild:...`) | Accept them and answer yes where it makes sense |
+| `server_only`, `lua54`, `game`, `fx_version`, `this_is_a_map` | Accept without complaining. `game 'gta5'` must not prevent loading |
+| `@resource/file.lua` in `shared_script` | This is how ox_lib is loaded. It is dropped on the client side today: it has to be sent |
+| Cached, verified download | Pending |
+| `SaveResourceFile` | Only inside the resource's folder |
+| Server KVP (`SetResourceKvp` on the server) | Client only today |
+
+**Needs research.**
+
+- `data_file` and the `stream/` folder: in FiveM they load models, maps, `handling.meta` and `vehicles.meta`. In
+  GTA VI the formats are different and there are no tools. Added cars and maps stay out until that base exists.
+- `loadscreen`: depends on NUI.
+- FiveM's system resources (`sessionmanager`, `spawnmanager`, `mapmanager`, `chat`, `hardcap`, `baseevents`) come
+  from `cfx-server-data`. Their licence has to be checked. Several resources require them as a dependency
+  (`spawnmanager` above all), so VI:MP needs its own versions.
+
+**Open decision.** `GetGameName()` answers `fivem` and the `gamename` convar answers `gta5` in FiveM. Many
+resources check it. The proposal is to answer the same as FiveM by default and add our own function, `IsVimp()`,
+for those who want to tell the difference.
+
+## 7. NUI
+
+**Exists.** Nothing real. `SendNUIMessage`, `SetNuiFocus` and `RegisterNUICallback` do nothing, except calling once
+the callbacks that look like "ready".
+
+**How it is in FiveM.** A Chromium (CEF) inside the game draws the pages of every resource over the picture.
+`ui_page` declares the page, `SendNUIMessage` sends it a message, the page answers with
+`fetch('https://resource/callback')`, and `SetNuiFocus` gives it the mouse and keyboard. DUI draws a page onto a
+texture in the world.
+
+**Possible. One has to be chosen.**
+
+1. **WebView2** (the Edge browser, already installed on Windows 11) in a transparent window over the game. The
+   fastest to build, and it does not add 200 MB. It does not work in exclusive fullscreen and cannot draw inside
+   the world.
+2. **Off-screen CEF** in a separate process, with the image composited by the `vimp.asi` overlay. The same as
+   FiveM: it always works and allows DUI. About 200 MB and considerably more work.
+
+The recommendation is option 1, to have HUDs, menus and inventories soon, with the internal interface designed so
+it can switch to option 2. Either way these have to be provided: `nui://resource/file` and
+`https://cfx-nui-resource/`, `GetParentResourceName()` in the page, callbacks through `fetch`, `SetNuiFocus`,
+`SetNuiFocusKeepInput`, `IsNuiFocused` and `SendLoadingScreenMessage`.
+
+**Not for now.** DUI and runtime textures.
+
+## 8. Voice
+
+**Exists.** The `Mumble*` functions keep what the script asks for (channel, targets, proximity) but there is no
+audio. The pma-voice client and server run without errors on top of that.
+
+**How it is in FiveM.** A Mumble client and server inside FiveM, the Opus codec, 3D audio through the game's sound
+engine, and effects through "submixes" (radio, phone).
+
+**Possible.** Our own voice with Opus over UDP behind the same functions is the right plan: resources only see the
+functions, not the protocol. What it has to honour for pma-voice, saltychat or mumble-voip to work:
+
+- Channels (`MumbleSetVoiceChannel`, `MumbleGetVoiceChannelFromServerId`, `MumbleDoesChannelExist`,
+  `MumbleCreateChannel` on the server) and listens (`MumbleAddVoiceChannelListen`).
+- Whisper targets (`MumbleSetVoiceTarget` 1 to 30, with players and channels).
+- Proximity by distance (`MumbleSetTalkerProximity`, `MumbleSetAudioInputDistance`,
+  `MumbleSetAudioOutputDistance`) and per-player volume.
+- `MumbleIsPlayerTalking`, `NetworkIsPlayerTalking`, `MumbleIsConnected`, `MumbleSetActive`.
+- Muting from the server (`MumbleSetPlayerMuted`).
+- The `mumbleConnected` and `mumbleDisconnected` events.
+- The convars `voice_useNativeAudio`, `voice_use3dAudio`, `voice_useSendingRangeOnly`.
+
+**Needs research.** Submixes (`CreateAudioSubmix`, `SetAudioSubmixEffectRadioFx`): they are audio filters that have
+to be written. Our own 3D audio, outside the game's engine.
+
+**Not possible.** Connecting to an external Mumble server (`voice_externalAddress`), unless the real Mumble
+protocol is implemented.
+
+## 9. Entities and OneSync
+
+**How it is in FiveM.** The game serialises each networked entity into nodes. With OneSync the server reads them,
+knows where each entity is and whose it is, decides who sees what (a 424 m radius and "routing buckets"), and can
+create and delete entities. All traffic and pedestrians are synced too, because they are the game's network
+entities.
+
+**Exists in VI:MP.** Players with position, gait, weapon, aiming and jumping, with a network identifier given by
+the server and a distance filter. Cars are in progress.
+
+**Possible and clear.**
+
+- An entity registry on the server (players, cars, and whatever scripts create), each with a network identifier,
+  owner, model, position and bucket. From it come: `entity:<id>` for state bags, the `Network*` identifier and
+  owner functions, `GetAllPeds`, `GetAllVehicles`, `GetEntityCoords`/`Heading`/`Model`/`Type` on the server,
+  `DoesEntityExist`, `DeleteEntity`, and the `entityCreated` and `entityRemoved` events.
+- Routing buckets: separate worlds on the same server. One number per player and per entity, and one more filter
+  where distance is filtered today.
+- Creating entities from the server (server-side `CreateVehicle`, `CreatePed`, `CreateObject`): the server asks a
+  nearby client to create it and registers it.
+- Ownership change (`NetworkRequestControlOfEntity`).
+
+**Partial forever, unless the game's netcode turns up.**
+
+- Every synced fact is manual work: health, damage, ragdoll, animations, doors, lights, wheels, mods. FiveM
+  receives it ready-made. VI:MP will have a subset that grows.
+- **Traffic and pedestrians.** Each player has their own single-player world with its own population. They will
+  not see the same cars or pedestrians. Options: turn the population off (an empty world except for players), or
+  have one "host" player per area share theirs. The second is a large project.
+- Entity lockdown mode and server population control depend on the above.
+
+**Needs research.** The GTA VI executable ships without class names, but GTAVI-Classes publishes `netObject`,
+`CNetGamePlayer`, `CNetworkPlayerMgr` and a pool of "synced entity wrappers" with their addresses. A short probe is
+worth it, to see whether the game's netcode is alive. If it were, the ceiling of all this changes.
+
+## 10. ACE permissions
+
+**Done** (`server/src/ace.rs`), with the same rules as FiveM:
+
+- `add_ace <principal> <object> allow|deny`, `remove_ace`, `add_principal <child> <parent>`, `remove_principal`,
+  `test_ace`, `list_aces`, `list_principals`, in `server.cfg` and in the console.
+- A permission on `a.b` covers `a.b.c`. A deny always wins. Everyone inherits from `builtin.everyone`.
+- A player is `player.<id>` and `identifier.<each identifier>`. The console is `system.console` and can do
+  everything under `command`. A resource is `resource.<name>`.
+- `RegisterCommand(name, fn, restricted)`: if not restricted, `builtin.everyone` receives `command.<name>`. If it
+  is, the player needs that permission.
+- `IsPlayerAceAllowed`, `IsPrincipalAceAllowed`, `IsAceAllowed`, and `ExecuteCommand` from a resource runs as
+  `resource.<name>`.
+
+**Missing.** Real identifiers. Today a player is `vimp:<name>`, which anyone can type, so an
+`add_principal identifier.vimp:Alex group.admin` protects nothing. See section 12.
+
+## 11. txAdmin
+
+**Does not exist. Not for now.**
+
+txAdmin is two things: a Node program that launches and watches FXServer (reads its console, sends it commands,
+queries `/info.json` and `/players.json`), and the `monitor` resource, with Lua and JS scripts and an in-game NUI
+menu. To run it unchanged, VI:MP would have to imitate FXServer's command line, console and HTTP ports, and have
+JavaScript, NUI, ACE and `playerConnecting`. It is the sum of nearly this whole document.
+
+**Proposed path.** First, a small administration of our own on what already exists: console commands (`status`,
+`clientkick`, `say`), RCON, and `/info.json`, `/players.json` and `/dynamic.json` in FiveM's format, which also
+serve server lists and bots. Real txAdmin is evaluated once JavaScript and NUI exist.
+
+## 12. What does not apply: Cfx.re services
+
+- **Identifiers.** `license:`, `license2:`, `steam:`, `discord:`, `fivem:`, `xbl:` and `live:` are certified by the
+  Cfx.re platform. VI:MP does not have them. ESX and QBCore store everything by `license:`. **Open decision:** the
+  proposal is that the launcher generates a key per install and the server gives `license:<hash of the key>`. It
+  does not stop someone from making another identity, but it is stable and makes the frameworks work. A verified
+  identity (Discord or an account of our own) would be a separate service.
+- The server licence key, the public server list, `cfx.re/join`, Tebex and the commerce functions.
+- Game builds (`sv_enforceGameBuild`) and GTA V's DLCs.
+
+## What is implemented
+
+- `server/src/ace.rs`: full ACE, with its commands and functions. `add_ace` and `add_principal` lines in
+  `server.cfg` are honoured.
+- `server/src/prelude_compat.lua`: a second layer of the prelude, loaded on the server and in `vimp.asi`. It brings
+  `CancelEvent`/`WasEventCanceled`, exports through the `__cfx_export_` event, manifest exports, resource metadata,
+  raw state bags, `AddConvarChangeListener`, `GetRegisteredCommands`, `ClearTimeout`, identifiers by type, and the
+  FiveM functions that do not apply (commerce, tokens) answering their neutral value.
+- `tools/compat_report.py` and `docs/FIVEM-NATIVES.md`: the coverage count.
+- `server/src/http.rs`: `/info.json`, `/players.json` and `/dynamic.json` in FXServer's format, on the TCP port
+  with the same number as the game's UDP port. It only publishes variables set with `sets`; those from `set` are
+  left out, because they may hold secrets. It does not reveal player addresses.
+
+Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and the pma-voice client in
+`scripts_test` with 0 script errors.
+
+## Proposed order
+
+1. Manifest as real Lua, hot stop of resources, `@resource/file`.
+2. `playerConnecting` with deferrals, and the `license:` identifier.
+3. The server's entity registry, network identifiers and routing buckets.
+4. CfxLua (syntax and native vectors), for ox_lib.
+5. Native `oxmysql` and `PerformHttpRequest`.
+6. NUI with WebView2.
+7. Emulated natives in batches: entity creation, blips, text and markers, controls.
+8. JavaScript with Node. Then, txAdmin.
+
+## Open decisions
+
+1. NUI: start with WebView2 (fast, light) or go straight to CEF (same as FiveM, heavy).
+2. Identity: a per-install key as `license:`, or wait for a verified account.
+3. Population: a world without traffic or pedestrians, or invest in sharing them.
+4. JavaScript: only a native `oxmysql` for now, or full Node.
+5. `GetGameName()`: answer `fivem` as proposed, or a name of our own.
+6. Lua: build against CfxLua, or stay on standard Lua.

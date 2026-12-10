@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>VI:MP brand</title>
+<link rel="stylesheet" href="vimp.css">
+<style>
+body { width: 1600px; height: 1000px; overflow: hidden; display: grid; grid-template-columns: 860px 1fr; }
+.left { position: relative; padding: 56px 64px; display: flex; flex-direction: column; justify-content: space-between;
+  background: var(--night-1); }
+.left .main { font-size: 250px; margin-top: 40px; }
+.signature { font-family: var(--script); color: var(--flamingo); font-size: 64px; transform: rotate(-5deg); margin: -34px 0 0 250px;
+  text-shadow: 0 0 22px rgba(255,79,139,.45); }
+.label { color: var(--mist); font-size: 13px; }
+.variants { display: grid; grid-template-columns: 1.5fr 1fr 1fr 0.62fr; gap: 14px; height: 150px; }
+.variants > div { display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; }
+.v-photo { background: var(--night-3); }
+.v-photo::before { content: ""; position: absolute; inset: 0; background: rgba(11,9,20,.38); }
+.v-photo .vimp { position: relative; font-size: 86px; }
+.v-light { background: var(--sand); } .v-light .vimp { color: var(--night-0); font-size: 72px; }
+.v-mono { background: var(--flamingo); } .v-mono .vimp { color: var(--night-0); font-size: 72px; }
+.v-icon { background: var(--night-0); border: 1px solid var(--line); flex-direction: column; }
+.v-icon .vimp { font-size: 74px; }
+.v-icon .stripe { position: absolute; left: 0; right: -10px; bottom: 0; height: 7px; }
+
+.right { padding: 56px 56px 48px; display: flex; flex-direction: column; gap: 34px; }
+h2 { font-family: var(--display); font-weight: 700; font-size: 15px; letter-spacing: .16em; text-transform: uppercase; color: var(--mist); }
+.palette { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+.palette div { height: 92px; padding: 10px 12px; display: flex; flex-direction: column; justify-content: flex-end; font-size: 13px; }
+.palette b { font-family: var(--display); font-weight: 700; font-size: 19px; letter-spacing: .03em; }
+.palette .dark { color: var(--sand); border: 1px solid var(--line); } .palette .light { color: var(--night-0); }
+.palette .small { height: 58px; }
+.types { display: grid; gap: 18px; margin-top: 12px; }
+.types small { color: var(--mist); font-size: 13px; display: block; margin-top: 4px; }
+.t1 { font-family: var(--display); font-weight: 900; font-style: italic; font-size: 62px; line-height: .95; text-transform: uppercase; }
+.t2 { font-family: var(--display); font-weight: 700; font-size: 30px; letter-spacing: .06em; text-transform: uppercase; }
+.t3 { font-family: var(--body); font-size: 18px; line-height: 1.45; max-width: 560px; }
+.t4 { font-family: var(--script); font-size: 44px; color: var(--aqua); line-height: 1; }
+.stripe.big { height: 10px; width: 420px; }
+</style></head>
+<body>
+<section class="left">
+  <div class="label caps">Identity · v1 · December 2026</div>
+  <div>
+    <div class="vimp main"><span class="vi sun">VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div>
+    <div class="signature">multiplayer</div>
+  </div>
+  <div>
+    <div class="stripe big" style="margin-bottom:26px"><i></i><i></i><i></i></div>
+    <div class="variants">
+      <div class="v-photo"><div class="vimp"><span>VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div></div>
+      <div class="v-light"><div class="vimp"><span>VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div></div>
+      <div class="v-mono"><div class="vimp mono"><span>VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div></div>
+      <div class="v-icon"><div class="vimp"><span class="vi sun">VI</span><span class="dp"><i></i><i></i></span></div><div class="stripe"><i></i><i></i><i></i></div></div>
+    </div>
+  </div>
+</section>
+<section class="right">
+  <div>
+    <h2>Palette</h2>
+    <div class="palette">
+      <div class="light" style="background:var(--flamingo)"><b>Flamingo</b>#FF4F8B · accent</div>
+      <div class="light" style="background:var(--sunset)"><b>Sunset</b>#FF9A4D</div>
+      <div class="light" style="background:var(--aqua)"><b>Aqua</b>#27D3C3</div>
+      <div class="light" style="background:var(--sand)"><b>Sand</b>#FFF3E4 · text</div>
+      <div class="dark" style="background:var(--night-0)"><b>Night 0</b>#0B0914</div>
+      <div class="dark" style="background:var(--night-1)"><b>Night 1</b>#131022</div>
+      <div class="dark" style="background:var(--night-2)"><b>Night 2</b>#1C1730</div>
+      <div class="dark" style="background:var(--night-3)"><b>Night 3</b>#2A2344</div>
+      <div class="light small" style="background:var(--ok)"><b>OK</b></div>
+      <div class="light small" style="background:var(--warn)"><b>Warning</b></div>
+      <div class="light small" style="background:var(--danger)"><b>Danger</b></div>
+      <div class="light small" style="background:var(--mist)"><b>Mist</b></div>
+    </div>
+  </div>
+  <div>
+    <h2>Typography</h2>
+    <div class="types">
+      <div><div class="t1">Welcome to Leonida</div><small>Barlow Condensed Black Italic · headings and logo · SIL OFL 1.1</small></div>
+      <div><div class="t2">Players · 24 near · 38 ms</div><small>Barlow Condensed Bold / SemiBold · labels, figures and the whole overlay</small></div>
+      <div><div class="t3">Join a server, pick your profile and play. Body text and forms in the window.</div><small>Barlow Regular / SemiBold · SIL OFL 1.1</small></div>
+      <div><div class="t4">Vice City, 2026</div><small>Mr Dafoe · signature only, never in the interface · SIL OFL 1.1</small></div>
+    </div>
+  </div>
+</section>
+</body></html>

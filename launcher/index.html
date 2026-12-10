@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>VI:MP</title>
+<link rel="stylesheet" href="../design/vimp.css">
+<link rel="stylesheet" href="launcher.css">
+</head>
+<body>
+<header class="titlebar">
+  <div class="vimp"><span>VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div>
+  <nav id="nav"><a data-view="all" class="on">Servers</a><a data-view="favorites">Favorites</a><a data-view="recent">Recent</a><a data-view="mine">My server</a><a data-view="settings">Settings</a></nav>
+  <div class="profile"><div class="av" id="av">?</div><div><b id="profile">Player</b> <span>profile</span></div></div>
+  <div class="win"><i data-win="min">—</i><i data-win="max">☐</i><i data-win="close" class="close">✕</i></div>
+</header>
+
+<main>
+  <section class="list">
+    <div class="bar">
+      <h1 id="title">Servers</h1><span class="count" id="count"></span>
+      <label class="field"><input id="search" placeholder="Search by name or resource" spellcheck="false"><kbd>CTRL K</kbd></label>
+      <label class="field direct"><input id="direct" placeholder="IP:port" spellcheck="false"></label>
+      <div class="btn2" id="btn-direct">Direct connect</div>
+    </div>
+    <div class="filters" id="filters"></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th>Server</th><th>Mode</th><th class="r">Players</th><th class="r" style="width:110px">Ping</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="empty" id="empty" hidden><b>Nothing here</b>Add a server by its IP in "Direct connect", or change the filter.</div>
+    </div>
+  </section>
+  <aside class="detail" id="detail"></aside>
+</main>
+
+<footer id="footer"></footer>
+<script src="app.js"></script>
+</body></html>

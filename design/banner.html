@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>VI:MP banner</title>
+<link rel="stylesheet" href="vimp.css">
+<style>
+body { width: 1280px; height: 720px; overflow: hidden; background: var(--night-1); position: relative; display: grid; place-items: center; }
+/* a flat, banded sun behind the logo */
+.disc { position: absolute; left: 50%; top: 50%; width: 560px; height: 560px; margin: -300px 0 0 -280px; border-radius: 50%; overflow: hidden; opacity: .16;
+  background: linear-gradient(180deg, var(--sun) 0 34%, var(--sunset) 34% 54%, var(--flamingo) 54% 72%, #c2378f 72% 100%); }
+.disc::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(180deg, transparent 0 34px, var(--night-1) 34px 44px); top: 50%; }
+.centre { position: relative; text-align: center; margin-top: -10px; }
+.vimp { font-size: 250px; }
+.signature { font-family: var(--script); color: var(--flamingo); font-size: 62px; transform: rotate(-5deg); margin: -30px 0 0 300px; text-shadow: 0 0 22px rgba(255,79,139,.45); }
+.sub { font-family: var(--display); font-weight: 700; font-size: 24px; letter-spacing: .22em; text-transform: uppercase; color: var(--mist); margin-top: 26px; }
+.stripe { position: absolute; left: -20px; right: -20px; bottom: 0; height: 12px; }
+</style></head>
+<body>
+<div class="disc"></div>
+<div class="centre">
+  <div class="vimp"><span class="vi sun">VI</span><span class="dp"><i></i><i></i></span><span>MP</span></div>
+  <div class="signature">multiplayer</div>
+  <div class="sub">Dedicated servers · FiveM-style resources</div>
+</div>
+<div class="stripe"><i></i><i></i><i></i></div>
+</body></html>

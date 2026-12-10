@@ -1,0 +1,85 @@
+# VI:MP
+
+![VI:MP](design/screenshots/banner.png)
+
+A multiplayer mode for GTA VI (Xbox Series 1.0.2.1) running under larp, in the spirit of FiveM and alt:V:
+a dedicated server that holds the players, and a client plugin in each game. The goal is to run FiveM
+resources (`fxmanifest.lua`, `server.cfg`, Lua client and server scripts, events, exports, state bags) with
+as few changes as possible; `docs/FIVEM-COMPAT.md` says what works today and what does not.
+
+**Early and experimental.** Today: other players, or bots, walk, drive, aim and shoot in your game with name
+tags, a player list and a connection badge; a `vimp` command lists servers, hosts one and starts the game
+connected; the server and the client run Lua resources.
+
+This is a fan project. It is not affiliated with, endorsed by or connected to Rockstar Games or Take-Two
+Interactive. It contains no game files and no game code: you need your own copy of the game. Screenshots show
+the mod's own interface.
+
+![The in-game interface: name tags, the player list, notices and the connection badge](design/screenshots/overlay.png)
+
+| Part | What it is |
+|---|---|
+| `server/` | `vimp-server`: the dedicated server (Rust; Lua resources through mlua). Players, culling by distance, 20 Hz snapshots. |
+| `bot/` | `vimp-bot`: fake players that walk in circles, for testing on one PC. |
+| `proto/` | The wire protocol, shared by both (`docs/PROTOCOL.md`). |
+| `client/` | `vimp.asi`: the client, a ViceHook plugin (C++). |
+| `cli/` | `vimp`: install the client, list servers, host, and start the game connected (`vimp help`). |
+| `launcher/` | The window (server list, connect), in HTML; not hosted by `vimp` yet. |
+| `design/`, `assets/fonts/` | The identity: wordmark, palette, typefaces (`docs/IDENTITY.md`). |
+
+## Needs
+
+- larp with its `mods\` loader (larpcity/larp), game build 1.0.2.1.
+- ViceHook from the `larp-support` branch of https://github.com/ACDevkit/vicehook (MIT), built with CMake + MSVC.
+- Rust (cargo) and Visual Studio 2022 Build Tools with CMake.
+
+## Build and install
+
+```
+tools\build.cmd C:\vicehook
+tools\install.cmd C:\larp C:\vicehook
+```
+
+`install.cmd` copies `ViceHook.dll`, `vimp.asi` and `vimp.ini` into `<larp>\mods\`. To take VI:MP out, delete
+those three files.
+
+## Play with `vimp`
+
+```
+vimp config larp C:\larp
+vimp servers add Home 192.168.1.10
+vimp servers                       (name, players and ping of each)
+vimp play Home --resolution 2560x1440 --fg off
+```
+
+`vimp play` copies the client into `<larp>\mods` when it changed, then starts larp with those graphics and
+the server, your name and freeroam (`--story` keeps your save as it is). A launcher can call it with
+`--wait` and its own `LARP_*` variables, which are kept. `vimp host --lan --name Home --spawn x,y,z` runs the
+server here; the spawn point is where freeroam players start.
+
+## Test on one PC
+
+```
+tools\test-bots.cmd
+```
+
+starts `vimp-server` on 127.0.0.1:7788 and three bots that wait for you, then walk in circles a few metres
+from where you stand. Start the game; the badge in the corner turns green and the player list (F3) shows them once they are there.
+`Larp\mods\vimp.log` says what the client did; the server window prints joins, leaves and traffic.
+
+## Play over the network
+
+The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their firewall; every player sets
+`server=<host ip>:7788` in `vimp.ini`.
+
+## License
+
+MIT for this code (`LICENSE`). What it builds on (full notices in `THIRD_PARTY.md`):
+
+- ViceHook, MIT (Ethan Aldrich; `larp-support` branch by ACDevkit). Not included: build it yourself.
+- Lua 5.4, MIT (lua.org), in `client/third_party/lua`.
+- Native names and ids: the GTA VI NativeDB of ScriptHook VI, CC BY 4.0, via ViceHook (`client/natives_fivem.inc`).
+- Barlow, Barlow Condensed and Mr Dafoe typefaces, SIL Open Font License 1.1 (`assets/fonts`).
+- Ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
+
+No game files are included. Grand Theft Auto and Rockstar Games are trademarks of Take-Two Interactive.
