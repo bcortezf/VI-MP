@@ -19,62 +19,108 @@ const STATS_EVERY: Duration = Duration::from_secs(10);
 fn usage() -> ! {
     eprintln!(
         "vimp-server [--bind 127.0.0.1:{DEFAULT_PORT}] [--max 32] [--range 300] [--name VI:MP] [--spawn x,y,z[,heading]]
-                     [--cfg server.cfg] [--resources dir]
+                     [--password P] [--cfg server.cfg] [--resources dir]
          --bind 0.0.0.0:{DEFAULT_PORT} accepts players from other PCs (open the UDP port in the firewall).
          --name: what the server list shows. --spawn: where freeroam players start.
-         --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec); resources come from
-         --resources, by default the resources folder next to it."
+         --password: players must give it to join (the server list shows the server as locked).
+         --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn and vimp_resources); resources come from
+         --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg."
     );
     std::process::exit(2)
 }
 
 struct Opts {
-    cfg: Option<String>,
+    cfg_path: Option<String>,
+    cfg: Option<ServerCfg>,
     resources: Option<String>,
 }
 
+fn parse_spawn(s: &str) -> Option<[f32; 4]> {
+    let n: Vec<f32> = s.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    if n.len() < 3 || n.len() > 4 || n.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some([n[0], n[1], n[2], n.get(3).copied().unwrap_or(0.0)])
+}
+
 fn config() -> (String, Config, Opts) {
-    let mut o = Opts { cfg: None, resources: None };
-    let mut bind = format!("127.0.0.1:{DEFAULT_PORT}");
+    let mut o = Opts { cfg_path: None, cfg: None, resources: None };
+    let mut bind: Option<String> = None;
     let mut c = Config::default();
+    let (mut name, mut max, mut spawn, mut password) = (None, None, None, None);
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut v = || a.next().unwrap_or_else(|| usage());
         match k.as_str() {
-            "--bind" => bind = v(),
-            "--cfg" => o.cfg = Some(v()),
+            "--bind" => bind = Some(v()),
+            "--cfg" => o.cfg_path = Some(v()),
             "--resources" => o.resources = Some(v()),
-            "--max" => c.max = v().parse().unwrap_or_else(|_| usage()),
+            "--max" => max = Some(v().parse().unwrap_or_else(|_| usage())),
             "--range" => {
                 c.range_in = v().parse().unwrap_or_else(|_| usage());
                 c.range_out = c.range_in + 50.0;
             }
-            "--name" => c.name = v(),
-            "--spawn" => {
-                let n: Vec<f32> = v().split(',').map(|x| x.trim().parse().unwrap_or_else(|_| usage())).collect();
-                if n.len() < 3 || n.len() > 4 {
-                    usage()
-                }
-                c.spawn = Some([n[0], n[1], n[2], n.get(3).copied().unwrap_or(0.0)]);
-            }
+            "--name" => name = Some(v()),
+            "--password" => password = Some(v()),
+            "--spawn" => spawn = Some(parse_spawn(&v()).unwrap_or_else(|| usage())),
             _ => usage(),
         }
     }
-    (bind, c, o)
+    // server.cfg first, then the flags over it.
+    if let Some(p) = &o.cfg_path {
+        match ServerCfg::load(std::path::Path::new(p)) {
+            Ok(cfg) => {
+                if let Some(n) = cfg.var("sv_hostname").filter(|n| !n.trim().is_empty()) {
+                    c.name = n.to_string();
+                }
+                if let Some(m) = cfg.var("sv_maxclients") {
+                    match m.trim().parse::<usize>() {
+                        Ok(m) if m > 0 => c.max = m,
+                        _ => log(&format!("server.cfg: sv_maxclients {m} is not a number above 0: keeping {}", c.max)),
+                    }
+                }
+                if let Some(pw) = cfg.var("sv_password").filter(|p| !p.is_empty()) {
+                    c.password = Some(pw.to_string());
+                }
+                if let Some(s) = cfg.var("vimp_spawn").filter(|s| !s.trim().is_empty()) {
+                    match parse_spawn(s) {
+                        Some(sp) => c.spawn = Some(sp),
+                        None => log(&format!("server.cfg: vimp_spawn {s} is not x,y,z[,heading]")),
+                    }
+                }
+                if bind.is_none() {
+                    // FXServer's endpoint_add_udp "0.0.0.0:30120": the UDP one is ours; TCP is the same port.
+                    bind = cfg.endpoints.first().cloned();
+                }
+                if o.resources.is_none() {
+                    o.resources = cfg.var("vimp_resources").filter(|r| !r.trim().is_empty()).map(str::to_string);
+                }
+                o.cfg = Some(cfg);
+            }
+            Err(e) => log(&format!("server.cfg: {e}")),
+        }
+    }
+    if let Some(n) = name {
+        c.name = n;
+    }
+    if let Some(m) = max {
+        c.max = m;
+    }
+    if let Some(s) = spawn {
+        c.spawn = Some(s);
+    }
+    if let Some(p) = password {
+        c.password = Some(p).filter(|p| !p.is_empty());
+    }
+    (bind.unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}")), c, o)
 }
 
-/// Reads server.cfg and the resources it starts; the client side goes to `core`.
-/// Reads server.cfg and the resources it starts, and starts their server scripts. None: no --cfg.
+/// Reads the resources server.cfg starts, and starts their server scripts; the client side goes to
+/// `core`. None: no --cfg.
 fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>) -> Option<Runtime> {
-    let Some(cfg_path) = &o.cfg else { return None };
+    let (Some(cfg_path), Some(cfg)) = (&o.cfg_path, &o.cfg) else { return None };
     let cfg_path = std::path::Path::new(cfg_path);
-    let cfg = match ServerCfg::load(cfg_path) {
-        Ok(c) => c,
-        Err(e) => {
-            log(&format!("server.cfg: {e}"));
-            return None;
-        }
-    };
     // The access lists' lines (add_ace, add_principal...) run as console commands once the runtime is up.
     let is_ace = |l: &str| l.split_whitespace().next().is_some_and(vimp_server::ace::Acl::is_command);
     for l in cfg.ignored.iter().filter(|l| !is_ace(l)) {
@@ -85,7 +131,7 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
         Some(r) => std::path::PathBuf::from(r),
         None => cfg_path.parent().unwrap_or(std::path::Path::new(".")).join("resources"),
     };
-    let loaded = resources::load(&cfg, &root);
+    let loaded = resources::load(cfg, &root);
     for l in &loaded.log {
         log(l);
     }
@@ -190,11 +236,12 @@ fn main() {
     });
     sock.set_read_timeout(Some(Duration::from_millis(5))).expect("read timeout");
     log(&format!(
-        "VI:MP server \"{}\" v{} on {bind} (protocol {VERSION}, {TICK_HZ} Hz, range {} m, max {})",
+        "VI:MP server \"{}\" v{} on {bind} (protocol {VERSION}, {TICK_HZ} Hz, range {} m, max {}{})",
         cfg.name,
         env!("CARGO_PKG_VERSION"),
         cfg.range_in,
-        cfg.max
+        cfg.max,
+        if cfg.password.is_some() { ", password" } else { "" }
     ));
     let start = Instant::now();
     let ms = || start.elapsed().as_millis() as u64;

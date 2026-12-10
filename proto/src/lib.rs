@@ -511,6 +511,26 @@ impl Msg {
         b.extend_from_slice(&key.as_bytes()[..key.len().min(64)]);
         b
     }
+
+    /// The server's password a HELLO may carry after the key (a key of length 0 when the client
+    /// has none): u8 length, then the bytes. None: no password was sent.
+    pub fn hello_password(b: &[u8]) -> Option<String> {
+        Self::hello_version(b)?;
+        let at = 6 + *b.get(5)? as usize;
+        let at = at + 1 + *b.get(at)? as usize;
+        let n = *b.get(at)? as usize;
+        let pw = b.get(at + 1..at + 1 + n)?;
+        Some(String::from_utf8_lossy(pw).into_owned())
+    }
+
+    /// A HELLO with the install's key (may be empty) and the server's password.
+    pub fn hello_with_password(name: &str, key: &str, password: &str) -> Vec<u8> {
+        let mut b = Self::hello_with_key(name, key);
+        let pw = &password.as_bytes()[..password.len().min(MAX_PASSWORD)];
+        b.push(pw.len() as u8);
+        b.extend_from_slice(pw);
+        b
+    }
 }
 
 // ---- server info (the server list and freeroam spawn) ------------------------------------------
@@ -527,7 +547,12 @@ pub struct ServerInfo {
     pub max: u8,
     /// Where a freeroam player starts (x, y, z, heading), if the server says.
     pub spawn: Option<[f32; 4]>,
+    /// It asks for a password (sv_password). Older servers do not say: false.
+    pub locked: bool,
 }
+
+/// The longest password a HELLO carries (bytes).
+pub const MAX_PASSWORD: usize = 64;
 
 /// INFO: u64 the asker's time.
 pub fn info_request(t: u64) -> Vec<u8> {
@@ -545,7 +570,8 @@ pub fn read_info_request(b: &[u8]) -> Option<u64> {
 }
 
 impl ServerInfo {
-    /// INFO_REPLY: u64 t, u16 version, string name, u8 players, u8 max, u8 has spawn, then if so 4 × f32.
+    /// INFO_REPLY: u64 t, u16 version, string name, u8 players, u8 max, u8 has spawn, then if so 4 × f32,
+    /// then u8 locked (older clients stop before it).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::new(INFO_REPLY);
         w.u64(self.t);
@@ -562,6 +588,7 @@ impl ServerInfo {
             }
             None => w.u8(0),
         }
+        w.u8(self.locked as u8);
         w.0
     }
 
@@ -572,7 +599,8 @@ impl ServerInfo {
         let mut r = R(&b[3..]);
         let (t, version, name, players, max) = (r.u64()?, r.u16()?, r.str()?, r.u8()?, r.u8()?);
         let spawn = if r.u8()? != 0 { Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?]) } else { None };
-        Some(ServerInfo { t, version, name, players, max, spawn })
+        let locked = r.u8().unwrap_or(0) != 0;
+        Some(ServerInfo { t, version, name, players, max, spawn, locked })
     }
 }
 
@@ -844,15 +872,28 @@ mod tests {
         assert_eq!(Msg::decode(&keyed), Some(Msg::Hello { version: VERSION, name: "Ana".into() }));
         assert_eq!(Msg::hello_key(&Msg::hello_with_key("Ana", "short")), None);
         assert_eq!(Msg::hello_key(&Msg::hello_with_key("Ana", "has spaces and such!")), None);
+        // The password rides after the key, with or without one.
+        assert_eq!(Msg::hello_password(&keyed), None);
+        let pw = Msg::hello_with_password("Ana", "0123456789abcdef0123", "s3cret pass");
+        assert_eq!(Msg::hello_key(&pw).as_deref(), Some("0123456789abcdef0123"));
+        assert_eq!(Msg::hello_password(&pw).as_deref(), Some("s3cret pass"));
+        let pw = Msg::hello_with_password("Ana", "", "x");
+        assert_eq!(Msg::hello_key(&pw), None);
+        assert_eq!(Msg::hello_password(&pw).as_deref(), Some("x"));
+        assert_eq!(Msg::decode(&pw), Some(Msg::Hello { version: VERSION, name: "Ana".into() }));
     }
 
     #[test]
     fn server_info_round_trips() {
         assert_eq!(read_info_request(&info_request(77)), Some(77));
         assert_eq!(read_info_request(&Msg::Ping { t: 77 }.encode()), None);
-        for spawn in [None, Some([1.0, -2.5, 30.0, 90.0])] {
-            let i = ServerInfo { t: 5, version: VERSION, name: "Home".into(), players: 3, max: 32, spawn };
-            assert_eq!(ServerInfo::decode(&i.encode()), Some(i));
+        for (spawn, locked) in [(None, false), (Some([1.0, -2.5, 30.0, 90.0]), true)] {
+            let i = ServerInfo { t: 5, version: VERSION, name: "Home".into(), players: 3, max: 32, spawn, locked };
+            assert_eq!(ServerInfo::decode(&i.encode()), Some(i.clone()));
+            // An older server's reply has no locked byte.
+            let mut old = i.encode();
+            old.pop();
+            assert_eq!(ServerInfo::decode(&old).map(|x| x.locked), Some(false));
         }
         assert_eq!(Msg::decode(&info_request(1)), None);
     }

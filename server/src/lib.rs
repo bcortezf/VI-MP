@@ -46,11 +46,19 @@ pub struct Config {
     pub name: String,
     /// Where freeroam players start (x, y, z, heading); None: where their game puts them.
     pub spawn: Option<[f32; 4]>,
+    /// sv_password: players must send it in their HELLO to join. None or empty: anyone joins.
+    pub password: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { max: 32, range_in: 300.0, range_out: 350.0, name: "VI:MP".into(), spawn: None }
+        Config { max: 32, range_in: 300.0, range_out: 350.0, name: "VI:MP".into(), spawn: None, password: None }
+    }
+}
+
+impl Config {
+    fn locked(&self) -> bool {
+        self.password.as_deref().is_some_and(|p| !p.is_empty())
     }
 }
 
@@ -257,6 +265,7 @@ impl Core {
                 players: self.players.len().min(255) as u8,
                 max: self.cfg.max.min(255) as u8,
                 spawn: self.cfg.spawn,
+                locked: self.cfg.locked(),
             };
             self.out.push((from, info.encode()));
             return;
@@ -275,7 +284,15 @@ impl Core {
             p.last_seen = now;
         }
         match (m, id) {
-            (Msg::Hello { name, .. }, None) => self.join(from, name, key, now),
+            (Msg::Hello { name, .. }, None) => {
+                if self.cfg.locked() && Msg::hello_password(b).as_deref() != self.cfg.password.as_deref() {
+                    let why = if Msg::hello_password(b).is_some() { "wrong password" } else { "this server needs a password" };
+                    self.log.push(format!("refused {from} ({name}): {why}"));
+                    self.send(from, &Msg::Refuse { reason: why.into() });
+                    return;
+                }
+                self.join(from, name, key, now)
+            }
             // Our welcome was lost: say it again.
             (Msg::Hello { .. }, Some(id)) => {
                 self.send(from, &Msg::Welcome { id, tick_hz: TICK_HZ, server_ms: now })

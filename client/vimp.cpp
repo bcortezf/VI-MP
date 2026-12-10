@@ -44,6 +44,7 @@ std::string g_dir;  // this plugin's folder, with a trailing backslash
 
 struct Settings {
     std::string server = "127.0.0.1:7788";
+    std::string password;                    // password (or VIMP_PASSWORD): the server's sv_password, sent in HELLO
     std::string name;
     uint64_t model = 0x32EDCFD0174003E8ull;  // a_m_m_aa_bigshot_beachpop_mixed_high_00
     follow::Mode move = follow::LEAD;        // move=lead (default, best in the autotest), blend, task, set
@@ -194,6 +195,7 @@ void loadSettings() {
     g_logName = iniString("log", "vimp.log");
     g_cfg.server = iniString("server", g_cfg.server);
     g_cfg.name = iniString("name", pc);
+    g_cfg.password = iniString("password", "");
     // model = auto (our own ped's model, the default) or a key; fallback_model = what to show when a model can't be made.
     std::string model = iniString("model", "auto");
     g_cfg.sendRealModel = model == "auto" || model.empty();
@@ -2889,9 +2891,14 @@ void tick() {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);
-        if (!g_installKey.empty()) {  // after the name: an older server does not read it
+        if (!g_installKey.empty() || !g_cfg.password.empty()) {  // after the name: an older server does not read it
             w.put<uint8_t>(static_cast<uint8_t>(g_installKey.size()));
             for (char c : g_installKey) w.put<uint8_t>(static_cast<uint8_t>(c));
+        }
+        if (!g_cfg.password.empty()) {  // then the server's password (sv_password), after the key
+            size_t n = g_cfg.password.size() < 64 ? g_cfg.password.size() : 64;
+            w.put<uint8_t>(static_cast<uint8_t>(n));
+            for (size_t i = 0; i < n; i++) w.put<uint8_t>(static_cast<uint8_t>(g_cfg.password[i]));
         }
         sendMsg(w);
         g_lastHello = now;
