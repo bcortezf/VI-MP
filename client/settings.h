@@ -49,6 +49,10 @@ std::vector<Choice> numbers(std::initializer_list<float> vs, const std::function
 
 std::string percent(float v) { return std::to_string(static_cast<int>(std::lround(v * 100))) + "%"; }
 std::string metresLabel(float v) { return std::to_string(static_cast<int>(v)) + " m"; }
+std::string msLabel(float v) {
+    int ms = static_cast<int>(std::lround(v));
+    return ms == 0 ? "0 ms (as reported)" : (ms > 0 ? "+" : "") + std::to_string(ms) + " ms";
+}
 
 Opt toggle(const char* key, const char* group, const char* label, const char* hint, bool* flag,
            std::function<void(bool)> after = nullptr) {
@@ -152,6 +156,9 @@ std::vector<Opt>& opts() {
     o.push_back(toggle("tags", "Interface", "Name tags", "Names, health and state over other players.", &g_cfg.tags));
     o.push_back(number("tag_range", "Interface", "Name tag distance", "Players further away get no tag.", &ui::s.tagRange,
                        numbers({50, 100, 150, 250, 500}, metresLabel)));
+    o.push_back(number("tag_lead_ms", "Interface", "Name tag timing",
+                       "Turn the camera: if the tags trail their players, raise it; if they run ahead, lower it.",
+                       &ui::s.leadMs, numbers({-100, -67, -33, 0, 17, 33, 50, 67, 100, 133}, msLabel)));
     o.push_back(toggle("players_list", "Interface", "Player list", "Top right; its key shows and hides it.", &ui::s.list,
                        [](bool on) { if (on) ui::g_listShown = true; }));
     o.push_back(toggle("notices", "Interface", "Notices", "When a player comes near or leaves, and when the link drops.",
