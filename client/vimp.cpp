@@ -1128,6 +1128,19 @@ void clearForCopy(uint16_t id, const float at[3]) {
         logf("vehicle %u: not clearing its spot, we are %.1f m from it", id, std::sqrt(dx * dx + dy * dy + dz * dz));
         return;
     }
+    // Every copy we make is a mission entity, which CLEAR_AREA should leave be; in case this game's does not,
+    // no clearing with another remote player or car there. The one getting into this car (it stands at the
+    // spot) does not count: it is why the spot is cleared.
+    for (auto& [oid, o] : g_remotes) {
+        if (oid == id || !o.spawned || !ENTITY::DOES_ENTITY_EXIST(o.ped)) continue;
+        if (o.kind == ENTITY_PLAYER && o.vehNet == id) continue;
+        Vector3 c = ENTITY::GET_ENTITY_COORDS(o.ped, FALSE);
+        float ox = c.x - at[0], oy = c.y - at[1], oz = c.z - at[2];
+        if (std::sqrt(ox * ox + oy * oy + oz * oz) < g_cfg.carClear + 3.0f) {
+            logf("vehicle %u: not clearing its spot, %s %u is there", id, o.kind == ENTITY_VEHICLE ? "remote car" : "player", oid);
+            return;
+        }
+    }
     bool ok = clearArea(at, g_cfg.carClear);
     logf("vehicle %u: cleared %.1f m around its spot%s", id, g_cfg.carClear, ok ? "" : " (CLEAR_AREA failed, guarded)");
 }
@@ -2939,6 +2952,7 @@ void autotestStep(Ped me, uint64_t now) {
                     BOOL ok = spawnVehicle(v.key, pos, 0.0f, &made);
                     logf("autotest: car: spawnVehicle 0x%016llX: %d", (unsigned long long)v.key, ok);
                     if (ok && made.valid()) {
+                        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(made, TRUE, TRUE);
                         g_at.car = made;
                         break;
                     }
