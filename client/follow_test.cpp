@@ -4,6 +4,7 @@
 // the animation pulls back from it. Reports how far the ped stays from the pose, task vs blend.
 #include "follow.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -56,6 +57,29 @@ struct Result {
     int n = 0, nRun = 0, placed = 0;
 };
 
+// The point ahead the ped is sent to: `aheadMs` later on the path; with `adapt`, nearer where the path turns
+// between now and there (as vimp.cpp's ahead_adapt).
+static Row aheadOf(const std::vector<Row>& rows, const Row& r, double t, double aheadMs, bool adapt) {
+    if (adapt) {
+        Row f = at(rows, t + aheadMs);
+        float v0 = std::hypot(r.vel[0], r.vel[1]), v1 = std::hypot(f.vel[0], f.vel[1]), turn = 0;
+        if (v0 > 0.5f && v1 > 0.5f) {
+            float c = (r.vel[0] * f.vel[0] + r.vel[1] * f.vel[1]) / (v0 * v1);
+            turn = std::acos(c < -1 ? -1.f : (c > 1 ? 1.f : c));
+        } else if (v1 <= 0.5f) {
+            turn = 3.1416f;
+        }
+        float k = 1.0f - turn / 1.5708f;
+        if (k < 0.2f) k = 0.2f;
+        if (v0 < 2.0f && k > 0.6f) k = 0.6f;
+        aheadMs *= k;
+    }
+    return at(rows, t + aheadMs);
+}
+
+static double g_aheadMs = 700;
+static bool g_adapt = false;
+
 static Result run(const std::vector<Row>& rows, follow::Mode mode) {
     follow::Params k;
     k.retaskTurnDeg = 12.0f;
@@ -79,7 +103,7 @@ static Result run(const std::vector<Row>& rows, follow::Mode mode) {
             tg.vel[i] = r.vel[i];
         }
         tg.gait = r.flags & 3;
-        Row ra = at(rows, t + 700);
+        Row ra = aheadOf(rows, r, t, g_aheadMs, g_adapt);
         tg.haveAhead = true;
         for (int i = 0; i < 3; ++i) tg.ahead[i] = ra.pos[i];
         follow::Step o = follow::step(mode, k, s, tg, pos, vel, static_cast<uint64_t>(t));
@@ -134,6 +158,8 @@ static Result run(const std::vector<Row>& rows, follow::Mode mode) {
 
 int main(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1] : "testdata/rec-larp1.csv";
+    if (argc > 2) g_aheadMs = std::atof(argv[2]);       // follow_test <rec.csv> [ahead ms] [adapt]
+    if (argc > 3) g_adapt = std::atoi(argv[3]) != 0;
     auto rows = load(path);
     if (rows.size() < 10) {
         std::printf("follow_test: no recording at %s\n", path);

@@ -90,6 +90,12 @@ struct Settings {
     bool placeClear = false;                 // place_clear=1: clear the walk order before placing from far
     bool aimFace = true;                     // aim_face=0: the copy does not turn to the aim point
     int taskCheck = 0;                       // task_check: 1 log the walk order's status, 2 also redo it when gone
+    // TASK_GO_TO_COORD_ANY_MEANS's last float is maxRangeToShootTargets (GTA V's name, the same slot in this build's
+    // _EXTRA_PARAMS form), not an arrival radius. Over 0 the task looks for targets every so often, and that check
+    // reads through a null pointer when the task has no sub-task yet (larp-image+0x57CBE40, the crash at +0x57CBEE1:
+    // it bails out at once when the range is 0). anymeans_range: 0 by default; the old values were 0.2-2.0.
+    float anyMeansRange = 0.0f;
+    bool aheadAdapt = false;                 // ahead_adapt=1: less ahead where the recorded path turns (corners, tight turns)
     int aheadMs = 500;                       // ahead_ms: the ped follows the pose this much later (0 off; 400-700 halve the error)
     bool noRate = false;                     // no_rate=1: never SET_PED_MOVE_RATE_OVERRIDE (crash suspect)
     int taskMs = 0;                          // task_ms: a new walk order this often (0: follow.h's 200 ms)
@@ -248,7 +254,7 @@ void loadSettings() {
     g_cfg.autotestSweep = iniString("autotest_sweep", "0") == "1";
     g_cfg.topCam = static_cast<float>(std::atof(iniString("top_cam", "0").c_str()));
     g_cfg.vista = iniString("vista", "0") == "1";
-    if (g_cfg.vista && g_cfg.topCam <= 0) g_cfg.topCam = 38.0f;  // about 44 m of ground top to bottom (60 deg)
+    if (g_cfg.vista && g_cfg.topCam <= 0) g_cfg.topCam = 28.0f;  // about 32 m of ground top to bottom (60 deg)
     g_cfg.sweepNode = iniString("sweep_node", "1") != "0";
     g_cfg.noCollide = iniString("no_collide", "0") == "1";
     {
@@ -268,6 +274,8 @@ void loadSettings() {
     g_cfg.taskMs = std::atoi(iniString("task_ms", "0").c_str());
     g_cfg.noRate = iniString("no_rate", "0") == "1";
     g_cfg.aheadMs = std::atoi(iniString("ahead_ms", "500").c_str());
+    g_cfg.aheadAdapt = iniString("ahead_adapt", "0") == "1";
+    g_cfg.anyMeansRange = static_cast<float>(std::atof(iniString("anymeans_range", "0").c_str()));
     g_cfg.taskCheck = std::atoi(iniString("task_check", "0").c_str());
     g_cfg.aimFace = iniString("aim_face", "1") != "0";
     g_cfg.placeClear = iniString("place_clear", "0") == "1";
@@ -1182,6 +1190,18 @@ bool guardedSetWeapon(Ped ped, uint64_t weapon) {
 // vehicle create handlers sit at the RVAs it gives). fwEntityPoolTable at +0xABBE7C0 holds a pool per entity
 // type (2 vehicle, 3 ped, 4 object); an entity's +0x20 is its dynamic data, whose +0x60 is the model info, whose
 // +0x60 is the 64-bit model key and +0x68 the name's joaat. Every read is guarded.
+struct KeyPath { int depth = 0, a = 0, b = 0, c = 0; };
+KeyPath g_keyPath;  // the first path scanForKey found (depth 0: none)
+bool plausiblePtr(uint64_t v) { return v > 0x10000 && v < 0x7FFFFFFFFFFFull && (v & 7) == 0; }
+// The model info from a model index: the game's own lookup (+0x4E929D0, reads two tables, no side effects), as
+// GET_ENTITY_MODEL does it in this build (disassembled 2026-12-10): entity +0x20 -> dynamic data, its +0x5C (u32)
+// -> model index -> this lookup -> model info, whose +0x60 is the 64-bit key.
+uint64_t modelInfoOf(uint32_t index) {
+    uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    if (!base) return 0;
+    using Fn = uint64_t (*)(uint32_t);
+    __try { return reinterpret_cast<Fn>(base + 0x4E929D0)(index); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
 struct PoolModel { uint64_t key; uint32_t nameHash; int count; };
 bool readU64(uintptr_t a, uint64_t& v) {
     __try { v = *reinterpret_cast<const uint64_t*>(a); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -1210,13 +1230,61 @@ std::vector<PoolModel> poolModels(int type, int maxSlots, int& used, int& valid)
         uint32_t nh = 0;
         if (!readU32(e + 0x30, et) || (et & 0xFF) != static_cast<uint32_t>(type)) continue;
         ++valid;
-        if (!readU64(e + 0x20, dyn) || !dyn || !readU64(dyn + 0x60, mi) || !mi || !readU64(mi + 0x60, key) || !readU32(mi + 0x68, nh)) continue;
+        uint32_t idx = 0;
+        if (readU64(e + 0x20, dyn) && dyn && readU32(dyn + 0x5C, idx)) mi = modelInfoOf(idx);
+        if (!mi || !readU64(mi + 0x60, key) || !readU32(mi + 0x68, nh) || !key) {
+            // Else the path found on our own ped (scanForKey), if any.
+            uint64_t p1 = 0, p2 = 0;
+            key = 0;
+            bool ok = g_keyPath.depth == 1 ? readU64(e + g_keyPath.a, key)
+                    : g_keyPath.depth == 2 ? readU64(e + g_keyPath.a, p1) && plausiblePtr(p1) && readU64(p1 + g_keyPath.b, key)
+                    : g_keyPath.depth == 3 ? readU64(e + g_keyPath.a, p1) && plausiblePtr(p1) && readU64(p1 + g_keyPath.b, p2) &&
+                                                 plausiblePtr(p2) && readU64(p2 + g_keyPath.c, key)
+                                           : false;
+            if (!ok || !key) continue;
+        }
         bool seen = false;
         for (auto& m : out)
             if (m.key == key) { ++m.count; seen = true; }
         if (!seen) out.push_back({key, nh, 1});
     }
     return out;
+}
+
+// Where the model key sits: resolve our own ped (fwEntity* from its 16-byte handle: +0xC51680, what GET_ENTITY_MODEL uses)
+// and look for a known key up to three pointer steps away. Logs every path found (tests only).
+uintptr_t resolveEntity(const void* handle) {
+    uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    if (!base) return 0;
+    using Fn = uintptr_t (*)(const void*);
+    __try { return reinterpret_cast<Fn>(base + 0xC51680)(handle); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+void scanForKey(uintptr_t e, uint64_t key, const char* what) {
+    int found = 0;
+    logf("keyscan %s: entity at %p", what, reinterpret_cast<void*>(e));
+    for (int o = 0; o < 0x60; o += 8) {
+        uint64_t v = 0;
+        readU64(e + o, v);
+        logf("keyscan %s:   +0x%02X = 0x%016llX", what, o, (unsigned long long)v);
+    }
+    for (int a = 0; a < 0x400 && found < 24; a += 8) {
+        uint64_t v1 = 0;
+        if (!readU64(e + a, v1)) break;
+        if (v1 == key) { logf("keyscan %s: key at +0x%X", what, a); if (!found++) g_keyPath = {1, a, 0, 0}; }
+        if (!plausiblePtr(v1)) continue;
+        for (int b = 0; b < 0x400 && found < 24; b += 8) {
+            uint64_t v2 = 0;
+            if (!readU64(v1 + b, v2)) break;
+            if (v2 == key) { logf("keyscan %s: key at [+0x%X]+0x%X", what, a, b); if (!found++) g_keyPath = {2, a, b, 0}; }
+            if (!plausiblePtr(v2) || a >= 0x200) continue;
+            for (int c = 0; c < 0x200 && found < 24; c += 8) {
+                uint64_t v3 = 0;
+                if (!readU64(v2 + c, v3)) break;
+                if (v3 == key) { logf("keyscan %s: key at [[+0x%X]+0x%X]+0x%X", what, a, b, c); if (!found++) g_keyPath = {3, a, b, c}; }
+            }
+        }
+    }
+    logf("keyscan %s: %d paths", what, found);
 }
 
 // Black box: every order, placing and clearing on a remote ped, one line each, flushed (vimp-cajanegra.log
@@ -1463,7 +1531,24 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // ahead_ms: follow the pose this much later (the ped runs ~0.4 s behind what it is given); measured
         // above against the real one. For a player past its newest pose this is poseAt's extrapolation.
         Pose pf;
-        if (poseAt(rm, renderTime(rm, now) + static_cast<uint32_t>(g_cfg.aheadMs), pf) &&
+        uint32_t ahead = static_cast<uint32_t>(g_cfg.aheadMs);
+        if (g_cfg.aheadAdapt && poseAt(rm, renderTime(rm, now) + ahead, pf)) {
+            // Where the path turns between now and the point ahead, going straight to that point cuts the corner:
+            // take the angle between the motion now and the motion there, and aim nearer (down to a fifth) the
+            // sharper it is. Slow motion gets less ahead too.
+            float v0 = std::hypot(p.vel[0], p.vel[1]), v1 = std::hypot(pf.vel[0], pf.vel[1]);
+            float turn = 0;
+            if (v0 > 0.5f && v1 > 0.5f) {
+                float c = (p.vel[0] * pf.vel[0] + p.vel[1] * pf.vel[1]) / (v0 * v1);
+                turn = std::acos(std::max(-1.0f, std::min(1.0f, c)));  // radians
+            } else if (v1 <= 0.5f) {
+                turn = 3.1416f;  // it stops there: no point going past where it stops
+            }
+            float k = std::max(0.2f, 1.0f - turn / 1.5708f);
+            if (speed < 2.0f) k = std::min(k, 0.6f);
+            ahead = static_cast<uint32_t>(ahead * k);
+        }
+        if (poseAt(rm, renderTime(rm, now) + ahead, pf) &&
             std::hypot(pf.pos[0] - p.pos[0], pf.pos[1] - p.pos[1]) < 8.0f) {
             p.pos[0] = pf.pos[0];
             p.pos[1] = pf.pos[1];
@@ -1669,7 +1754,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             if (rm.taskRedo < 20) logf("player %u (%s): no walk order while moving %.1f m/s: giving it again", id, rm.name.c_str(), sp);
             ++rm.taskRedo;
             if (id == kMirrorId || g_cfg.observe) ++g_mtotal.taskRedo;
-            TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), 2.0f, Entity{}, FALSE, 0, 0.2f);
+            TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), 2.0f, Entity{}, FALSE, 0, g_cfg.anyMeansRange);
             rm.follow.lastIssued = 0;  // the next frame gives the real order
         }
     }
@@ -1682,7 +1767,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             b = std::fmax(1.0f, sp * (o.behind > 0.3f ? 1.25f : 1.05f));
         }
         bb(id, "goto", o.goal, b);
-        TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(o.goal[0], o.goal[1], o.goal[2]), b, Entity{}, FALSE, 0, o.arrive);
+        TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(o.goal[0], o.goal[1], o.goal[2]), b, Entity{}, FALSE, 0, g_cfg.anyMeansRange);
     }
     if (o.stand) {
         bb(id, "stand");
@@ -2233,6 +2318,7 @@ struct Autotest {
     uint64_t partStart = 0, lastOrder = 0, readySince = 0;
     float start[3] = {}, fwd[2] = {0, 1}, right[2] = {1, 0}, origin[3] = {};
     int wp = 0, jumpsDone = 0, localJumps = 0;
+    uint64_t jumpKeyAt = 0;  // standing jump: the key goes down 1 s after the orders are cleared
     float moved = 0, last[3] = {};
     bool keyDown = false;
     WORD keyVk = 'B';  // the key keyDown lets go of
@@ -2447,18 +2533,51 @@ void topCamStep(Ped me, uint64_t now) {
     static uint64_t since = 0;
     if (!since) since = now;
     if (now - since < 15000) return;  // once the world is up
+    // Ways to get the script camera on screen, tried in turn until the rendered camera is the one we placed
+    // (GET_FINAL_RENDERED_CAM_COORD high above us): 0 with params, as in GTA V; 1 the same and RENDER_SCRIPT_CAMS
+    // again every frame; 2 CREATE_CAMERA and place it; 3 like 2 with the rotation in degrees.
+    static int way = 1;  // 1 worked (00:43): 0 showed 7 s and lost the screen
+    static uint64_t wayAt = 0, lastCheck = 0;
+    static bool rendering = false;
     if (!cam) {
-        if (tried) return;
+        if (tried || way > 3) return;
         tried = true;
-        logf("top_cam: calling CREATE_CAMERA_WITH_PARAMS (DEFAULT_SCRIPTED_CAMERA)");
         Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
-        cam = CAM::CREATE_CAMERA_WITH_PARAMS(0x019286A9u, vec(at.x, at.y, at.z + g_cfg.topCam), vec(-1.5708f, 0, 0), 60.0f, FALSE, 2);
+        if (way <= 1) {
+            logf("top_cam: way %d: calling CREATE_CAMERA_WITH_PARAMS (DEFAULT_SCRIPTED_CAMERA)", way);
+            cam = CAM::CREATE_CAMERA_WITH_PARAMS(0x019286A9u, vec(at.x, at.y, at.z + g_cfg.topCam), vec(-1.5708f, 0, 0), 60.0f, FALSE, 2);
+        } else {
+            logf("top_cam: way %d: calling CREATE_CAMERA (DEFAULT_SCRIPTED_CAMERA, active)", way);
+            cam = CAM::CREATE_CAMERA(0x019286A9u, TRUE);
+        }
         logf("top_cam: camera %d; calling SET_CAM_ACTIVE and RENDER_SCRIPT_CAMS", cam);
         if (!cam) return;
         CAM::SET_CAM_ACTIVE(cam, TRUE);
         CAM::RENDER_SCRIPT_CAMS(TRUE, FALSE, 0, TRUE, FALSE, 0);
         logf("top_cam: on, %.0f m up", g_cfg.topCam);
+        wayAt = now;
     }
+    if (now - lastCheck > 1000 && !g_at.done) {
+        lastCheck = now;
+        Vector3 me3 = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+        Vector3 fc = vh::invoke<Vector3>(0x13D4BE90ACAD1FDAull);  // GET_FINAL_RENDERED_CAM_COORD
+        BOOL act = CAM::IS_CAM_ACTIVE(cam), ren = CAM::IS_CAM_RENDERING(cam);
+        bool now_r = fc.z - me3.z > g_cfg.topCam * 0.6f;
+        if (now_r != rendering || now - wayAt < 3500)
+            logf("top_cam: way %d: active %d rendering %d, final camera at %.1f %.1f %.1f (%.1f m over us)", way, act, ren, fc.x, fc.y,
+                 fc.z, fc.z - me3.z);
+        rendering = now_r;
+        if (!rendering && now - wayAt > 3000 && way < 3) {
+            logf("top_cam: way %d did not take the screen; next way", way);
+            CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0);
+            CAM::DESTROY_CAM(cam, FALSE);
+            cam = 0;
+            tried = false;
+            ++way;
+            return;
+        }
+    }
+    if (way == 1 && !g_at.done) CAM::RENDER_SCRIPT_CAMS(TRUE, FALSE, 0, TRUE, FALSE, 0);
     Vector3 a = ENTITY::GET_ENTITY_COORDS(me, FALSE), mid = a;
     float spread = 0;
     auto mr = g_remotes.find(kMirrorId);
@@ -2487,7 +2606,7 @@ void topCamStep(Ped me, uint64_t now) {
         return;
     }
     CAM::SET_CAM_COORD(cam, vec(mid.x, mid.y, mid.z + h), FALSE);
-    CAM::SET_CAM_ROT(cam, vec(-1.5708f, 0, 0), 2, FALSE);
+    CAM::SET_CAM_ROT(cam, way == 3 ? vec(-90.0f, 0, 0) : vec(-1.5708f, 0, 0), 2, FALSE);
     CAM::SET_CAM_FOV(cam, 60.0f);
 
     // vista: the track, 10 times a second (us, the copy and where the copy should be), and the part's name
@@ -2503,17 +2622,18 @@ void topCamStep(Ped me, uint64_t now) {
         track = _fsopen((g_dir + name).c_str(), "w", _SH_DENYNO);
         if (track) std::fprintf(track, "t_ms,part,me_x,me_y,copy_x,copy_y,want_x,want_y,cam_x,cam_y,cam_h\n");
     }
-    if (g_at.part != lastPart) {
+    if (!track || now - lastRow < 100) return;
+    lastRow = now;
+    // The part and this row's time, for the screenshot captions: each frame then matches its track row.
+    {
         lastPart = g_at.part;
         int n = 0;
         const AtPart* parts = atParts(n);
         if (FILE* f = _fsopen((g_dir + "vimp-tramo.txt").c_str(), "w", _SH_DENYNO)) {
-            std::fprintf(f, "%d %s\n", g_at.part, g_at.part < n ? parts[g_at.part].name : "fin");
+            std::fprintf(f, "%d %s @%llu\n", g_at.part, g_at.part < n ? parts[g_at.part].name : "fin", (unsigned long long)now);
             std::fclose(f);
         }
     }
-    if (!track || now - lastRow < 100) return;
-    lastRow = now;
     float cx = 0, cy = 0, wx = 0, wy = 0;
     if (mr != g_remotes.end() && mr->second.spawned) {
         Vector3 b = ENTITY::GET_ENTITY_COORDS(mr->second.ped, FALSE);
@@ -2632,6 +2752,13 @@ void autotestStep(Ped me, uint64_t now) {
             if (g_cfg.carTry == "pool") {
                 // The vehicle pool: every loaded vehicle's model key. Check with the ped pool (Jason's key).
                 int used = 0, valid = 0;
+                {
+                    Ped mePed = PLAYER::PLAYER_PED_ID();
+                    logf("autotest: car: resolving our ped to its entity (+0xC51680)");
+                    uintptr_t e = resolveEntity(&mePed);
+                    logf("autotest: car: our ped entity %p", reinterpret_cast<void*>(e));
+                    if (e) scanForKey(e, modelOf(mePed), "our ped");
+                }
                 logf("autotest: car: reading the ped pool");
                 auto peds = poolModels(3, 4096, used, valid);
                 logf("autotest: car: ped pool: %d used, %d read, %zu models", used, valid, peds.size());
@@ -2769,18 +2896,32 @@ void autotestStep(Ped me, uint64_t now) {
         }
         float dx = to.x - at.x, dy = to.y - at.y;
         if (pt.route != 4 && dx * dx + dy * dy < 1.5f * 1.5f) to = atPoint(pt.route, ++g_at.wp);
-        TASK::TASK_GO_TO_COORD_ANY_MEANS(me, to, static_cast<float>(pt.gait), Entity{}, FALSE, 0, 0.5f);
+        TASK::TASK_GO_TO_COORD_ANY_MEANS(me, to, static_cast<float>(pt.gait), Entity{}, FALSE, 0, g_cfg.anyMeansRange);
         g_at.lastOrder = now;
     }
     // Jumps, spread over the part.
+    if (g_at.jumpKeyAt && now >= g_at.jumpKeyAt) {
+        g_at.jumpKeyAt = 0;
+        std::string on;
+        for (int i = 0; i < 600; ++i)
+            if (TASK::GET_IS_TASK_ACTIVE(me, i)) on += " " + std::to_string(i);
+        logf("autotest: standing jump: front %d, tasks on:%s; pressing B", gameInFront() ? 1 : 0, on.c_str());
+        atKey(true);
+        g_at.keyVk = 'B';
+        g_at.keyDown = true;
+        g_at.keyUpAt = now + 120;
+    }
     if (pt.jumps && g_at.jumpsDone < pt.jumps && in > static_cast<uint64_t>(g_at.jumpsDone + 1) * pt.ms / (pt.jumps + 1)) {
         ++g_at.jumpsDone;
-        if (gameInFront()) {
-            // Our walk order would swallow the key: let go of it for the jump.
-            if (pt.gait) {
-                TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
-                g_at.lastOrder = now + 700;
-            }
+        if (!pt.gait && gameInFront()) {
+            // Standing: no orders at all for a second, then the key.
+            TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+            g_at.jumpKeyAt = now + 1000;
+        } else if (gameInFront()) {
+            // Any order still on us (a walk order, or the last part's when this one stands) swallows the key:
+            // let go of it for the jump.
+            TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+            if (pt.gait) g_at.lastOrder = now + 700;
             atKey(true);
             g_at.keyVk = 'B';
             g_at.keyDown = true;
