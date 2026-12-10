@@ -47,6 +47,42 @@ add_ace group.admin command allow    # every command, these included
 
 The command runs once the script that asked has returned, so a resource may restart itself.
 
+## Interaction prompts
+
+GTA VI's `UI_PROMPT_*` natives register a prompt and answer as if it worked, but draw nothing (tested in game,
+2026-12-10). VI:MP draws prompts in its own overlay instead, with the game's look: a white rounded key with its
+letter in black, and the action to its right in white capitals with a soft shadow (`kit::prompt` in
+`client/ui_kit.h`, drawn by `client/ui.h`).
+
+```lua
+local id = AddInteractionPrompt({
+    coords = vector3(x, y, z),   -- or entity = handle, or player = serverId
+    offset = vector3(0, 0, 1),   -- with entity or player: added to its position
+    key = 'F',                   -- a RegisterKeyMapping keyboard name: 'E', 'G', 'F5', 'RETURN'...
+    text = 'Examine',
+    distance = 2.0,              -- nearer: the key and the text, and the key works
+    range = 10.0,                -- nearer: a small dot, fading in
+    onPress = function(id) end,  -- optional
+})
+SetInteractionPromptText(id, 'Examine again')
+if IsInteractionPromptJustPressed(id) then ... end  -- true for one tick after a press
+RemoveInteractionPrompt(id)
+AddEventHandler('vimp:promptPressed', function(id) end)  -- every press, from any resource's prompt
+
+DrawText3D(x, y, z, 'Garage 3')          -- this frame only: call it every frame, as in FiveM
+DrawPrompt3D(vector3(x, y, z), 'G', 'Grab')
+```
+
+- When several prompts are within their `distance`, only the one nearest the middle of the screen takes its key;
+  the others are drawn dimmer.
+- The key is read, not taken from the game: pressing F for a prompt also does what F does in the game. It does
+  nothing while the chat or the settings menu has the keyboard, or when the game window is not in front. A key
+  already held when the prompt comes near does not press it.
+- Prompts behind the camera or off the screen are not drawn. `DrawText3D` and `DrawPrompt3D` fade from 20 to 30 m.
+- A resource's prompts go when it stops or restarts. A resource can only change or remove its own prompts.
+- Example: `testdata/example/resources/prompts` (an "Examine" prompt 2 m ahead of where you spawn, "Wave" over every
+  other player). `scripts_test --prompts` checks the API without a server or the game.
+
 ## Status
 
 | Part | Status |
@@ -63,6 +99,7 @@ The command runs once the script that asked has returned, so a resource may rest
 | `restart`, `ensure`, `start`, `stop`, `refresh` while the server runs; `vimp_autoreload` | done (`server/src/manager.rs`) |
 | ACE permissions | done (`server/src/ace.rs`) |
 | Client scripts in vimp.asi | done (`client/scripts.cpp`) |
+| Interaction prompts: AddInteractionPrompt, RemoveInteractionPrompt, SetInteractionPromptText, IsInteractionPromptJustPressed, DrawText3D, DrawPrompt3D | done, drawn by VI:MP's overlay; not yet seen in game |
 | JS scripts | no (skipped with a warning) |
 | Voice (Mumble* functions) | state only, no audio yet |
 | NUI (resource HTML pages) | not yet |
