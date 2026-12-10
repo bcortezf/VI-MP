@@ -9,8 +9,13 @@
 // - Once: no random trains, boats or police cars.
 // - Once the world is up, then every 60 s: CLEAR_AREA around us (the game's own people and cars; mission entities,
 //   which our copies of players and their cars and the cars we drive are, stay).
-// - The measure: "population: N people, M vehicles" in vimp.log from the game's entity pools (used slots,
-//   players and copies included), before the first clear, 10 s after it, and every 60 s.
+// - Also every frame the ambient traffic's range at 0, and once DISABLE_AMBIENT_ROAD_POPULATION (VI's own
+//   natives; guarded, their arguments are a guess). The density natives alone did not lower anything in the test
+//   of 2026-12-10 (52 people and 42 vehicles in the pools at the start, 191 and 278 an hour later).
+// - The measure: "population: N people, M vehicles within 150 m (pools P, V)" in vimp.log: the game's entity
+//   pools walked, each entity's position read where our own ped's is (found once by looking for our coordinates
+//   in it), so it counts what the player can see; players and our copies included. Before the first clear, 10 s
+//   after it, and every 60 s.
 #pragma once
 
 namespace population {
@@ -20,13 +25,62 @@ struct State {
     uint64_t upSince = 0, lastClear = 0, lastCount = 0;
     int clears = 0;
     bool afterLogged = false;
+    int posAt = -1;       // where an entity keeps its position (-1: not looked for, -2: not found)
+    bool roadsOff = false;
 } g;
 
-void count(const char* when) {
-    int peds = 0, vehs = 0, read = 0;
-    poolModels(3, 0, peds, read);  // maxSlots 0: just the pool's used count
-    poolModels(2, 0, vehs, read);
-    logf("population: %d people, %d vehicles (%s)", peds, vehs, when);
+// Our ped's position inside its entity: the first offset holding three floats within 0.3 m of our coordinates.
+void findPos(Ped me) {
+    uintptr_t e = resolveEntity(&me);
+    Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    g.posAt = -2;
+    if (!e) return;
+    for (int o = 0x40; o < 0x400; o += 4) {
+        float x = 0, y = 0, z = 0;
+        if (!readF32(e + o, x) || !readF32(e + o + 4, y) || !readF32(e + o + 8, z)) break;
+        if (std::fabs(x - at.x) < 0.3f && std::fabs(y - at.y) < 0.3f && std::fabs(z - at.z) < 0.3f) {
+            g.posAt = o;
+            break;
+        }
+    }
+    if (g.posAt >= 0) logf("population: an entity's position is at +0x%X (from our ped)", g.posAt);
+    else logf("population: our position not found in our entity; counting whole pools");
+}
+
+int nearCount(int type, const Vector3& at, float radius, int& total) {
+    auto all = poolEntries(type, 8192);
+    total = static_cast<int>(all.size());
+    if (g.posAt < 0) return total;
+    int n = 0;
+    for (uintptr_t e : all) {
+        float x = 0, y = 0, z = 0;
+        if (!readF32(e + g.posAt, x) || !readF32(e + g.posAt + 4, y) || !readF32(e + g.posAt + 8, z)) continue;
+        float dx = x - at.x, dy = y - at.y, dz = z - at.z;
+        n += dx * dx + dy * dy + dz * dz <= radius * radius;
+    }
+    return n;
+}
+
+void count(Ped me, const char* when) {
+    if (g.posAt == -1) findPos(me);
+    Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    int pedsAll = 0, vehsAll = 0;
+    int peds = nearCount(3, at, 150.f, pedsAll), vehs = nearCount(2, at, 150.f, vehsAll);
+    logf("population: %d people, %d vehicles within 150 m (pools %d, %d) (%s)", peds, vehs, pedsAll, vehsAll, when);
+}
+
+// VI's own switches for traffic; guarded, as their arguments are a guess (GTAVI-Native-Database).
+bool guardedRoadsOff() {
+    __try {
+        vh::invoke<void>(0x577DA37A39233D5Cull, TRUE, TRUE);  // DISABLE_AMBIENT_ROAD_POPULATION
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedVehicleRange() {
+    __try {
+        vh::invoke<void>(0xFA3FF61B2CBDA50Cull, 0.0f);  // SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 void clearAround(Ped me) {
@@ -38,6 +92,7 @@ void clearAround(Ped me) {
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     float p[3] = {at.x, at.y, at.z};
     bool ok = clearArea(p, 400.0f);
+    if (!(freeroam::g.on && freeroam::g.cars >= 0)) guardedRoadsOff();  // again: a script may have turned it back on
     ++g.clears;
     if (!ok || g.clears <= 2) logf("population: cleared 400 m around us%s", ok ? "" : " (CLEAR_AREA failed, guarded)");
 }
@@ -56,6 +111,15 @@ void step(Ped me, uint64_t now) {
         VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.0f);
         VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.0f);
         VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.0f);
+        static bool rangeOk = true;
+        if (rangeOk && !guardedVehicleRange()) {
+            rangeOk = false;
+            logf("population: SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME failed (guarded); not called again");
+        }
+        if (!g.roadsOff) {
+            g.roadsOff = true;
+            logf("population: DISABLE_AMBIENT_ROAD_POPULATION %s", guardedRoadsOff() ? "called" : "failed (guarded)");
+        }
     }
     if (!g.started) {
         g.started = true;
@@ -74,14 +138,14 @@ void step(Ped me, uint64_t now) {
     if (!g.upSince) g.upSince = now;
     if (now - g.upSince < 3000) return;
     if (!g.lastClear || now - g.lastClear >= 60000) {
-        count(g.lastClear ? "before clearing again" : "world up, before clearing");
+        count(me, g.lastClear ? "before clearing again" : "world up, before clearing");
         clearAround(me);
         g.lastClear = g.lastCount = now;
         g.afterLogged = false;
     }
     if (!g.afterLogged && now - g.lastClear >= 10000) {
         g.afterLogged = true;
-        count("10 s after clearing");
+        count(me, "10 s after clearing");
     }
 }
 
