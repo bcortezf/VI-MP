@@ -29,7 +29,9 @@ the mod's own interface.
 
 ## Needs
 
-- larp with its `mods\` loader (larpcity/larp), game build 1.0.2.1.
+- A game layer running GTA VI 1.0.2.1: larp (larpcity/larp) or a fork of it (larp-amd, GIMZZY's...), VIctory or a
+  fork of it (Raptor...), or Darner. `vimp.exe` finds which one is in the folder you give it; see
+  [docs/RUNTIMES.md](docs/RUNTIMES.md). larp is the one VI:MP is tested on.
 - ViceHook from the `larp-support` branch of https://github.com/ACDevkit/vicehook (MIT), built with CMake + MSVC.
 - Rust (cargo) and Visual Studio 2022 Build Tools with CMake.
 

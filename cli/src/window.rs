@@ -280,17 +280,18 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
         .collect();
 
     let profile = profile_name(ctx);
-    let game = match ctx.larp(None) {
-        Ok(larp) => match game_exe(ctx, &larp, None) {
-            Ok(_) => Some(format!("larp · {}", folder_name(&larp))),
-            Err(_) => Some(format!("larp · {} · game exe not found", folder_name(&larp))),
+    let rt = ctx.runtime(None, None);
+    let game = match &rt {
+        Ok(rt) => match game_exe(ctx, rt, None) {
+            Ok(_) => Some(rt.label()),
+            Err(_) => Some(format!("{} · game exe not found", rt.label())),
         },
         Err(_) => None,
     };
-    // The client in larp\mods, as Connect will find it.
-    let (client, vicehook) = match ctx.larp(None) {
-        Ok(larp) => {
-            let st = crate::client_state(ctx, &larp);
+    // The client in the layer's mods, as Connect will find it.
+    let (client, vicehook) = match &rt {
+        Ok(rt) => {
+            let st = crate::client_state(ctx, rt);
             let word = |i: usize| -> String {
                 let (_, w, fixable) = st[i];
                 match (w, fixable) {
@@ -300,7 +301,9 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
                     (w, _) => w.into(),
                 }
             };
-            (Some(format!("vimp.asi {}", word(1))), Some(word(0)))
+            // ViceHook's loader, when the layer needs one, is part of ViceHook's line.
+            let vh = if st.len() > 2 { format!("{} · loader {}", word(0), word(2)) } else { word(0) };
+            (Some(format!("vimp.asi {}", word(1))), Some(vh))
         }
         Err(_) => (None, None),
     };
@@ -419,7 +422,7 @@ fn host_cfg_from(msg: &str, base: HostCfg) -> (HostCfg, Vec<String>) {
 // ---- settings and profiles ------------------------------------------------------------------------
 
 /// The keys of config.ini the Settings screen edits. The graphics ones are passed to `vimp play`.
-const SETTINGS: [&str; 10] = ["name", "larp", "game", "resolution", "upscaler", "quality", "fg", "controls", "auto_update", "update_channel"];
+const SETTINGS: [&str; 11] = ["name", "larp", "runtime", "game", "resolution", "upscaler", "quality", "fg", "controls", "auto_update", "update_channel"];
 const PLAY_OPTIONS: [(&str, &str); 5] =
     [("resolution", "--resolution"), ("upscaler", "--upscaler"), ("quality", "--quality"), ("fg", "--fg"), ("controls", "--controls")];
 
@@ -455,9 +458,9 @@ const GAME_SETTINGS: [(&str, &str); 13] = [
     ("voice_output_device", ""),
 ];
 
-/// The client's vimp.ini: in the mods folder of the larp the launcher plays with.
+/// The client's vimp.ini: in the mods folder of the game layer the launcher plays with.
 fn game_ini(ctx: &Ctx) -> Option<std::path::PathBuf> {
-    ctx.larp(None).ok().map(|l| l.join("mods").join("vimp.ini"))
+    ctx.runtime(None, None).ok().map(|rt| rt.mods.join("vimp.ini"))
 }
 
 /// Checks one in-game setting; the value as it goes in vimp.ini.
@@ -506,8 +509,9 @@ fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
     let one_of = |opts: &[&str]| if opts.contains(&v) { Ok(Some(v.to_string())) } else { Err(format!("{key}: {v} is not one of {}", opts.join(", "))) };
     match key {
         "name" => Ok(Some(clean_name(v)).filter(|n| !n.is_empty())),
-        "larp" if crate::is_larp(std::path::Path::new(v)) => Ok(Some(v.to_string())),
-        "larp" => Err(format!("{v} is not a larp folder (it needs bin\\larp.exe)")),
+        "larp" if crate::is_layer(std::path::Path::new(v)) => Ok(Some(v.to_string())),
+        "larp" => Err(format!("{v} is not a game folder VI:MP knows (bin\\larp.exe, bin\\darner.exe or victory.exe)")),
+        "runtime" => crate::Family::parse(v).map(|f| f.map(|f| f.word().to_string())),
         "game" if std::path::Path::new(v).is_file() => Ok(Some(v.to_string())),
         "game" => Err(format!("{v} is not a file")),
         "resolution" => match v.split_once('x') {
@@ -526,10 +530,6 @@ fn check_setting(key: &str, value: &str) -> Result<Option<String>, String> {
         "update_channel" => one_of(&["beta"]),
         _ => Err(format!("unknown setting {key}")),
     }
-}
-
-fn folder_name(p: &std::path::Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
 fn profile_name(ctx: &Ctx) -> String {
@@ -844,10 +844,11 @@ impl Host {
             "browse" => {
                 let what = field(msg, "what").unwrap_or_default();
                 let picked = match what.as_str() {
-                    "larp" => pick_file("larp.exe\0larp.exe\0\0", "Pick larp.exe (in larp's bin folder)").map(|p| {
-                        let bin = p.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-                        if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { bin.parent().map(std::path::Path::to_path_buf).unwrap_or(bin) } else { bin }
-                    }),
+                    "larp" => pick_file(
+                        "Game layer (larp, VIctory, Darner)\0larp.exe;victory.exe;darner.exe\0\0",
+                        "Pick the game layer's program: larp.exe (larp and its forks), victory.exe or darner.exe",
+                    )
+                    .map(|p| crate::runtime::detect(&p, None).map(|(_, root, _)| root).unwrap_or_else(|_| p.parent().map(std::path::Path::to_path_buf).unwrap_or_default())),
                     "game" => pick_file("GTA VI\0game_scarlett_master.exe\0Programs\0*.exe\0\0", "Pick game_scarlett_master.exe"),
                     "resources" => pick_folder("Pick the resources folder (the one with a folder per resource)"),
                     _ => None,
@@ -987,17 +988,18 @@ impl Host {
         }
     }
 
-    /// On opening: ViceHook.dll and vimp.asi go into larp\mods if they are missing or another version, so
-    /// Connect finds them ready. Says so when it copied something or cannot.
+    /// On opening: ViceHook.dll and vimp.asi go into the layer's mods if they are missing or another version
+    /// (and ViceHook's loader beside its program, if it needs one), so Connect finds them ready. Says so when it
+    /// copied something or cannot.
     fn check_client(&self) {
         let ctx = Ctx::load();
-        let Ok(larp) = ctx.larp(None) else { return };
-        match crate::install_parts(&ctx, &larp, false) {
+        let Ok(rt) = ctx.runtime(None, None) else { return };
+        match crate::install_parts(&ctx, &rt, false) {
             Ok(parts) => {
                 let copied: Vec<&str> = parts.iter().filter(|(_, p)| *p == crate::Part::Copied).map(|(n, _)| *n).collect();
                 let held: Vec<&str> = parts.iter().filter(|(_, p)| *p == crate::Part::InUse).map(|(n, _)| *n).collect();
                 if !copied.is_empty() {
-                    self.notice("ok", &format!("Installed {} in {}.", copied.join(" and "), larp.join("mods").display()));
+                    self.notice("ok", &format!("Installed {} for {} ({}).", copied.join(" and "), rt.label(), rt.mods.display()));
                 }
                 if !held.is_empty() {
                     self.notice("bad", &format!("An open game holds an older {}. Close it before you connect; VI:MP updates it then.", held.join(" and ")));

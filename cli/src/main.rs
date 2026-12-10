@@ -1,8 +1,10 @@
 //! `vimp`: everything around the game for VI:MP, from a terminal or from a launcher.
 //!
 //! - `vimp servers`: the saved servers, each asked who it is (INFO), with players and ping.
-//! - `vimp install` / `remove` / `status`: the client (ViceHook.dll, vimp.asi, vimp.ini) in larp's mods folder.
-//! - `vimp play [server]`: installs, then starts larp with the graphics asked for and the server, name and
+//! - `vimp install` / `remove` / `status`: the client (ViceHook.dll, vimp.asi, vimp.ini) in the game layer's mods
+//!   folder. The layer is larp (or a fork of it), VIctory (Raptor...) or Darner, found in the folder config `larp`
+//!   names, or a custom command (runtime.rs).
+//! - `vimp play [server]`: installs, then starts the layer with the graphics asked for and the server, name and
 //!   mode (freeroam by default) for the client. A launcher passes its own graphics as LARP_* variables
 //!   (they are kept) or as flags; `vimp` adds the multiplayer part.
 //! - `vimp host` / `bots`: vimp-server and vimp-bot, beside vimp.exe.
@@ -15,6 +17,7 @@
 mod audio;
 mod hostcfg;
 mod ini;
+mod runtime;
 mod update;
 #[cfg(windows)]
 mod window;
@@ -26,19 +29,23 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use ini::Ini;
+use runtime::{Family, Runtime};
 use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
 
 const USAGE: &str = "\
-vimp: VI:MP for larp (GTA VI multiplayer)
+vimp: VI:MP for larp, its forks, VIctory and Darner (GTA VI multiplayer)
 
   vimp                                   the window: servers on this PC, the network and saved ones
   vimp servers [--json] [--timeout ms]   saved servers, with name, players and ping
   vimp servers add <name> <host[:port]>
   vimp servers remove <name>
   vimp info <host[:port]> [--json]       ask one server
-  vimp install [--larp DIR]              copy ViceHook.dll, vimp.asi (and vimp.ini once) into DIR\\mods
+  vimp install [--larp DIR]              copy ViceHook.dll, vimp.asi (and vimp.ini once) into the layer's mods
   vimp remove  [--larp DIR]              take them out
   vimp status  [--larp DIR] [--json]     is VI:MP installed there, and up to date?
+  (--larp DIR: the game layer's folder or program: larp, a larp fork, VIctory or Darner; --runtime
+   auto|larp|victory|darner|custom picks one: `vimp config runtime ...`; custom also needs runtime_command,
+   with {game} for the game exe, and runtime_mods)
   vimp play [server] [options]           install, then start the game connected
   vimp host [--lan] [--port 7788] [--name N] [--spawn x,y,z[,h]] [--max 32] [--password P] [--cfg FILE]
                                          run vimp-server here (--cfg: a server.cfg, e.g. the window's Host server one)
@@ -52,7 +59,8 @@ vimp: VI:MP for larp (GTA VI multiplayer)
 
 play options:
   server               a saved name, host or host:port (default: config server, else 127.0.0.1:7788)
-  --larp DIR           larp folder (with bin\\larp.exe)          --game EXE   game_scarlett_master.exe
+  --larp DIR           the layer's folder (bin\\larp.exe, victory.exe...)  --game EXE   game_scarlett_master.exe
+  --runtime F          auto (default), larp, victory, darner or custom
   --name NAME          your name over your head (default: config name, else this PC's name)
   --password P         the server's password, for a locked server
   --freeroam | --story freeroam (default): the client turns the story off and starts you where the
@@ -60,19 +68,21 @@ play options:
   --resolution WxH     e.g. 2560x1440 or 4k      --fps N        frame rate cap
   --upscaler off|dlss|fsr|dittosr                --quality native|quality|balanced|performance|...
   --fg off|2x|3x|4x    frame generation          --fg-gen dlss|fsr|mvfg|ditto
-  --controls mnk|pad   --console x|s             --data DIR --cache DIR   larp's save and cache folders
+  --controls mnk|pad   --console x|s             --data DIR --cache DIR   the layer's save and cache folders
   --save               freeroam starting from your save (default in freeroam: no save game, a data
-                       folder of VI:MP's own, <larp>\\vimp\\<name>\\data, made once from larp's without
-                       the saves; settings and profile kept, the game's autosaves there cleared on
-                       every start, your story is never touched)
+                       folder of VI:MP's own, <larp>\\vimp\\<name>\\data or, for VIctory and Darner,
+                       %LOCALAPPDATA%\\ViMP\\<layer>\\<name>\\data, made once from the layer's without the
+                       saves; settings and profile kept, the game's autosaves there cleared on every
+                       start, your story is never touched)
   --set KEY=VALUE      any variable for the game (LARP_PERF_OVERLAY=1...)
   --vimp key=value     any client setting of vimp.ini for this start (debug=0, tags=0...)
-  --log FILE           larp's output (default: <larp>\\vimp-play-<name>.log; -2, -3... if in use)
+  --log FILE           the layer's output (default: <folder>\\vimp-play-<name>.log; -2, -3... if in use)
   --wait               stay until the game ends (a launcher can then stop it by stopping vimp)
   --no-install         start without copying the client
   --dry-run            print what would start, start nothing
-  -- ARGS              more arguments for larp.exe run (e.g. --stream-budget 4096)
+  -- ARGS              more arguments for the layer's `run` (e.g. --stream-budget 4096)
 Ray tracing: larp always uses the host's on NVIDIA; there is no switch.
+The graphics options are larp's and Darner's (LARP_*, DARNER_*); VIctory forks take their own with --set.
 ";
 
 fn fail(msg: impl AsRef<str>) -> ExitCode {
@@ -153,22 +163,40 @@ impl Ctx {
         [d.join("vimp.ini.example"), d.join(r"..\..\client\vimp.ini.example")].into_iter().find(|p| p.exists())
     }
 
-    /// The larp folder: --larp, the config's, else the usual test folder if it is there.
-    fn larp(&self, given: Option<String>) -> Result<PathBuf, String> {
+    /// ViceHook's loader (xinput1_4.dll), for a layer with no mods loader of its own: in `loader\` beside
+    /// vimp.exe (a release), or ViceHook's build.
+    fn loader(&self) -> Option<PathBuf> {
+        let d = exe_dir();
+        self.find(
+            "loader",
+            &[
+                d.join("loader").join("xinput1_4.dll"),
+                d.join(r"..\..\..\vicehook\build\Release\xinput1_4.dll"),
+                d.join(r"..\..\..\vicehook\build\loader\Release\xinput1_4.dll"),
+            ],
+        )
+    }
+
+    /// The game layer: --larp (a folder or a program), the config's `larp`, else VIMP_LARP; its family from
+    /// --runtime, the config's `runtime`, else found in the folder.
+    fn runtime(&self, given: Option<String>, family: Option<String>) -> Result<Runtime, String> {
+        let want = Family::parse(&family.or_else(|| self.get("runtime")).unwrap_or_default())?;
         let p = given
             .or_else(|| self.get("larp"))
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("VIMP_LARP").map(PathBuf::from).filter(|p| is_larp(p)))
-            .ok_or("no larp folder: pass --larp DIR or run `vimp config larp DIR`")?;
-        if !is_larp(&p) {
-            return Err(format!("{} is not a larp folder (no bin\\larp.exe)", p.display()));
-        }
-        Ok(p)
+            .or_else(|| std::env::var_os("VIMP_LARP").map(PathBuf::from).filter(|p| p.exists()));
+        let p = match (p, want) {
+            (Some(p), _) => p,
+            (None, Some(Family::Custom)) => exe_dir(),
+            (None, _) => return Err("no game folder: pass --larp DIR or run `vimp config larp DIR` (larp, VIctory or Darner)".into()),
+        };
+        Runtime::open(&p, want, self.get("runtime_command"), self.get("runtime_mods"))
     }
 }
 
-fn is_larp(p: &Path) -> bool {
-    p.join("bin").join("larp.exe").is_file()
+/// Whether `p` is a game layer's folder or program VI:MP knows (any family).
+fn is_layer(p: &Path) -> bool {
+    runtime::detect(p, None).is_ok()
 }
 
 // ---- install ------------------------------------------------------------------------------------
@@ -219,13 +247,37 @@ fn client_files(ctx: &Ctx) -> [(&'static str, Option<PathBuf>); 2] {
     [("ViceHook.dll", ctx.vicehook()), ("vimp.asi", ctx.asi())]
 }
 
-/// What the client in larp\mods looks like, without changing anything: one word per file for people
+/// The name of ViceHook's loader, beside the layer's program.
+const LOADER: &str = "xinput1_4.dll";
+
+/// Where the loader goes: beside the layer's program (Windows takes that copy of xinput1_4.dll first).
+fn loader_path(rt: &Runtime) -> PathBuf {
+    rt.exe.parent().map(Path::to_path_buf).unwrap_or_default().join(LOADER)
+}
+
+/// Whether `p` is ViceHook's loader (and not some other xinput1_4.dll, such as a layer's own proxy).
+/// The loader keeps its strings as UTF-16 (wide Windows paths), so both encodings are checked.
+fn is_our_loader(p: &Path) -> bool {
+    runtime::file_has(p, "ViceHookLoader") || runtime::file_has(p, "ViceHook.dll")
+}
+
+/// The files of the client for this layer: ViceHook.dll and vimp.asi in its mods folder, and ViceHook's loader
+/// beside its program when it has no mods loader of its own.
+fn client_targets(ctx: &Ctx, rt: &Runtime) -> Vec<(&'static str, Option<PathBuf>, PathBuf)> {
+    let mut v: Vec<(&'static str, Option<PathBuf>, PathBuf)> =
+        client_files(ctx).into_iter().map(|(name, src)| (name, src, rt.mods.join(name))).collect();
+    if rt.loader {
+        v.push((LOADER, ctx.loader(), loader_path(rt)));
+    }
+    v
+}
+
+/// What the client in the layer's mods looks like, without changing anything: one word per file for people
 /// (`ready`, `missing`, `other version`, `installed`), and whether Connect can fix what is wrong.
-fn client_state(ctx: &Ctx, larp: &Path) -> Vec<(&'static str, &'static str, bool)> {
-    client_files(ctx)
+fn client_state(ctx: &Ctx, rt: &Runtime) -> Vec<(&'static str, &'static str, bool)> {
+    client_targets(ctx, rt)
         .into_iter()
-        .map(|(name, src)| {
-            let dst = larp.join("mods").join(name);
+        .map(|(name, src, dst)| {
             match (src, dst.is_file()) {
                 (Some(s), true) if same_file(&s, &dst) => (name, "ready", true),
                 (Some(_), true) => (name, "other version", true),
@@ -242,21 +294,33 @@ fn missing_source(name: &str) -> String {
         "ViceHook.dll" => "ViceHook.dll is missing: VI:MP brings it beside vimp.exe (it is in the zip). Put it back \
                            there, or point `vimp config vicehook <file>` at one"
             .into(),
+        LOADER => "xinput1_4.dll (ViceHook's loader) is missing: this game layer loads no mods by itself, and VI:MP \
+                   brings the loader in loader\\ beside vimp.exe. Put it back there, or point `vimp config loader <file>` \
+                   at one (ViceHook's ViceHookLoader target)"
+            .into(),
         _ => "vimp.asi is missing: VI:MP brings it beside vimp.exe (it is in the zip). Put it back there, or point \
               `vimp config asi <file>` at one"
             .into(),
     }
 }
 
-/// Puts ViceHook.dll and vimp.asi into larp\mods when they are missing or another version (and vimp.ini once).
-/// With `strict` (before starting the game), a running game that holds an old copy is an error: the new game
-/// would load the old one.
-fn install_parts(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<(&'static str, Part)>, String> {
-    let mods = larp.join("mods");
+/// Puts ViceHook.dll and vimp.asi into the layer's mods when they are missing or another version (and vimp.ini
+/// once), and ViceHook's loader beside its program if it needs one. With `strict` (before starting the game), a
+/// running game that holds an old copy is an error: the new game would load the old one.
+fn install_parts(ctx: &Ctx, rt: &Runtime, strict: bool) -> Result<Vec<(&'static str, Part)>, String> {
+    // Refuse a foreign loader before copying anything, so a refused install leaves the layer as it was.
+    let lp = loader_path(rt);
+    if rt.loader && lp.is_file() && !is_our_loader(&lp) {
+        return Err(format!(
+            "{} is not ViceHook's loader (another mod's?): VI:MP needs its own there to load ViceHook. Move that \
+             one away, then connect again",
+            lp.display()
+        ));
+    }
+    let mods = rt.mods.clone();
     std::fs::create_dir_all(&mods).map_err(|e| format!("cannot make {}: {e}", mods.display()))?;
     let mut parts = Vec::new();
-    for (name, src) in client_files(ctx) {
-        let dst = mods.join(name);
+    for (name, src, dst) in client_targets(ctx, rt) {
         let part = match src {
             Some(src) => match copy_if_changed(&src, &dst) {
                 Ok(Copied::Same) => Part::Same,
@@ -266,7 +330,7 @@ fn install_parts(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<(&'static s
                     return Err(format!(
                         "cannot put {name} in {}: Windows refused (a read-only file or a protected folder?). Copy it \
                          there yourself from {}",
-                        mods.display(),
+                        dst.parent().unwrap_or(&mods).display(),
                         src.display()
                     ))
                 }
@@ -293,8 +357,8 @@ fn install_parts(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<(&'static s
 }
 
 /// install_parts() as lines for people.
-fn install(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<String>, String> {
-    Ok(install_parts(ctx, larp, strict)?
+fn install(ctx: &Ctx, rt: &Runtime, strict: bool) -> Result<Vec<String>, String> {
+    Ok(install_parts(ctx, rt, strict)?
         .into_iter()
         .map(|(name, part)| match part {
             Part::Same => format!("{name}: up to date"),
@@ -306,14 +370,14 @@ fn install(ctx: &Ctx, larp: &Path, strict: bool) -> Result<Vec<String>, String> 
 }
 
 fn cmd_install(ctx: &Ctx, a: &mut Args) -> ExitCode {
-    let larp = match ctx.larp(a.opt("--larp")) {
-        Ok(l) => l,
+    let rt = match ctx.runtime(a.opt("--larp"), a.opt("--runtime")) {
+        Ok(r) => r,
         Err(e) => return fail(e),
     };
     a.done();
-    match install(ctx, &larp, false) {
+    match install(ctx, &rt, false) {
         Ok(notes) => {
-            println!("VI:MP in {}", larp.join("mods").display());
+            println!("VI:MP in {} ({})", rt.mods.display(), rt.label());
             notes.iter().for_each(|n| println!("  {n}"));
             ExitCode::SUCCESS
         }
@@ -322,13 +386,17 @@ fn cmd_install(ctx: &Ctx, a: &mut Args) -> ExitCode {
 }
 
 fn cmd_remove(ctx: &Ctx, a: &mut Args) -> ExitCode {
-    let larp = match ctx.larp(a.opt("--larp")) {
-        Ok(l) => l,
+    let rt = match ctx.runtime(a.opt("--larp"), a.opt("--runtime")) {
+        Ok(r) => r,
         Err(e) => return fail(e),
     };
     a.done();
-    for f in ["ViceHook.dll", "vimp.asi", "vimp.ini"] {
-        let p = larp.join("mods").join(f);
+    let mut files: Vec<PathBuf> = ["ViceHook.dll", "vimp.asi", "vimp.ini"].iter().map(|f| rt.mods.join(f)).collect();
+    // The loader only if it is ours (another mod may have put an xinput1_4.dll there).
+    if is_our_loader(&loader_path(&rt)) {
+        files.push(loader_path(&rt));
+    }
+    for p in files {
         if p.exists() {
             if let Err(e) = std::fs::remove_file(&p) {
                 return fail(format!("cannot remove {}: {e} (is the game running?)", p.display()));
@@ -341,12 +409,12 @@ fn cmd_remove(ctx: &Ctx, a: &mut Args) -> ExitCode {
 
 fn cmd_status(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let json = a.flag("--json");
-    let larp = match ctx.larp(a.opt("--larp")) {
-        Ok(l) => l,
+    let rt = match ctx.runtime(a.opt("--larp"), a.opt("--runtime")) {
+        Ok(r) => r,
         Err(e) => return fail(e),
     };
     a.done();
-    let mods = larp.join("mods");
+    let mods = rt.mods.clone();
     let state = |src: Option<PathBuf>, name: &str| -> &'static str {
         let dst = mods.join(name);
         match (src, dst.exists()) {
@@ -357,15 +425,32 @@ fn cmd_status(ctx: &Ctx, a: &mut Args) -> ExitCode {
         }
     };
     let (asi, vh) = (state(ctx.asi(), "vimp.asi"), state(ctx.vicehook(), "ViceHook.dll"));
-    let installed = asi != "missing" && vh != "missing";
+    let loader = if !rt.loader {
+        "not needed"
+    } else {
+        let lp = loader_path(&rt);
+        match (ctx.loader(), lp.exists()) {
+            (_, false) => "missing",
+            (_, true) if !is_our_loader(&lp) => "foreign",
+            (Some(s), true) if same_file(&s, &lp) => "current",
+            (Some(_), true) => "old",
+            (None, true) => "installed",
+        }
+    };
+    let installed = asi != "missing" && vh != "missing" && (loader == "not needed" || loader != "missing" && loader != "foreign");
     if json {
         println!(
-            "{{\"larp\":{},\"installed\":{installed},\"vimp_asi\":\"{asi}\",\"vicehook\":\"{vh}\",\"ini\":{}}}",
-            jstr(&larp.display().to_string()),
+            "{{\"larp\":{},\"runtime\":\"{}\",\"mods\":{},\"installed\":{installed},\"vimp_asi\":\"{asi}\",\"vicehook\":\"{vh}\",\"loader\":\"{loader}\",\"ini\":{}}}",
+            jstr(&rt.root.display().to_string()),
+            rt.family.word(),
+            jstr(&mods.display().to_string()),
             mods.join("vimp.ini").exists()
         );
     } else {
-        println!("{}: vimp.asi {asi}, ViceHook.dll {vh}", mods.display());
+        println!("{} ({}): vimp.asi {asi}, ViceHook.dll {vh}", mods.display(), rt.label());
+        if rt.loader {
+            println!("{}: ViceHook's loader {loader}", loader_path(&rt).display());
+        }
     }
     if installed {
         ExitCode::SUCCESS
@@ -553,15 +638,13 @@ fn server_address(ctx: &Ctx, given: Option<String>) -> String {
     }
 }
 
-/// The game exe: --game, the config's, larp\game-dir.txt.
-fn game_exe(ctx: &Ctx, larp: &Path, given: Option<String>) -> Result<PathBuf, String> {
+/// The game exe: --game, the config's, the one the layer knows (larp's game-dir.txt, Raptor's game-path.txt).
+fn game_exe(ctx: &Ctx, rt: &Runtime, given: Option<String>) -> Result<PathBuf, String> {
     if let Some(g) = given.or_else(|| ctx.get("game")) {
         let p = PathBuf::from(g);
         return if p.is_file() { Ok(p) } else { Err(format!("{} not found", p.display())) };
     }
-    let dir = std::fs::read_to_string(larp.join("game-dir.txt")).unwrap_or_default();
-    let p = PathBuf::from(dir.lines().next().unwrap_or("").trim()).join("game_scarlett_master.exe");
-    if p.is_file() {
+    if let Some(p) = rt.known_game() {
         Ok(p)
     } else if let Some(g) = std::env::var_os("VIMP_GAME").map(PathBuf::from).filter(|p| p.is_file()) {
         Ok(g)
@@ -578,10 +661,12 @@ fn quote(s: &str) -> String {
 }
 
 fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
+    // The flags, by the layers' common names (RESOLUTION...); each becomes the layer's own variable below.
+    let mut flags: Vec<(String, String)> = Vec::new();
+    let mut put = |k: &str, v: String| flags.push((k.to_string(), v));
     let mut set: Vec<(String, String)> = Vec::new();
-    let mut put = |k: &str, v: String| set.push((k.to_string(), v));
-    let larp = match ctx.larp(a.opt("--larp")) {
-        Ok(l) => l,
+    let rt = match ctx.runtime(a.opt("--larp"), a.opt("--runtime")) {
+        Ok(r) => r,
         Err(e) => return fail(e),
     };
     let game = a.opt("--game");
@@ -590,44 +675,44 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let freeroam = a.flag("--freeroam") || !story;
     let console = a.opt("--console").unwrap_or_else(|| ctx.get("console").unwrap_or_else(|| "x".into()));
     // One log per player: a second game on this PC must not fight the first one for it.
-    let log = a.opt("--log").map(PathBuf::from).unwrap_or_else(|| larp.join(format!("vimp-play-{}.log", file_word(name.as_deref()))));
+    let log = a.opt("--log").map(PathBuf::from).unwrap_or_else(|| rt.root.join(format!("vimp-play-{}.log", file_word(name.as_deref()))));
     let wait = a.flag("--wait");
     let dry = a.flag("--dry-run");
     let no_install = a.flag("--no-install");
     let keep_save = a.flag("--save");
     let fresh = a.flag("--fresh") || (freeroam && !keep_save);
     if let Some(v) = a.opt("--resolution") {
-        put("LARP_RESOLUTION", v);
+        put("RESOLUTION", v);
     }
     if let Some(v) = a.opt("--fps") {
-        put("LARP_FRAME_RATE", v);
+        put("FRAME_RATE", v);
     }
     let upscaler = a.opt("--upscaler");
     if let Some(v) = &upscaler {
-        put("LARP_UPSCALER", v.clone());
+        put("UPSCALER", v.clone());
     }
     if let Some(v) = a.opt("--quality") {
-        put("LARP_UPSCALER_SCALE", v);
+        put("UPSCALER_SCALE", v);
     }
     let fg = a.opt("--fg");
     let fg_gen = a.opt("--fg-gen");
     match fg.as_deref() {
-        Some("off") => put("LARP_FRAME_GENERATION", String::new()),
+        Some("off") => put("FRAME_GENERATION", String::new()),
         Some(v) => {
-            put("LARP_FRAME_GENERATION", v.to_string());
-            put("LARP_FRAME_GENERATOR", fg_gen.clone().unwrap_or_else(|| "dlss".into()));
+            put("FRAME_GENERATION", v.to_string());
+            put("FRAME_GENERATOR", fg_gen.clone().unwrap_or_else(|| "dlss".into()));
         }
         None => {}
     }
     if let Some(v) = a.opt("--controls") {
-        put("LARP_PROMPTS", if v == "mnk" { "keys".into() } else { "xbox".into() });
-        put("LARP_CONTROLS", v);
+        put("PROMPTS", if v == "mnk" { "keys".into() } else { "xbox".into() });
+        put("CONTROLS", v);
     }
     if let Some(v) = a.opt("--data") {
-        put("LARP_DATA_DIR", v);
+        put("DATA_DIR", v);
     }
     if let Some(v) = a.opt("--cache") {
-        put("LARP_CACHE_DIR", v);
+        put("CACHE_DIR", v);
     }
     let mut vimp: Vec<(String, String)> = Vec::new();
     while let Some(kv) = a.opt("--set") {
@@ -649,55 +734,93 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let server = server_address(ctx, a.next());
     a.done();
 
-    let game = match game_exe(ctx, &larp, game) {
+    let game = match game_exe(ctx, &rt, game) {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
 
-    // The environment: what we were given (a launcher's LARP_*), then the flags, then VI:MP's.
+    // The environment: what we were given (a launcher's LARP_*), then the flags, then VI:MP's. The common names
+    // (DATA_DIR...) become the layer's (LARP_DATA_DIR, DARNER_DATA_DIR, VICTORY_DATA_DIR); a flag the layer has
+    // no variable for is said and left out.
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let inherited = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let defaults = [
-        ("LARP_DATA_DIR", larp.join("data").display().to_string()),
-        ("LARP_CACHE_DIR", larp.join("cache").display().to_string()),
-        ("LARP_RESOLUTION", "2560x1440".into()),
-        ("LARP_UPSCALER", "off".into()),
-        ("LARP_CONTROLS", "mnk".into()),
-        ("LARP_PROMPTS", "keys".into()),
-        ("NO_COLOR", "1".into()),
+    let mut defaults: Vec<(&str, String)> = vec![
+        ("RESOLUTION", "2560x1440".into()),
+        ("UPSCALER", "off".into()),
+        ("CONTROLS", "mnk".into()),
+        ("PROMPTS", "keys".into()),
     ];
+    if let Some(d) = rt.default_data() {
+        defaults.insert(0, ("DATA_DIR", d.display().to_string()));
+    }
+    if let Some(c) = rt.default_cache() {
+        defaults.insert(1, ("CACHE_DIR", c.display().to_string()));
+    }
     for (k, v) in defaults {
-        if inherited(k).is_none() {
-            env.insert(k.into(), v);
+        if let Some(var) = rt.var(k) {
+            if inherited(&var).is_none() {
+                env.insert(var, v);
+            }
         }
+    }
+    env.insert("NO_COLOR".into(), "1".into());
+    let mut ignored = Vec::new();
+    for (k, v) in flags {
+        match rt.var(&k) {
+            Some(var) => {
+                env.insert(var, v);
+            }
+            None => ignored.push(k.to_ascii_lowercase()),
+        }
+    }
+    if !ignored.is_empty() {
+        println!(
+            "  {} has no switch for {}: left out (pass the layer's own with --set)",
+            rt.label(),
+            ignored.join(", ")
+        );
     }
     for (k, v) in set {
         env.insert(k, v);
     }
     if fresh {
-        let from = env.get("LARP_DATA_DIR").cloned().or_else(|| inherited("LARP_DATA_DIR")).unwrap_or_default();
-        let to = larp.join("vimp").join(file_word(name.as_deref())).join("data");
-        if !dry {
-            if let Err(e) = fresh_data(Path::new(&from), &to) {
-                return fail(e);
+        let data_var = rt.var("DATA_DIR");
+        let from = data_var.as_ref().and_then(|v| env.get(v).cloned().or_else(|| inherited(v))).unwrap_or_default();
+        match data_var {
+            Some(var) if !from.is_empty() => {
+                let to = rt.vimp_data(&file_word(name.as_deref()));
+                if !dry {
+                    if let Err(e) = fresh_data(Path::new(&from), &to) {
+                        return fail(e);
+                    }
+                }
+                env.insert(var, to.display().to_string());
             }
+            // A custom layer: we do not know where it keeps its saves, so it plays from them.
+            _ => println!("  {}: no data folder VI:MP knows, so freeroam starts from your save", rt.label()),
         }
-        env.insert("LARP_DATA_DIR".into(), to.display().to_string());
     }
     let get = |k: &str, env: &BTreeMap<String, String>| env.get(k).cloned().or_else(|| inherited(k)).unwrap_or_default();
-    let bin = larp.join("bin");
-    let wants_dlss = get("LARP_UPSCALER", &env) == "dlss"
-        || (!get("LARP_FRAME_GENERATION", &env).is_empty() && get("LARP_FRAME_GENERATOR", &env) == "dlss");
-    if get("LARP_DLSS_PATH", &env).is_empty() {
-        let own = bin.join("dlss");
-        if own.is_dir() && std::fs::read_dir(&own).map(|mut d| d.next().is_some()).unwrap_or(false) {
-            env.insert("LARP_DLSS_PATH".into(), own.display().to_string());
-        } else if let Some(sl) = std::env::var("VIMP_STREAMLINE").ok().filter(|p| wants_dlss && Path::new(p).is_dir()) {
-            env.insert("LARP_DLSS_PATH".into(), sl);
+    let var = |k: &str| rt.var(k).unwrap_or_default();
+    if rt.family.has_graphics() {
+        let bin = rt.exe.parent().map(Path::to_path_buf).unwrap_or_default();
+        let wants_dlss = get(&var("UPSCALER"), &env) == "dlss"
+            || (!get(&var("FRAME_GENERATION"), &env).is_empty() && get(&var("FRAME_GENERATOR"), &env) == "dlss");
+        if get(&var("DLSS_PATH"), &env).is_empty() {
+            let own = bin.join("dlss");
+            if own.is_dir() && std::fs::read_dir(&own).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                env.insert(var("DLSS_PATH"), own.display().to_string());
+            } else if let Some(sl) = std::env::var("VIMP_STREAMLINE").ok().filter(|p| wants_dlss && Path::new(p).is_dir()) {
+                env.insert(var("DLSS_PATH"), sl);
+            }
         }
     }
-    if get("LARP_CONTROLS", &env) == "mnk" && get("LARP_CONTROLS_INI", &env).is_empty() && larp.join("controls.ini").is_file() {
-        env.insert("LARP_CONTROLS_INI".into(), larp.join("controls.ini").display().to_string());
+    if rt.family == Family::Larp
+        && get("LARP_CONTROLS", &env) == "mnk"
+        && get("LARP_CONTROLS_INI", &env).is_empty()
+        && rt.root.join("controls.ini").is_file()
+    {
+        env.insert("LARP_CONTROLS_INI".into(), rt.root.join("controls.ini").display().to_string());
     }
     env.insert("VIMP_SERVER".into(), server.clone());
     if let Some(n) = &name {
@@ -708,12 +831,8 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         env.insert(k, v);
     }
 
-    let mut args = format!("run {} --console series-{} --execute", quote(&game.display().to_string()), if console == "s" { "s" } else { "x" });
-    for e in &extra {
-        args.push(' ');
-        args.push_str(&if e.contains(' ') { quote(e) } else { e.clone() });
-    }
-    let larp_exe = bin.join("larp.exe");
+    let (larp_exe, args) = rt.command_line(&game, &console, &extra);
+    let what = rt.family.word();
 
     println!(
         "server {server} as {} ({})",
@@ -728,7 +847,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !no_install {
-        match install(ctx, &larp, true) {
+        match install(ctx, &rt, true) {
             Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
             Err(e) => return fail(e),
         }
@@ -752,9 +871,9 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     // Our own stdout/stderr may be a pipe a caller reads to the end: the game must not inherit it, or the
     // caller waits until the game closes.
     no_inherit_std();
-    // larp itself, not through cmd.exe: the pid is larp's, and we can see it start.
+    // The layer itself, not through cmd.exe: the pid is its own, and we can see it start.
     let mut c = Command::new(&larp_exe);
-    c.current_dir(&bin).stdin(Stdio::null()).stdout(out).stderr(err);
+    c.current_dir(larp_exe.parent().filter(|d| d.is_dir()).unwrap_or(&rt.root)).stdin(Stdio::null()).stdout(out).stderr(err);
     for (k, v) in &env {
         if v.is_empty() {
             c.env_remove(k);
@@ -786,22 +905,22 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
             match child.try_wait() {
                 // Ended well: it handed the game on (larp normally stays while the game runs; not a failure).
                 Ok(Some(st)) if st.success() => {
-                    println!("larp handed the game on and ended, log {}", log.display());
+                    println!("{what} handed the game on and ended, log {}", log.display());
                     return ExitCode::SUCCESS;
                 }
                 Ok(Some(st)) => {
                     let tail = log_tail(&log, 6);
                     return fail(format!(
-                        "larp stopped at once ({st}): the game did not start. Its log: {}{}",
+                        "{what} stopped at once ({st}): the game did not start. Its log: {}{}",
                         log.display(),
                         if tail.is_empty() { String::new() } else { format!("\n  {}", tail.join("\n  ")) }
                     ));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return fail(format!("cannot watch larp: {e}")),
+                Err(e) => return fail(format!("cannot watch {what}: {e}")),
             }
         }
-        println!("started larp (pid {}), log {}", child.id(), log.display());
+        println!("started {} (pid {}), log {}", rt.label(), child.id(), log.display());
         if wait {
             return match child.wait() {
                 Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
@@ -812,7 +931,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     }
     #[cfg(not(windows))]
     {
-        let _ = (c, wait, args);
+        let _ = (c, wait, args, what);
         fail("vimp play runs on Windows only")
     }
 }
@@ -1031,12 +1150,12 @@ fn cmd_update(ctx: &Ctx, a: &mut Args) -> ExitCode {
             if !done.kept.is_empty() {
                 println!("Yours, kept as they are: {}", done.kept.join(", "));
             }
-            // The new client goes into larp's mods now (vimp.ini there stays as it is).
+            // The new client goes into the layer's mods now (vimp.ini there stays as it is).
             let ctx = Ctx::load();
-            if let Ok(larp) = ctx.larp(None) {
-                match install(&ctx, &larp, false) {
+            if let Ok(rt) = ctx.runtime(None, None) {
+                match install(&ctx, &rt, false) {
                     Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
-                    Err(e) => println!("  larp's mods: {e}"),
+                    Err(e) => println!("  {}'s mods: {e}", rt.family.word()),
                 }
             }
             ExitCode::SUCCESS
@@ -1202,6 +1321,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tells_our_loader_by_its_wide_strings() {
+        let dir = std::env::temp_dir().join(format!("vimp-loader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ours = dir.join("ours.dll");
+        let wide: Vec<u8> = "\\ViceHook.dll".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&ours, [b"MZ\0\0".as_slice(), &wide].concat()).unwrap();
+        assert!(is_our_loader(&ours));
+        let other = dir.join("other.dll");
+        std::fs::write(&other, b"MZ some other xinput proxy").unwrap();
+        assert!(!is_our_loader(&other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn play_logs_are_per_player_and_skip_one_in_use() {
         assert_eq!(file_word(Some("Lucía R. [x]")), "LucíaRx");
@@ -1229,12 +1362,14 @@ mod tests {
         let (src, larp) = (root.join("src"), root.join("larp"));
         std::fs::create_dir_all(larp.join("bin")).unwrap();
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(larp.join("bin").join("larp.exe"), b"").unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"LARP_NO_MODS").unwrap();
         std::fs::write(src.join("ViceHook.dll"), b"vicehook 2").unwrap();
         std::fs::write(src.join("vimp.asi"), b"vimp").unwrap();
         let cfg = format!("[vimp]\nvicehook={}\nasi={}\n", src.join("ViceHook.dll").display(), src.join("vimp.asi").display());
         let ctx = Ctx { cfg: Ini::parse(&cfg), cfg_path: PathBuf::new() };
         let mods = larp.join("mods");
+        let larp = Runtime::open(&larp, None, None, None).unwrap();
+        assert!(!larp.loader);
 
         assert_eq!(client_state(&ctx, &larp)[0], ("ViceHook.dll", "missing", true));
         let parts = install_parts(&ctx, &larp, true).unwrap();
