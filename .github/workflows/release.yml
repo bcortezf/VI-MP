@@ -65,6 +65,7 @@ jobs:
           "version=$ver" >> $env:GITHUB_OUTPUT
           "prerelease=$pre" >> $env:GITHUB_OUTPUT
           Write-Host "release $tag, prerelease $pre (cli/Cargo.toml: $cargo)"
+          exit 0  # the tag lookup above leaves a failing exit code when the tag is new
 
       - name: Rust toolchain
         if: steps.ver.outputs.skip != 'true'
