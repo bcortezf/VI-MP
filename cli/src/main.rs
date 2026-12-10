@@ -59,7 +59,7 @@ play options:
                        every start, your story is never touched)
   --set KEY=VALUE      any variable for the game (LARP_PERF_OVERLAY=1...)
   --vimp key=value     any client setting of vimp.ini for this start (debug=0, tags=0...)
-  --log FILE           larp's output (default: <larp>\\vimp-play.log)
+  --log FILE           larp's output (default: <larp>\\vimp-play-<name>.log; -2, -3... if in use)
   --wait               stay until the game ends (a launcher can then stop it by stopping vimp)
   --no-install         start without copying the client
   --dry-run            print what would start, start nothing
@@ -581,7 +581,8 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let story = a.flag("--story");
     let freeroam = a.flag("--freeroam") || !story;
     let console = a.opt("--console").unwrap_or_else(|| ctx.get("console").unwrap_or_else(|| "x".into()));
-    let log = a.opt("--log").map(PathBuf::from).unwrap_or_else(|| larp.join("vimp-play.log"));
+    // One log per player: a second game on this PC must not fight the first one for it.
+    let log = a.opt("--log").map(PathBuf::from).unwrap_or_else(|| larp.join(format!("vimp-play-{}.log", file_word(name.as_deref()))));
     let wait = a.flag("--wait");
     let dry = a.flag("--dry-run");
     let no_install = a.flag("--no-install");
@@ -667,8 +668,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     }
     if fresh {
         let from = env.get("LARP_DATA_DIR").cloned().or_else(|| inherited("LARP_DATA_DIR")).unwrap_or_default();
-        let who: String = name.as_deref().unwrap_or("player").chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-        let to = larp.join("vimp").join(if who.is_empty() { "player".into() } else { who }).join("data");
+        let to = larp.join("vimp").join(file_word(name.as_deref())).join("data");
         if !dry {
             if let Err(e) = fresh_data(Path::new(&from), &to) {
                 return fail(e);
@@ -706,7 +706,6 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         args.push_str(&if e.contains(' ') { quote(e) } else { e.clone() });
     }
     let larp_exe = bin.join("larp.exe");
-    let line = format!("/d /c \"{} {args} > {} 2>&1\"", quote(&larp_exe.display().to_string()), quote(&log.display().to_string()));
 
     println!(
         "server {server} as {} ({})",
@@ -717,7 +716,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         for (k, v) in &env {
             println!("  {k}={}", if k == "VIMP_PASSWORD" && !v.is_empty() { "***" } else { v });
         }
-        println!("cmd.exe {line}");
+        println!("{} {args} > {}", quote(&larp_exe.display().to_string()), quote(&log.display().to_string()));
         return ExitCode::SUCCESS;
     }
     if !no_install {
@@ -733,11 +732,21 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         }
     }
 
+    // larp's output: the log, opened here so that one another game holds gives way to the next free name.
+    let (out, log) = match open_log(&log) {
+        Ok(o) => o,
+        Err(e) => return fail(e),
+    };
+    let err = match out.try_clone() {
+        Ok(e) => e,
+        Err(e) => return fail(format!("cannot use {}: {e}", log.display())),
+    };
     // Our own stdout/stderr may be a pipe a caller reads to the end: the game must not inherit it, or the
     // caller waits until the game closes.
     no_inherit_std();
-    let mut c = Command::new("cmd.exe");
-    c.current_dir(&bin).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // larp itself, not through cmd.exe: the pid is larp's, and we can see it start.
+    let mut c = Command::new(&larp_exe);
+    c.current_dir(&bin).stdin(Stdio::null()).stdout(out).stderr(err);
     for (k, v) in &env {
         if v.is_empty() {
             c.env_remove(k);
@@ -748,7 +757,7 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.raw_arg(&line);
+        c.raw_arg(&args);
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -761,8 +770,29 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         });
         let mut child = match child {
             Ok(ch) => ch,
-            Err(e) => return fail(format!("cannot start larp: {e}")),
+            Err(e) => return fail(format!("cannot start {}: {e}", larp_exe.display())),
         };
+        // larp stays while the game runs: one that fails within STARTUP did not start it.
+        let start = Instant::now();
+        while start.elapsed() < STARTUP {
+            match child.try_wait() {
+                // Ended well: it handed the game on (larp normally stays while the game runs; not a failure).
+                Ok(Some(st)) if st.success() => {
+                    println!("larp handed the game on and ended, log {}", log.display());
+                    return ExitCode::SUCCESS;
+                }
+                Ok(Some(st)) => {
+                    let tail = log_tail(&log, 6);
+                    return fail(format!(
+                        "larp stopped at once ({st}): the game did not start. Its log: {}{}",
+                        log.display(),
+                        if tail.is_empty() { String::new() } else { format!("\n  {}", tail.join("\n  ")) }
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return fail(format!("cannot watch larp: {e}")),
+            }
+        }
         println!("started larp (pid {}), log {}", child.id(), log.display());
         if wait {
             return match child.wait() {
@@ -774,9 +804,53 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     }
     #[cfg(not(windows))]
     {
-        let _ = (c, wait, line);
+        let _ = (c, wait, args);
         fail("vimp play runs on Windows only")
     }
+}
+
+/// How long a larp that started the game has run at least (it stays until the game closes).
+const STARTUP: Duration = Duration::from_secs(3);
+
+/// A player's name as a file or folder name: letters, digits, - and _ ("player" if nothing is left).
+fn file_word(name: Option<&str>) -> String {
+    let w: String = name.unwrap_or("").chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+    if w.is_empty() { "player".into() } else { w }
+}
+
+/// Opens `path` for writing, for this process alone (others may read it); if another process has it,
+/// the same name with -2, -3... before the extension.
+fn open_log(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "vimp-play".into());
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut first_err = None;
+    for n in 1..=9 {
+        let p = if n == 1 { path.to_path_buf() } else { path.with_file_name(format!("{stem}-{n}{ext}")) };
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.share_mode(1); // FILE_SHARE_READ
+        }
+        match o.open(&p) {
+            Ok(f) => return Ok((f, p)),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(format!("cannot write {} (nor -2 to -9): {}", path.display(), first_err.map(|e| e.to_string()).unwrap_or_default()))
+}
+
+/// The last `n` non-empty lines of a file.
+fn log_tail(path: &Path, n: usize) -> Vec<String> {
+    let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    let lines: Vec<String> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    lines[lines.len().saturating_sub(n)..].to_vec()
 }
 
 /// A data folder with no save game: a copy of `from` without the save slots (SARC*) and temp files, made once.
@@ -1050,6 +1124,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn play_logs_are_per_player_and_skip_one_in_use() {
+        assert_eq!(file_word(Some("Lucía R. [x]")), "LucíaRx");
+        assert_eq!(file_word(Some("..\\")), "player");
+        assert_eq!(file_word(None), "player");
+        let dir = std::env::temp_dir().join(format!("vimp-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("vimp-play-Ana.log");
+        let (held, p1) = open_log(&base).unwrap();
+        assert_eq!(p1, base);
+        let (_f2, p2) = open_log(&base).unwrap();
+        assert_eq!(p2, dir.join("vimp-play-Ana-2.log"), "the first is in use");
+        drop(held);
+        let (_f3, p3) = open_log(&base).unwrap();
+        assert_eq!(p3, base, "free again");
+        std::fs::write(dir.join("t.log"), "a\n\nb\nc\n").unwrap();
+        assert_eq!(log_tail(&dir.join("t.log"), 2), vec!["b", "c"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn install_puts_vicehook_in_when_missing_or_different() {
