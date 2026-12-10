@@ -73,6 +73,8 @@ struct Settings {
     uint64_t carFallback = 0xAB8A9425D879B1C4ull;  // car_fallback: the model made when a remote's own will not load (0: none)
     float carClear = 4.0f;                   // car_clear: metres of the game's own cars cleared where a remote's copy appears (0: off)
     bool carCommand = true;                  // car_command=0: no /car in the chat
+    float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
+    float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
     // players_only=1 (default): no people or traffic of the game's own, so what moves is players (population.h).
     bool playersOnly = true;
     // Voice chat (docs/VOICE.md).
@@ -254,6 +256,8 @@ void loadSettings() {
     g_cfg.carFallback = std::strtoull(iniString("car_fallback", "0xAB8A9425D879B1C4").c_str(), nullptr, 0);
     g_cfg.carClear = static_cast<float>(std::atof(iniString("car_clear", "4").c_str()));
     g_cfg.carCommand = iniString("car_command", "1") != "0";
+    g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
+    g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
     g_cfg.playersOnly = iniString("players_only", "1") != "0";
     g_cfg.autotestBump = iniString("autotest_bump", "0") == "1";
     g_cfg.autotestCar = iniString("autotest_car", "0") == "1";
@@ -421,6 +425,15 @@ struct Remote {
     uint64_t prevZT = 0;
     float lastErr = 0;         // for the debug panel
     int eventsPlayed = 0;
+    // A remote car's copy, measured each second (driveVehicle): off its pose across the ground, its height above
+    // the ground here and its pose's, and how many times it was put back at once.
+    struct CarStats {
+        int n = 0, snaps = 0;
+        double errSum = 0, errMax = 0, aglSum = 0, aglMax = 0, poseAglSum = 0, speedSum = 0;
+    } car;
+    uint64_t carSince = 0, carPrevT = 0;
+    float carPrevZ = 0;
+    bool carPlaced = false;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -902,6 +915,8 @@ bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
                 out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
             }
             out.heading = angleLerp(a.second.heading, b.second.heading, f);
+            out.rot[0] = angleLerp(a.second.rot[0], b.second.rot[0], f);
+            out.rot[1] = angleLerp(a.second.rot[1], b.second.rot[1], f);
             out.flags = f < 0.5f ? a.second.flags : b.second.flags;
             return true;
         }
@@ -1170,6 +1185,8 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     rm.ped = v;
     rm.spawned = true;
     rm.spawnedModel = model;
+    rm.carPlaced = false;  // put at its pose at once on the first frame (driveVehicle)
+    rm.carPrevT = 0;
     if (fallback) logf("vehicle %u: its model 0x%016llX would not load; made 0x%016llX instead", id, (unsigned long long)rm.model,
                        (unsigned long long)model);
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
@@ -1194,7 +1211,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!poseAt(rm, renderTime(rm, now), p)) return;
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
-    float err = std::sqrt(dx * dx + dy * dy + dz * dz);
+    float err = std::sqrt(dx * dx + dy * dy + dz * dz), errH = std::sqrt(dx * dx + dy * dy);
     if (rm.localClock || g_cfg.observe) {
         // A real remote's driver: the player whose vehicle node names this car, seat -1.
         int driver = -1;
@@ -1208,9 +1225,52 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
             if (driver >= 0) { ++m->carDriverN; m->carDriverIn += driver; }
         }
     }
-    ENTITY::SET_ENTITY_COORDS(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, FALSE, -1.0f);
+    // Driven like a car, not put there every frame. SET_ENTITY_COORDS every frame (the old way) lifted the car by
+    // the game's placing offset (0.81 m in the mirror test of 11:21) and fought its physics: a car in the air,
+    // jumping. Now: put at its pose once (and again only when far off), with SET_ENTITY_COORDS_NO_OFFSET, then
+    // steered there by its velocity, the pose's plus a pull toward where it should be; up and down left to its
+    // own physics (gravity, its wheels on our ground) unless far off. Pitch, roll and heading follow the pose.
+    bool snap = !rm.carPlaced || errH > g_cfg.carSnap || std::fabs(dz) > 3.0f;
+    if (snap) {
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, -1.0f);
+        if (rm.carPlaced) ++rm.car.snaps;
+        rm.carPlaced = true;
+    }
     vh::invoke<void>(0x0121BBE16337CEB2ull, rm.ped, vec(p.rot[0], p.rot[1], p.heading), 2, TRUE);  // SET_ENTITY_ROTATION
-    vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(p.vel[0], p.vel[1], p.vel[2]));            // SET_ENTITY_VELOCITY
+    float vx = p.vel[0], vy = p.vel[1], vz = p.vel[2];
+    if (!snap) {
+        float pull = g_cfg.carPull, cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
+        if (c > 12.f) { cx *= 12.f / c; cy *= 12.f / c; }
+        vx += cx;
+        vy += cy;
+        // Its own fall or climb, from its height last frame (this build has no GET_ENTITY_VELOCITY in our table).
+        float own = rm.carPrevT && now > rm.carPrevT ? (cur.z - rm.carPrevZ) * 1000.f / static_cast<float>(now - rm.carPrevT) : 0.f;
+        vz = std::fabs(dz) > 1.0f ? p.vel[2] + dz * pull : own - 9.8f * 0.033f;  // near: gravity and its wheels
+    }
+    vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
+    rm.carPrevZ = cur.z;
+    rm.carPrevT = now;
+    rm.lastErr = err;
+    // The measure, once a second per car: "car N: off its pose ... above the ground ...".
+    float agl = ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(rm.ped, FALSE);
+    auto& cs = rm.car;
+    ++cs.n;
+    cs.errSum += errH;
+    if (errH > cs.errMax) cs.errMax = errH;
+    cs.aglSum += agl;
+    if (agl > cs.aglMax) cs.aglMax = agl;
+    cs.poseAglSum += agl + dz;  // the pose's height above our ground here (near enough over a metre or two)
+    cs.speedSum += std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
+    if (!rm.carSince) rm.carSince = now;
+    if (now - rm.carSince >= 1000 && cs.n) {
+        double speed = cs.speedSum / cs.n;
+        if (speed > 0.5 || cs.snaps || cs.errMax > 0.5 || g_cfg.observe)
+            logf("car %u: off its pose %.2f m (max %.2f) across, %.2f m above our ground (max %.2f), its pose %.2f m; "
+                 "%d put back at once; %.1f m/s",
+                 id, cs.errSum / cs.n, cs.errMax, cs.aglSum / cs.n, cs.aglMax, cs.poseAglSum / cs.n, cs.snaps, speed);
+        cs = {};
+        rm.carSince = now;
+    }
 }
 
 void showAgain(uint16_t id, Remote& rm) {
@@ -1343,6 +1403,31 @@ std::vector<PoolModel> poolModels(int type, int maxSlots, int& used, int& valid)
         if (!seen) out.push_back({key, nh, 1});
     }
     return out;
+}
+
+// The entities in a pool (2 vehicles, 3 peds), as the game's own pointers (population.h counts the ones near us).
+std::vector<uintptr_t> poolEntries(int type, int maxSlots) {
+    std::vector<uintptr_t> out;
+    uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    uint64_t pool = 0, entries = 0, flagsPtr = 0;
+    uint32_t item = 0, usedCount = 0, mask = 0;
+    if (!base || !readU64(base + 0xABBE7C0 + 8 * (type & 0x1F), pool) || !pool) return out;
+    if (!readU64(pool, entries) || !readU32(pool + 8, item) || !readU32(pool + 0x10, usedCount) || !readU64(pool + 0x28, flagsPtr) ||
+        !readU32(pool + 0x30, mask) || !entries || !item || !flagsPtr)
+        return out;
+    for (int i = 0; i < maxSlots && out.size() < usedCount; ++i) {
+        uint32_t fl = 0, et = 0;
+        if (!readU32(flagsPtr + 4ull * i, fl)) break;
+        if (!mask || (fl & mask) != mask) continue;
+        uintptr_t e = entries + static_cast<uintptr_t>(i) * item;
+        if (!readU32(e + 0x30, et) || (et & 0xFF) != static_cast<uint32_t>(type)) continue;
+        out.push_back(e);
+    }
+    return out;
+}
+
+bool readF32(uintptr_t a, float& v) {
+    __try { v = *reinterpret_cast<const float*>(a); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 // Where the model key sits: resolve our own ped (fwEntity* from its 16-byte handle: +0xC51680, what GET_ENTITY_MODEL uses)
