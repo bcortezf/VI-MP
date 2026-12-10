@@ -46,6 +46,24 @@ impl World {
         i
     }
 
+    /// A client that says its install's key in HELLO (the server makes its `license:` of it).
+    fn add_keyed(&mut self, name: &str, key: &str) -> usize {
+        let mut c = Client::new(name);
+        c.key = Some(key.to_string());
+        self.cl.push(c);
+        self.skew.push(1_000_000 * self.cl.len() as u64 + 37);
+        self.dead.push(false);
+        let i = self.cl.len() - 1;
+        for _ in 0..3000 {
+            if self.cl[i].id.is_some() {
+                break;
+            }
+            self.frame();
+        }
+        assert!(self.cl[i].id.is_some(), "{name} was never welcomed");
+        i
+    }
+
     fn local(&self, i: usize) -> u64 {
         self.now + self.skew[i]
     }
@@ -805,6 +823,81 @@ mod handover {
         w.cl[b].request_seat(car, -1, true);
         w.run(1000, |w| tick(w, &ids, &xs, car, 5.0, &[a]));
         assert_eq!(w.core.vehicle_owner(car), Some((idb, 2)));
+    }
+
+    /// A drives its car; its game dies and comes back (same install key, same name, a new port). The old session
+    /// goes at once ("reconnecting"); its seat goes free and its car goes as when a player leaves (the nearest
+    /// within reach, else the server keeps it); the new session hears of vehicles, sees the car and takes the wheel
+    /// (epoch up); the old session's late poses are dropped.
+    #[test]
+    fn coming_back_with_the_same_license_frees_the_car_and_the_new_session_takes_it() {
+        let key = "0123456789abcdef0123";
+        for (seed, loss, bx) in [(11, 0.0, 200.0f32), (12, 0.10, 200.0), (13, 0.0, 60.0), (14, 0.10, 60.0)] {
+            let mut w = World::new(Conditions::bad(loss), seed);
+            let a = w.add_keyed("Ana", key);
+            let b = w.add("Bea");
+            w.cl[a].hello_vehicles();
+            w.cl[b].hello_vehicles();
+            w.cl[a].claim(1, ENTITY_VEHICLE);
+            w.run(2000, |w| {
+                w.walk(a, at(0.0));
+                w.walk(b, at(bx));
+            });
+            let car = w.cl[a].mine[&1];
+            let (ida, idb) = (w.id(a), w.id(b));
+            w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(car, -1));
+            let ids = [a, b];
+            w.run(1500, |w| tick(w, &ids, &[0.0, bx], car, 1.0, &[]));
+            assert_eq!(w.core.vehicle_owner(car), Some((ida, 0)), "seed {seed}");
+            assert_eq!(w.core.seat_holder(car, -1), Some(ida));
+
+            // A's game dies at the wheel and comes back from another port, well before TIMEOUT_MS.
+            w.dead[a] = true;
+            let a2 = w.add_keyed("Ana", key);
+            let ida2 = w.id(a2);
+            assert_ne!(ida2, ida);
+            assert!(w.core.log.iter().any(|l| l.contains(&format!("(id {ida}): reconnecting"))), "{:?}", w.core.log);
+            assert_eq!(w.core.seat_holder(car, -1), None, "seed {seed}: its seat goes free");
+            let keeper = if bx <= vimp_server::OWNER_REACH { idb } else { 0 };
+            assert_eq!(w.core.vehicle_owner(car), Some((keeper, 1)), "seed {seed}: {:?}", w.core.log);
+
+            // The new session hears of vehicles and sees the car (whoever keeps it), then takes the wheel.
+            w.cl[a2].hello_vehicles();
+            let drive = |w: &mut World, x: f32| {
+                w.walk(a2, at(0.0));
+                w.walk(b, at(bx));
+                if w.now % 50 == 0 {
+                    for i in [a2, b] {
+                        if w.cl[i].driving.contains_key(&car) {
+                            let l = w.local(i);
+                            w.cl[i].send_vehicle_move(car, at(x), l);
+                        }
+                    }
+                }
+            };
+            w.run(1500, |w| drive(w, 1.0));
+            assert!(w.cl[a2].vehicles, "seed {seed}");
+            assert!(w.cl[a2].remotes.contains_key(&car), "seed {seed}: the new session sees its old car");
+            assert_eq!(w.cl[a2].owners.get(&car), Some(&(keeper, 1)), "seed {seed}");
+            assert!(w.cl[a2].mine.is_empty(), "the new session claims nothing by itself");
+            w.cl[a2].request_seat(car, -1, true);
+            w.run(2000, |w| drive(w, 7.0));
+            assert_eq!(w.core.vehicle_owner(car), Some((ida2, 2)), "seed {seed}: {:?}", w.core.log);
+            assert_eq!(w.cl[a2].driving.get(&car), Some(&2));
+            assert_eq!(w.core.seat_holder(car, -1), Some(ida2));
+
+            // Late poses from the old session's port (with its epoch, or none) change nothing.
+            let t = w.cl[a2].server_now(w.local(a2)).unwrap();
+            let now = w.now;
+            for ep in [0u16, 1, 2] {
+                let stale = Msg::move_with_epoch(car, u32::MAX / 2, t, &at(999.0), ep);
+                w.core.on_datagram(addr(a + 1), &stale, now);
+            }
+            w.run(1000, |w| drive(w, 8.0));
+            let r = &w.cl[b].remotes[&car];
+            assert_eq!(r.timeline.at(r.timeline.last_t().unwrap()).unwrap().pos[0], 8.0, "seed {seed}");
+            assert_eq!(w.core.vehicle_owner(car), Some((ida2, 2)));
+        }
     }
 
     #[test]
