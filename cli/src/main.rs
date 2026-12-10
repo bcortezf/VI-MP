@@ -7,7 +7,7 @@
 //!   (they are kept) or as flags; `vimp` adds the multiplayer part.
 //! - `vimp host` / `bots`: vimp-server and vimp-bot, beside vimp.exe.
 //! - `vimp update`: the latest release from GitHub, put beside vimp.exe (update.rs). The window checks on
-//!   opening (config `auto_update`: auto, notify or off).
+//!   opening (config `auto_update`: auto, notify or off; `update_channel`: stable or beta).
 //!
 //! Settings are in config.ini (`vimp config` says where). Std only.
 
@@ -44,9 +44,11 @@ vimp: VI:MP for larp (GTA VI multiplayer)
                                          run vimp-server here (--cfg: a server.cfg, e.g. the window's Host server one)
   vimp bots [vimp-bot options]           run vimp-bot here (test players)
   vimp config [key [value]]              show or change config.ini ([vimp] section)
-  vimp update [--check] [--force]        install the latest release from GitHub over this one (--check: only
-                                         say if there is one). The window checks when it opens:
-                                         `vimp config auto_update auto|notify|off` (default auto)
+  vimp update [--check] [--force] [--beta|--stable]
+                                         install the latest release from GitHub over this one (--check: only
+                                         say if there is one; --beta: pre-releases too, for this run). The
+                                         window checks when it opens: `vimp config auto_update auto|notify|off`
+                                         (default auto), `vimp config update_channel stable|beta` (default stable)
 
 play options:
   server               a saved name, host or host:port (default: config server, else 127.0.0.1:7788)
@@ -982,9 +984,16 @@ fn cmd_host(a: &mut Args) -> ExitCode {
 
 // ---- update -------------------------------------------------------------------------------------
 
-fn cmd_update(a: &mut Args) -> ExitCode {
+fn cmd_update(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let check = a.flag("--check");
     let force = a.flag("--force");
+    let channel = if a.flag("--beta") {
+        "beta"
+    } else if a.flag("--stable") {
+        "stable"
+    } else {
+        update::channel(a.opt("--channel").or_else(|| ctx.get("update_channel")))
+    };
     a.done();
     let dir = exe_dir();
     let cur = update::current();
@@ -994,17 +1003,18 @@ fn cmd_update(a: &mut Args) -> ExitCode {
             dir.display()
         ));
     }
-    println!("VI:MP {cur}: asking GitHub ({}) for the latest release...", update::REPO);
-    let rel = match update::latest() {
+    println!("VI:MP {cur}: asking GitHub ({}) for the latest {channel} release...", update::REPO);
+    let rel = match update::latest(channel) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
     if !update::newer(&rel.tag, &cur) && !force {
-        println!("{} is the latest: up to date.", rel.tag);
+        println!("{} is the latest {channel} release: up to date.", rel.tag);
         return ExitCode::SUCCESS;
     }
     if check {
-        println!("{} is out: {}\nRun `vimp update` to install it.", rel.tag, rel.page);
+        let how = if channel == "beta" { "vimp update --beta" } else { "vimp update" };
+        println!("{} is out{}: {}\nRun `{how}` to install it.", rel.tag, if rel.prerelease { " (beta)" } else { "" }, rel.page);
         return ExitCode::SUCCESS;
     }
     let mut shown = 0;
@@ -1171,7 +1181,7 @@ fn main() -> ExitCode {
         "host" => cmd_host(&mut a),
         "bots" => run_beside("vimp-bot.exe", &a.0.clone()),
         "config" => cmd_config(&mut ctx, &mut a),
-        "update" | "upgrade" => cmd_update(&mut a),
+        "update" | "upgrade" => cmd_update(&ctx, &mut a),
         "window" | "ui" => {
             a.done();
             open_window(false)

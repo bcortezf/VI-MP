@@ -242,6 +242,8 @@ footer a.upd.new { color: var(--flamingo); font-weight: 600; }
 #updbar .upd-head { display: flex; align-items: baseline; gap: 10px; }
 #updbar .upd-head b { font-family: var(--display); font-weight: 900; font-style: italic; font-size: 24px; text-transform: uppercase; color: var(--sand); }
 #updbar .upd-head span { color: var(--mist); font-size: 13px; }
+em.beta { font-style: normal; font-family: var(--display); font-weight: 700; font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
+  color: var(--night-0); background: var(--aqua); padding: 1px 6px; margin-left: 4px; vertical-align: 2px; }
 #updbar ul { margin: 10px 0 0; padding-left: 18px; color: var(--mist); font-size: 13px; line-height: 1.5; }
 #updbar .upd-err { margin-top: 10px; color: var(--danger); font-size: 13px; }
 #updbar .upd-btns { display: flex; gap: 8px; margin-top: 14px; }
