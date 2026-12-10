@@ -133,7 +133,9 @@ say <text> typed into the server's console sends one.
   begin at 1 again), after the password in HELLO; the key and the password fields then always go, empty when
   there is none (the server takes an empty password as none). The server repeats it in WELCOME. A HELLO from
   a player's address with the same number (a lost WELCOME, a repeated or late HELLO) gets the WELCOME again; with
-  another number the old session goes ("reconnecting") and a new one begins. A client takes no WELCOME that
+  another number the old session goes ("reconnecting") and a new one begins. The server remembers the last 4 numbers an
+  address replaced: a HELLO with one of them (a late copy from an earlier start) is ignored, with no WELCOME and
+  no drop. A client takes no WELCOME that
   repeats another number (one for an earlier start, late). An older client sends none and is answered as
   before; an older server reads the key and the password where they always were and nothing after them (a
   client with no password then hears "wrong password" from an older locked server, not "needs a password").

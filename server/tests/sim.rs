@@ -1156,6 +1156,70 @@ fn a_late_welcome_of_an_earlier_start_is_not_taken() {
     }
 }
 
+/// A HELLO of an earlier start that arrives late, after the client started over: the new session goes on (no
+/// WELCOME, no drop). Core level (exact), and over the network with 0 % and 10 % loss.
+#[test]
+fn a_late_hello_of_an_earlier_start_is_ignored() {
+    let mut core = Core::new(Config::default());
+    let old = Msg::hello_with_session("Ana", "", "", 1);
+    core.on_datagram(addr(1), &old, 0);
+    let first = welcomes(&mut core, addr(1))[0].0;
+    core.on_datagram(addr(1), &Msg::hello_with_session("Ana", "", "", 2), 1000);
+    let second = welcomes(&mut core, addr(1))[0].0;
+    assert_ne!(first, second);
+    core.on_datagram(addr(1), &old, 1100);
+    assert!(welcomes(&mut core, addr(1)).is_empty(), "no WELCOME for it");
+    assert_eq!(core.player_names().len(), 1);
+    assert_eq!(core.log.iter().filter(|l| l.contains("reconnecting")).count(), 1, "{:?}", core.log);
+    // Two more starts: the first number is still remembered (up to REPLACED_KEPT).
+    core.on_datagram(addr(1), &Msg::hello_with_session("Ana", "", "", 3), 2000);
+    core.on_datagram(addr(1), &Msg::hello_with_session("Ana", "", "", 4), 3000);
+    let last = welcomes(&mut core, addr(1)).last().unwrap().0;
+    for n in [1u64, 2, 3] {
+        core.on_datagram(addr(1), &Msg::hello_with_session("Ana", "", "", n), 3100);
+    }
+    assert!(welcomes(&mut core, addr(1)).is_empty());
+    assert_eq!(core.log.iter().filter(|l| l.contains("reconnecting")).count(), 3);
+    let _ = last;
+
+    for (seed, loss) in [(61, 0.0), (62, 0.10)] {
+        let mut w = World::new(Conditions::bad(loss), seed);
+        let a = w.add("Ana");
+        let b = w.add("Bea");
+        let old_session = w.cl[a].session;
+        let ida = w.id(a);
+        w.run(1000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+        });
+        w.cl[a] = Client::new("Ana");
+        for _ in 0..3000 {
+            if w.cl[a].id.is_some() {
+                break;
+            }
+            w.frame();
+        }
+        let ida2 = w.id(a);
+        assert_ne!(ida2, ida);
+        w.cl[a].claim(1, ENTITY_VEHICLE);
+        // The old start's HELLO, late, three times over the next second.
+        let late = Msg::hello_with_session("Ana", "", "", old_session);
+        w.run(1500, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(3.0));
+            if w.now % 500 == 0 {
+                let now = w.now;
+                w.core.on_datagram(addr(a + 1), &late, now);
+            }
+        });
+        assert_eq!(w.id(a), ida2, "seed {seed}");
+        assert_eq!(w.core.log.iter().filter(|l| l.contains("reconnecting")).count(), 1, "seed {seed}: {:?}", w.core.log);
+        assert!(w.core.log.iter().any(|l| l.contains("late HELLO of an earlier start")), "seed {seed}");
+        assert!(w.cl[a].mine.contains_key(&1), "seed {seed}: the new session is heard");
+        assert!(w.cl[b].remotes.contains_key(&ida2), "seed {seed}");
+    }
+}
+
 /// (c)
 /// VI:MP in the game starts over from the same socket (the client after 8 s with nothing from the server, while
 /// the server still holds its session): its reliable lanes start again at 1. Its reliable items must get through.

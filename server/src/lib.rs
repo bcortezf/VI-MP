@@ -29,6 +29,8 @@ pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
 pub const TIMEOUT_MS: u64 = 20_000;
 /// The drop reason of a session replaced by the same player joining again (FiveM: "Reconnecting").
 pub const RECONNECTED: &str = "reconnecting";
+/// Session numbers of earlier starts remembered per address (a HELLO with one of them is ignored).
+pub const REPLACED_KEPT: usize = 4;
 /// Entries per snapshot datagram (43 bytes each: under 1200 bytes).
 pub const PER_PACKET: usize = 27;
 /// Entities a player may claim besides its own.
@@ -137,6 +139,9 @@ struct Player {
     /// The session number its HELLO carried (a random number per start of the client): a HELLO from the same
     /// address with another one is a client that started over. None: an older client.
     session: Option<u64>,
+    /// The session numbers this address had before (replaced by a newer start), the newest last: a HELLO with
+    /// one of them is a late copy from an earlier start and is ignored.
+    replaced: Vec<u64>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -419,14 +424,27 @@ impl Core {
                 }
                 self.join(from, name, key, Msg::hello_session(b), now)
             }
-            // Our welcome was lost: say it again.
+            // A late HELLO of an earlier start (one this session replaced): not ours to answer.
+            (Msg::Hello { .. }, Some(id))
+                if Msg::hello_session(b).is_some_and(|n| self.players[&id].replaced.contains(&n)) =>
+            {
+                self.log.push(format!("{from}: a late HELLO of an earlier start, ignored"));
+            }
             // Another start of the client from the same address (its reliable lanes begin again at 1): what this
             // session sent and was told means nothing to it. A new session, as from a new address.
             (Msg::Hello { name, .. }, Some(id))
                 if Msg::hello_session(b).is_some_and(|n| self.players[&id].session != Some(n)) =>
             {
+                let mut replaced = std::mem::take(&mut self.players.get_mut(&id).unwrap().replaced);
+                replaced.extend(self.players[&id].session);
+                if replaced.len() > REPLACED_KEPT {
+                    replaced.drain(..replaced.len() - REPLACED_KEPT);
+                }
                 self.drop_player(id, RECONNECTED);
-                self.join(from, name, key, Msg::hello_session(b), now)
+                self.join(from, name, key, Msg::hello_session(b), now);
+                if let Some(p) = self.by_addr.get(&from).and_then(|nid| self.players.get_mut(nid)) {
+                    p.replaced = replaced;
+                }
             }
             // Our WELCOME was lost, or a repeated HELLO of this start came late: say it again.
             (Msg::Hello { .. }, Some(id)) => self.welcome(from, id, now),
@@ -603,6 +621,7 @@ impl Core {
                 license,
                 vehicles: false,
                 session,
+                replaced: Vec::new(),
             },
         );
         self.say(&format!("{name} joined"));
