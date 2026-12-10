@@ -65,7 +65,7 @@ struct Settings {
     bool autotestTp = false;                 // autotest_tp=1: teleports while walking (placings from far)
     bool autotestWeapon = false;             // autotest_weapon=1: weapon wheel, aim and shoot with larp's keys
     int carRayFlags = 2;                     // car_ray_flags: what the sweeps hit (2 vehicles; -1 all, to check the results come back)
-    std::string carTry = "last";             // car_try: last | lastb, the native the car parts find a car with
+    std::string carTry = "last";             // car_try: last | lastb | pool | ray | model (makes /car's first model), how the car parts get a car
     bool autotestCar = false;                // autotest_car=1: the route gets in a parked car, drives and gets out
     bool autotestBump = false;               // autotest_bump=1: the route runs into the copy over and over
     bool ragdoll = false;                    // ragdoll=1: remote peds may ragdoll (a crash suspect: off)
@@ -449,6 +449,8 @@ struct MirrorStats {
     int shotsOut = 0, shotsIn = 0, aimFrames = 0, weaponChanges = 0;  // our shots, the mirror's played ones, frames we aimed
     int vehFrames = 0, vehMatch = 0, carN = 0;  // frames we were in a vehicle, and the mirror in its copy's same seat
     double carErrSum = 0, carErrMax = 0;
+    double carRiseMax = 0;        // the most a remote's car stood above its pose before we placed it (pushed up)
+    int carDriverN = 0, carDriverIn = 0;  // frames a remote car had a driver pose, and its driver sat in it here
     int aimN = 0;           // frames the remote aimed and we had its aim point
     double aimErrSum = 0;   // degrees between the copy's facing and the way to the aim point
     int lagN = 0;
@@ -1180,11 +1182,17 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
     float err = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (rm.localClock) {
+    if (rm.localClock || g_cfg.observe) {
+        // A real remote's driver: the player whose vehicle node names this car, seat -1.
+        int driver = -1;
+        for (auto& [pid, pr] : g_remotes)
+            if (pr.kind == ENTITY_PLAYER && pr.vehNet == id && pr.seat < 0) driver = pr.spawned && pedInSeat(rm.ped, -1) == pr.ped ? 1 : 0;
         for (MirrorStats* m : {&g_mstats, &g_mtotal}) {
             ++m->carN;
             m->carErrSum += err;
             if (err > m->carErrMax) m->carErrMax = err;
+            if (-dz > m->carRiseMax) m->carRiseMax = -dz;
+            if (driver >= 0) { ++m->carDriverN; m->carDriverIn += driver; }
         }
     }
     ENTITY::SET_ENTITY_COORDS(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, FALSE, -1.0f);
@@ -2935,6 +2943,14 @@ void autotestStep(Ped me, uint64_t now) {
                         break;
                     }
                 }
+            } else if (g_cfg.carTry == "model") {
+                // A known model made 6 m ahead (players_only leaves no parked cars to take): /car's first one.
+                Vector3 pos = vec(at.x + g_at.fwd[0] * 6.0f, at.y + g_at.fwd[1] * 6.0f, at.z + 0.5f);
+                Vehicle made;
+                BOOL ok = spawnVehicle(kCarModels[0], pos, 0.0f, &made);
+                logf("autotest: car: spawnVehicle 0x%016llX: %d", (unsigned long long)kCarModels[0], ok);
+                g_at.car = ok ? made : Vehicle{};
+                if (g_at.car.valid()) ENTITY::SET_ENTITY_AS_MISSION_ENTITY(g_at.car, TRUE, TRUE);
             } else if (g_cfg.carTry == "ray") {
                 // Capsule sweeps (3 m wide, 60 m long) in 8 directions, vehicles only (flag 2), one per frame below.
                 g_at.rayDir = 0;
@@ -3189,6 +3205,11 @@ void observeStep(Ped me, uint64_t now) {
                  m.errSum / m.n, m.errMax, m.lagN ? m.lagSum / m.lagN : 0.0, m.wantSpeedSum > 0 ? m.speedSum * 100 / m.wantSpeedSum : 0.0,
                  m.gaitMatch * 100 / m.n, m.gaitSpeedMatch * 100 / m.n, m.placed, gaitMatrix(m, nullptr, true).c_str(), m.shotsIn,
                  m.aimN ? m.aimErrSum / m.aimN : 0.0, m.aimN, jumpSummary().c_str());
+        if (m.carN)
+            logf("observe: remote car | %d frames, off its pose before placing avg %.2f m, max %.2f m, rose above it up to %.2f m | "
+                 "driver in its seat %d%% (%d frames)",
+                 m.carN, m.carErrSum / m.carN, m.carErrMax, m.carRiseMax, m.carDriverN ? m.carDriverIn * 100 / m.carDriverN : 0,
+                 m.carDriverN);
     }
 }
 
