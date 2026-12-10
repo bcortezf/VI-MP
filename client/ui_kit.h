@@ -608,6 +608,44 @@ inline void chatLine(const std::string& name, const std::string& body, uint32_t 
     g_chat.push_back({name, body, colour, g_now});
 }
 
+// Text in ViceHook's own face (Segoe UI SemiBold), for what players type: every new string drawn with `text`
+// costs a texture that is never freed, and a chat or its entry line makes new strings all the time.
+inline std::map<std::string, float> g_plainAdv;
+inline Gdiplus::FontFamily* g_segoe = nullptr;
+
+inline float plainMeasure(const std::string& s, float size) {
+    if (s.empty()) return 0;
+    int px = std::max(6, static_cast<int>(size + 0.5f));
+    std::string k = s + '\x1f' + std::to_string(px);
+    auto it = g_plainAdv.find(k);
+    if (it != g_plainAdv.end()) return it->second;
+    float a = 0.5f * px * static_cast<float>(wide(s).size());
+    if (init()) {
+        if (!g_segoe) g_segoe = new Gdiplus::FontFamily(L"Segoe UI Semibold");
+        if (g_segoe->IsAvailable()) {
+            Gdiplus::Font font(g_segoe, static_cast<Gdiplus::REAL>(px), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+            fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            Gdiplus::RectF box;
+            std::wstring w = wide(s);
+            g_measure->MeasureString(w.c_str(), static_cast<INT>(w.size()), &font, Gdiplus::PointF(0, 0), &fmt, &box);
+            a = std::ceil(box.Width);
+        }
+    }
+    if (g_plainAdv.size() > 4000) g_plainAdv.clear();
+    g_plainAdv[k] = a;
+    return a;
+}
+
+// Draws `s` with its line box's top left at (x, y), with a dark edge one pixel down. Returns its width.
+inline float plain(const std::string& s, float x, float y, float size, uint32_t rgb, float a = 1.0f) {
+    if (s.empty()) return 0;
+    float px = std::max(6.0f, std::round(size));
+    drawText(s.c_str(), (x + 1) / W, (y + 1) / H, px / H, rgba(0x000000, 0.75f * a), 0);
+    drawText(s.c_str(), x / W, y / H, px / H, rgba(rgb, a), 0);
+    return plainMeasure(s, px);
+}
+
 inline void chat(bool typing, const std::string& entry) {
     float x = u(24), size = u(21), lineH = u(29), bottom = H - u(24) - u(40) - u(20);
     float w = u(560);
@@ -617,8 +655,8 @@ inline void chat(bool typing, const std::string& entry) {
         rect(x, y + h - u(3), w, u(3), kFlamingo, 1);
         float tx = x + u(12), ty = y + (h - u(3) - size * 1.2f) / 2;
         tx += text("SAY", tx, ty + u(3), u(16), XBOLD, kFlamingo, 1, 0, false, 100) + u(10);
-        tx += text(entry, tx, ty, size, SEMI, kSand, 1, 0, false, 15);
-        if ((g_now / 500) % 2 == 0) rect(tx + u(2), y + u(8), u(2), u(20), kSand, 1);
+        tx += plain(entry, tx, ty + u(1), std::round(size * 0.86f), kSand, 1);
+        if ((g_now / 500) % 2 == 0) rect(tx + u(5), y + u(8), u(2), u(20), kSand, 1);
         text("ENTER SEND · ESC CLOSE", x + w - u(12), ty + u(4), u(14), SEMI, kMist2, 1, 2, false, 100);
         bottom = y - u(8);
     }
@@ -630,11 +668,13 @@ inline void chat(bool typing, const std::string& entry) {
         float a = typing || age < kChatMs - 1000 ? 1.0f : (kChatMs - age) / 1000.0f;
         bool sys = it->name.empty();
         float wN = sys ? 0 : measure(it->name, size, XBOLD, 15) + measure(" ", size, SEMI);
-        float wB = measure(it->body, size, sys ? BLACK_IT : SEMI, sys ? 0 : 15);
+        float bodySize = std::round(size * 0.86f);
+        float wB = sys ? measure(it->body, size, BLACK_IT, 0) : plainMeasure(it->body, bodySize);
         rect(x, y, u(10) + wN + wB + u(10), lineH - u(2), kNight0, 0.5f * a);
         float tx = x + u(10), ty = y + (lineH - u(2) - size * 1.2f) / 2;
         if (!sys) { text(it->name, tx, ty, size, XBOLD, it->colour, a, 0, true, 15); tx += wN; }
-        text(it->body, tx, ty, size, sys ? BLACK_IT : SEMI, sys ? kMist : kSand, a, 0, true, sys ? 0 : 15);
+        if (sys) text(it->body, tx, ty, size, BLACK_IT, kMist, a, 0, true, 0);
+        else plain(it->body, tx, ty + u(1), bodySize, kSand, a);
         y -= lineH;
     }
 }

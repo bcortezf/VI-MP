@@ -40,7 +40,7 @@ struct Cfg {
     replay: Option<String>,
     /// --names Ana,Mateo: the bots' names (the rest get prefix + number).
     names: Vec<String>,
-    /// --showcase: the bots show what the name tags can show (health going down and up, a pistol, aiming).
+    /// --showcase: the bots show what the name tags can show (health going down and up, a pistol, aiming), and chat.
     showcase: bool,
     /// --scripts: say HELLO_SCRIPTS and print what scripts send; --event name:hex sends a script
     /// event (msgpack arguments in hex, e.g. 9105 for (5)) once in.
@@ -164,6 +164,8 @@ struct Bot {
     model_set: bool,
     shown: (i16, bool, u64, bool),
     last_show: u64,
+    /// The showcase turn this bot last chatted in.
+    said: usize,
 }
 
 /// The gait flags a client sends (bits 0-1: 1 walk, 2 run, 3 sprint).
@@ -204,6 +206,7 @@ fn main() {
                 model_set: false,
                 shown: (i16::MIN, false, u64::MAX, false),
                 last_show: 0,
+                said: usize::MAX,
             }
         })
         .collect();
@@ -313,6 +316,20 @@ fn main() {
                     b.cl.set_node(id, NODE_WEAPON, weapon(want.2, want.3));
                 }
                 b.shown = want;
+                // And a chat line now and then, the bots taking turns (one every 6 s).
+                const LINES: [&str; 6] = [
+                    "anyone up for a race at the port?",
+                    "on my way, two minutes",
+                    "¿alguien me lleva? estoy sin auto",
+                    "careful, Mateo has a pistol",
+                    "meet at the beach, near the pier",
+                    "gg, that was close",
+                ];
+                let turn = (t / 6) as usize;
+                if t % 6 == 3 && turn % c.count.max(1) == k % c.count.max(1) && b.said != turn {
+                    b.said = turn;
+                    b.cl.send_blob(blob::KIND_CHAT, LINES[turn % LINES.len()].as_bytes());
+                }
             }
             let name_of = |cl: &Client, net: u16| {
                 cl.remotes.get(&net).and_then(|r| r.nodes.get(&NODE_IDENTITY)).map(|n| String::from_utf8_lossy(&n.1).into_owned())

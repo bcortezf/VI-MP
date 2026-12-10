@@ -16,6 +16,11 @@ UI, and images, so `ui_kit.h` draws each string in Barlow Condensed into a textu
   (clipped when long), the state, a health bar and the distance. F3 shows and hides it.
 - **Notices**, top left: "X is near", "X left", "Connected to", "Lost the connection to the server", "The server
   refused the connection". They also go to `vimp.log` as `ui: ...`.
+- **Chat**, bottom left above the badge: the last 7 lines for 14 s each, the server's own lines (joins, leaves) in
+  italics. T opens the entry line, Enter sends, Esc closes; while it is open the game gets no keyboard. Lines are
+  typed with the game window's keyboard layout, accents with dead keys included (´ then a gives á). What players type
+  is drawn in ViceHook's own Segoe UI, not as textures: every texture stays until the game closes, and a chat would
+  run out of them. Each line also goes to `vimp.log` as `chat: ...`.
 
 A full health bar is the highest health seen (ours or anyone's), because a character's maximum cannot be read
 without a native that is not tested yet.
@@ -30,6 +35,8 @@ without a native that is not tested yet.
 | `notices` | 1 | 0: no notices |
 | `ui_scale` | 1 | everything bigger or smaller (0.5 to 3) |
 | `tags` | 1 | 0: no tags |
+| `chat` | 1 | 0: no chat (the server is not told we show it) |
+| `chat_key` | T | the key that opens the chat: a letter, a digit or F1 to F24 |
 
 ## Trying it without the game
 
@@ -39,6 +46,5 @@ goes down for 4 s out of every 30, one has a pistol and aims half the time, and 
 
 ## Still to do
 
-- Chat: it needs a new protocol message (server, `proto` and `wire.h`) and typing with the game input blocked
-  (`blockGameInput`).
+- Chat: no history to scroll back, no commands yet (`/me`, FiveM's `chat` resource and its `chatMessage` event).
 - Tags show through walls: there is no visibility test.

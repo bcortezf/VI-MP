@@ -247,6 +247,12 @@ fn main() {
             if line.is_empty() {
                 continue;
             }
+            // "say <text>": a chat line from the server to every player.
+            if let Some(text) = line.strip_prefix("say ") {
+                core.say(text);
+                log(&format!("chat: (server): {}", text.trim()));
+                continue;
+            }
             let known = rt.as_mut().is_some_and(|r| r.command(line, 0));
             if !known {
                 log(&format!("unknown command: {line}"));

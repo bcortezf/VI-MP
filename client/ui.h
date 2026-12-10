@@ -186,11 +186,121 @@ void playerList(const std::vector<Row>& rows, bool meValid) {
     kit::playerList(out, rows.size() - n, "PLAYERS", sum, key);
 }
 
+// ---- text chat ------------------------------------------------------------------------------------------
+// T opens the entry line, Enter sends, Esc closes. While it is open the game gets no keyboard. Lines go to
+// the server as a KIND_CHAT blob; what comes back (ours too) is shown by onChat. See docs/PROTOCOL.md.
+constexpr size_t kMaxChatChars = 150;  // the server cuts longer lines (proto blob::MAX_CHAT_CHARS)
+bool g_typing = false;
+std::string g_entry;                   // UTF-8
+wchar_t g_dead = 0;                    // a dead key (´ ¨ ` ^ ~) waiting for its letter
+int g_chatKey = 'T';                   // chat_key=T (a letter or F1-F24)
+bool g_chatOn = true;                  // chat=0: no chat at all
+
+size_t utf8Count(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+}
+
+void popChar(std::string& s) {
+    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+    if (!s.empty()) s.pop_back();
+}
+
+// A dead key and a letter as one character (´ + a = á), as Windows would compose them.
+std::wstring compose(wchar_t dead, wchar_t c) {
+    wchar_t mark = dead == 0x00B4 || dead == L'\'' ? 0x0301 : dead == 0x00A8 || dead == L'"' ? 0x0308
+                 : dead == L'`' ? 0x0300 : dead == L'^' ? 0x0302 : dead == L'~' ? 0x0303 : 0;
+    if (!mark) return std::wstring(1, dead) + c;
+    wchar_t pair[3] = {c, mark, 0}, out[8] = {};
+    int n = NormalizeString(NormalizationC, pair, 2, out, 8);
+    if (n == 1) return std::wstring(1, out[0]);
+    return c == L' ' ? std::wstring(1, dead) : std::wstring(1, dead) + c;
+}
+
+// The characters a key makes with the keyboard layout of the game's window and the modifiers held now.
+std::wstring keyChars(DWORD vk, BYTE scan, bool& dead) {
+    BYTE st[256] = {};
+    for (int k : {VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU})
+        if (GetAsyncKeyState(k) & 0x8000) st[k] = 0x80;
+    if (GetKeyState(VK_CAPITAL) & 1) st[VK_CAPITAL] = 1;
+    // Ctrl alone makes control characters; AltGr (Ctrl+Alt) makes @, # and the like.
+    if ((st[VK_CONTROL] & 0x80) && !(st[VK_MENU] & 0x80)) return L"";
+    HKL layout = GetKeyboardLayout(g_game ? GetWindowThreadProcessId(g_game, nullptr) : 0);
+    wchar_t buf[8] = {};
+    // Flag 4: leave the system's own dead-key state alone (the game's window keeps its own).
+    int n = ToUnicodeEx(vk, scan, st, buf, 8, 4, layout);
+    dead = n < 0;
+    if (n < 0) return std::wstring(1, buf[0]);
+    return n > 0 ? std::wstring(buf, n) : L"";
+}
+
+void sendChat(const std::string& line);  // vimp.cpp
+
+void onKey(DWORD key, WORD, BYTE scan, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
+    if (!g_chatOn || isUp) return;
+    if (!g_typing) {
+        // Only once in the world and joined, and only on a fresh press (not the key repeating).
+        if (static_cast<int>(key) == g_chatKey && !wasDown && g_myId >= 0) {
+            g_typing = true;
+            g_entry.clear();
+            g_dead = 0;
+        }
+        return;
+    }
+    if (key == VK_RETURN) {
+        if (!g_entry.empty()) sendChat(g_entry);
+        g_typing = false;
+        return;
+    }
+    if (key == VK_ESCAPE) { g_typing = false; return; }
+    if (key == VK_BACK) { popChar(g_entry); g_dead = 0; return; }
+    bool dead = false;
+    std::wstring w = keyChars(key, scan, dead);
+    if (w.empty()) return;
+    if (dead) { g_dead = w[0]; return; }
+    if (g_dead) { w = compose(g_dead, w[0]) + w.substr(1); g_dead = 0; }
+    for (wchar_t c : w) {
+        if (c < 0x20 || c == 0x7F || utf8Count(g_entry) >= kMaxChatChars) continue;
+        g_entry += kit::narrow(std::wstring(1, c));
+    }
+}
+
+void chatLoad() {
+    g_chatOn = iniString("chat", "1") != "0";
+    std::string k = iniString("chat_key", "T");
+    if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) g_chatKey = std::toupper(static_cast<unsigned char>(k[0]));
+    else if (k.size() > 1 && (k[0] == 'F' || k[0] == 'f') && std::atoi(k.c_str() + 1) >= 1 && std::atoi(k.c_str() + 1) <= 24)
+        g_chatKey = VK_F1 + std::atoi(k.c_str() + 1) - 1;
+    if (g_chatOn) keyboardHandlerRegister(onKey);
+    logf("ui: chat %d (key %s)", (int)g_chatOn, k.c_str());
+}
+
+// A KIND_CHAT blob from the server: u16 sender (0: the server), string name, string line (u16 lengths).
+void onChat(const std::vector<uint8_t>& b) {
+    auto str = [&](size_t& at, std::string& out) {
+        if (at + 2 > b.size()) return false;
+        size_t n = b[at] | (b[at + 1] << 8);
+        if (at + 2 + n > b.size()) return false;
+        out.assign(reinterpret_cast<const char*>(b.data() + at + 2), n);
+        at += 2 + n;
+        return true;
+    };
+    if (b.size() < 2) return;
+    uint16_t from = static_cast<uint16_t>(b[0] | (b[1] << 8));
+    size_t at = 2;
+    std::string name, line;
+    if (!str(at, name) || !str(at, line)) return;
+    logf("chat: %s%s%s", name.empty() ? "(server)" : name.c_str(), ": ", line.c_str());
+    if (!g_chatOn) return;
+    kit::chatLine(from ? name : "", line, from == static_cast<uint16_t>(g_myId) ? kit::kSun : kit::nameColour(from));
+}
+
 // ---- every frame ---------------------------------------------------------------------------------------
 // Draws the tags, the list and the badge; returns how many players are near (shown as peds).
 int draw(Ped me, bool meValid, uint64_t now) {
     static bool loaded = false;
-    if (!loaded) { load(); loaded = true; }
+    if (!loaded) { load(); chatLoad(); loaded = true; }
     g_now = now;
     lookAtWindow(now);
     if (!kit::g_log) kit::g_log = [](const char* m) { logf("%s", m); };
@@ -249,7 +359,12 @@ int draw(Ped me, bool meValid, uint64_t now) {
 
     playerList(rows, meValid);
     kit::notices();
-    kit::chat(false, "");
+    if (g_typing) {
+        // Closed when we leave the server or the world; the game gets no keys while it is open.
+        if (g_myId < 0 || !meValid) g_typing = false;
+        else blockGameInput(VH_BLOCK_KEYBOARD);
+    }
+    kit::chat(g_typing, g_entry);
     badge(now);
     return shown;
 }

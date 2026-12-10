@@ -83,6 +83,14 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 3 | FILE | string resource, string path, bytes | server: a client file of a started resource |
 | 4 | START | resource name | server: every file of it was sent; start it |
 | 5 | STOP | resource name | server: stop it |
+| 8 | CHAT | client: the line (UTF-8). Server: u16 sender's player id (0: the server), string name, string line | both ways: text chat (below) |
+| 9 | HELLO_CHAT | (none) | client: I show chat. Until then the server sends this client no CHAT |
+
+Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
+150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
+line), and hands every line to every player that sent HELLO_CHAT, the sender included: that copy is how the
+sender sees its line went through. Its own lines (from 0, no name) say who joined, left or lost connection, and
+say <text> typed into the server's console sends one.
 
 ## Rules
 

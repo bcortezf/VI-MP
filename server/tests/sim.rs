@@ -466,3 +466,46 @@ fn resources_and_script_events_over_a_lossy_network() {
     assert_eq!(w.cl[a].blobs, vec![(blob::KIND_EVENT, blob::event("pma-voice:syncRadioData", &[0x90]))]);
     assert!(w.cl[old].blobs.is_empty());
 }
+
+#[test]
+fn chat_reaches_everyone_who_shows_it_in_order_with_30_percent_loss() {
+    use vimp_proto::blob;
+    let mut w = World::new(Conditions::bad(0.30), 23);
+    let a = w.add("Lucía");
+    let b = w.add("Mateo");
+    let old = w.add("Viejo");
+    w.cl[a].send_blob(blob::KIND_HELLO_CHAT, &[]);
+    w.cl[b].send_blob(blob::KIND_HELLO_CHAT, &[]);
+    w.run(2_000, |_| {});
+    w.cl[a].send_blob(blob::KIND_CHAT, "  ¿vamos al\npuerto?  ".as_bytes());
+    w.cl[b].send_blob(blob::KIND_CHAT, b"voy");
+    // Past the 5 s window, so the burst below starts from nothing.
+    w.run(5_500, |_| {});
+    let lines = |c: &Client| -> Vec<(u16, String, String)> {
+        c.blobs.iter().filter(|(k, _)| *k == blob::KIND_CHAT).filter_map(|(_, body)| blob::read_chat(body)).collect()
+    };
+    let (ida, idb) = (w.id(a), w.id(b));
+    for i in [a, b] {
+        let got = lines(&w.cl[i]);
+        // The welcome from the server, then the two lines, the sender's own included.
+        assert_eq!(got[0].0, 0);
+        assert!(got.contains(&(ida, "Lucía".into(), "¿vamos al puerto?".into())), "{got:?}");
+        assert!(got.contains(&(idb, "Mateo".into(), "voy".into())), "{got:?}");
+    }
+    // A client that never said it shows chat is never sent any (an item it cannot read would hold its lane).
+    assert!(w.cl[old].blobs.is_empty());
+
+    // Past the burst, the sender is told to slow down and the others get nothing more.
+    for i in 0..8 {
+        w.cl[a].send_blob(blob::KIND_CHAT, format!("spam {i}").as_bytes());
+    }
+    w.run(3_000, |_| {});
+    let got = lines(&w.cl[b]);
+    assert_eq!(got.iter().filter(|l| l.2.starts_with("spam")).count(), 5, "{got:?}");
+    assert!(lines(&w.cl[a]).iter().any(|l| l.0 == 0 && l.2.starts_with("Slow down")));
+
+    // Leaving is told to the rest.
+    w.dead[a] = true;
+    w.run(25_000, |_| {});
+    assert!(lines(&w.cl[b]).iter().any(|l| l.0 == 0 && l.2 == "Lucía lost connection"), "{:?}", lines(&w.cl[b]));
+}

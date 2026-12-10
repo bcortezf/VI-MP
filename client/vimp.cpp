@@ -440,6 +440,8 @@ void sendBlob(uint8_t kind, const std::vector<uint8_t>& body) {
         off += n;
     } while (off < body.size());
 }
+namespace ui { void onChat(const std::vector<uint8_t>& body); }
+
 
 void onItem(const Item& it, uint64_t now) {
     switch (it.kind) {
@@ -502,7 +504,8 @@ void onItem(const Item& it, uint64_t now) {
             std::vector<uint8_t> body;
             body.swap(g_blob);
             g_blobKind = 0;
-            scripts::onBlob(it.blobKind, body);
+            if (it.blobKind == 8) ui::onChat(body);  // KIND_CHAT
+            else scripts::onBlob(it.blobKind, body);
         }
         break;
     }
@@ -538,6 +541,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_blob.clear();
             g_blobKind = 0;
             if (g_cfg.scripts) sendBlob(1, {});  // KIND_HELLO_SCRIPTS
+            sendBlob(9, {});                     // KIND_HELLO_CHAT: send us chat lines
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -1625,6 +1629,12 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
+
+// A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
+void ui::sendChat(const std::string& line) {
+    sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
+    logf("chat: sent %zu bytes", line.size());
+}
 
 // ---- stage 2: vehicles, weapons, health (our side) ------------------------------------------
 // The weapon in our hand. This build's GET_CURRENT_PED_WEAPON takes (ped, out, int, BOOL): the

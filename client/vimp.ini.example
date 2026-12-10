@@ -55,3 +55,6 @@ freeroam_kill=
 freeroam_wanted=0
 freeroam_peds=
 freeroam_cars=
+; Text chat (1/0) and the key that opens it (a letter or F1-F24).
+chat=1
+chat_key=T

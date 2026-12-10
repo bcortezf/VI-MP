@@ -12,7 +12,7 @@ pub mod luaval;
 pub mod resources;
 pub mod script;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 
 use vimp_proto::blob;
@@ -28,6 +28,9 @@ pub const TIMEOUT_MS: u64 = 20_000;
 pub const PER_PACKET: usize = 27;
 /// Entities a player may claim besides its own.
 pub const MAX_CLAIMS: usize = 16;
+/// Chat: at most this many lines from one player in `CHAT_WINDOW_MS`.
+pub const CHAT_BURST: usize = 5;
+pub const CHAT_WINDOW_MS: u64 = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -58,6 +61,10 @@ struct Player {
     asm: blob::Asm,
     /// It said it runs scripts (HELLO_SCRIPTS): it may be sent blobs.
     scripts: bool,
+    /// It said it shows chat (HELLO_CHAT): it is sent chat lines.
+    chat: bool,
+    /// When its last chat lines arrived (for the rate limit).
+    said: VecDeque<u64>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -108,6 +115,8 @@ pub struct Core {
     /// The client side of the started resources, in start order: their files, then they start.
     client_resources: Vec<ClientResource>,
     script_in: Vec<ScriptIn>,
+    /// The time of the datagram or tick being handled.
+    now: u64,
 }
 
 impl Core {
@@ -123,6 +132,7 @@ impl Core {
             log: Vec::new(),
             client_resources: Vec::new(),
             script_in: Vec::new(),
+            now: 0,
         }
     }
 
@@ -218,6 +228,7 @@ impl Core {
 
     /// `now`: the server's clock, in milliseconds (the shared clock).
     pub fn on_datagram(&mut self, from: SocketAddr, b: &[u8], now: u64) {
+        self.now = now;
         // The server list and freeroam ask what we are, outside any session.
         if let Some(t) = read_info_request(b) {
             let info = ServerInfo {
@@ -302,8 +313,11 @@ impl Core {
                 sees: HashSet::new(),
                 asm: blob::Asm::default(),
                 scripts: false,
+                chat: false,
+                said: VecDeque::new(),
             },
         );
+        self.say(&format!("{name} joined"));
         self.script_in.push(ScriptIn::Joined { id, name });
         self.by_addr.insert(from, id);
         self.send(from, &Msg::Welcome { id, tick_hz: TICK_HZ, server_ms: now });
@@ -366,6 +380,12 @@ impl Core {
                             self.script_in.push(ScriptIn::Event { from: id, name, args });
                         }
                     }
+                    blob::KIND_HELLO_CHAT if !p.chat => {
+                        p.chat = true;
+                        let hi = format!("Welcome to {}. T to chat.", self.cfg.name);
+                        self.chat_to(id, 0, "", &hi);
+                    }
+                    blob::KIND_CHAT => self.on_chat(id, &body),
                     blob::KIND_STATE => {
                         if let Some((bag, key, value)) = blob::read_state(&body) {
                             self.script_in.push(ScriptIn::State { from: id, bag, key, value });
@@ -375,6 +395,53 @@ impl Core {
                 }
             }
             Item::Entity { .. } => {}
+        }
+    }
+
+    /// A chat line from player id: cleaned, rate limited, then to every player that shows chat (the
+    /// sender too: that is how it sees its line went through).
+    fn on_chat(&mut self, id: u16, body: &[u8]) {
+        let Some(line) = blob::clean_chat(body) else { return };
+        let now = self.now;
+        let Some(p) = self.players.get_mut(&id) else { return };
+        while p.said.front().is_some_and(|&t| now.saturating_sub(t) >= CHAT_WINDOW_MS) {
+            p.said.pop_front();
+        }
+        if p.said.len() >= CHAT_BURST {
+            self.chat_to(id, 0, "", "Slow down: wait a moment before the next line.");
+            return;
+        }
+        p.said.push_back(now);
+        let name = p.name.clone();
+        self.log.push(format!("chat: {name}: {line}"));
+        let body = blob::chat(id, &name, &line);
+        let to: Vec<u16> = self.players.iter().filter(|(_, p)| p.chat).map(|(&i, _)| i).collect();
+        for i in to {
+            self.blob_to(i, blob::KIND_CHAT, &body);
+        }
+    }
+
+    /// A line from the server itself (joins, leaves, the console) to every player that shows chat.
+    pub fn say(&mut self, line: &str) {
+        let Some(line) = blob::clean_chat(line.as_bytes()) else { return };
+        let body = blob::chat(0, "", &line);
+        let to: Vec<u16> = self.players.iter().filter(|(_, p)| p.chat).map(|(&i, _)| i).collect();
+        for i in to {
+            self.blob_to(i, blob::KIND_CHAT, &body);
+        }
+    }
+
+    fn chat_to(&mut self, id: u16, from: u16, name: &str, line: &str) {
+        if self.players.get(&id).is_some_and(|p| p.chat) {
+            self.blob_to(id, blob::KIND_CHAT, &blob::chat(from, name, line));
+        }
+    }
+
+    fn blob_to(&mut self, id: u16, kind: u8, body: &[u8]) {
+        if let Some(p) = self.players.get_mut(&id) {
+            for it in blob::split(kind, body) {
+                p.tx.push(it);
+            }
         }
     }
 
@@ -391,6 +458,7 @@ impl Core {
         let Some(p) = self.players.remove(&id) else { return };
         self.by_addr.remove(&p.addr);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
+        self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
         self.script_in.push(ScriptIn::Dropped { id, reason: why.to_string() });
         let owned: Vec<u16> = self.entities.iter().filter(|(_, e)| e.owner == id).map(|(&n, _)| n).collect();
         for net in owned {
@@ -400,6 +468,7 @@ impl Core {
 
     /// One tick (20 Hz): timeouts, who sees what, snapshots, reliable items due, acks.
     pub fn step(&mut self, now: u64) {
+        self.now = now;
         self.tick = self.tick.wrapping_add(1);
         let gone: Vec<u16> =
             self.players.iter().filter(|(_, p)| now.saturating_sub(p.last_seen) > TIMEOUT_MS).map(|(&id, _)| id).collect();

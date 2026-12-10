@@ -22,6 +22,14 @@ pub const KIND_STOP: u8 = 5;
 pub const KIND_STATE: u8 = 6;
 /// Server to client: a replicated convar. string name, string value.
 pub const KIND_CONVAR: u8 = 7;
+/// Text chat. Client to server: the line (UTF-8). Server to client: u16 sender's player id (0: the
+/// server itself), string name, string line (see `chat`).
+pub const KIND_CHAT: u8 = 8;
+/// Client to server, after WELCOME: "I show chat" (body: nothing). Only such clients are sent KIND_CHAT.
+pub const KIND_HELLO_CHAT: u8 = 9;
+
+/// The longest chat line, in characters; longer ones are cut.
+pub const MAX_CHAT_CHARS: usize = 150;
 
 /// The largest blob a receiver accepts (a resource file, a big event).
 pub const MAX_BLOB: usize = 4 << 20;
@@ -164,6 +172,55 @@ pub fn read_file(mut b: &[u8]) -> Option<(String, String, Vec<u8>)> {
     Some((r, p, b.to_vec()))
 }
 
+/// A chat line as the server hands it out: who said it (0 and "" for the server) and what.
+pub fn chat(from: u16, name: &str, line: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(6 + name.len() + line.len());
+    v.extend_from_slice(&from.to_le_bytes());
+    put_str(&mut v, name);
+    put_str(&mut v, line);
+    v
+}
+
+pub fn read_chat(b: &[u8]) -> Option<(u16, String, String)> {
+    if b.len() < 2 {
+        return None;
+    }
+    let from = u16::from_le_bytes([b[0], b[1]]);
+    let mut rest = &b[2..];
+    Some((from, take_str(&mut rest)?.to_string(), take_str(&mut rest)?.to_string()))
+}
+
+/// What a player typed, made fit to show: invalid UTF-8 replaced, control characters (new lines,
+/// colour codes' escapes) turned into spaces, runs of spaces folded, cut to `MAX_CHAT_CHARS`.
+/// None when nothing is left.
+pub fn clean_chat(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let mut out = String::with_capacity(text.len().min(4 * MAX_CHAT_CHARS));
+    let mut chars = 0;
+    let mut space = false;
+    for c in text.chars() {
+        let c = if c.is_control() || c.is_whitespace() { ' ' } else { c };
+        if c == ' ' {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            if chars + 1 >= MAX_CHAT_CHARS {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            space = false;
+        }
+        if chars >= MAX_CHAT_CHARS {
+            break;
+        }
+        out.push(c);
+        chars += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +258,18 @@ mod tests {
         let (r, p, b) = read_file(&got[1].1).unwrap();
         assert_eq!((r.as_str(), p.as_str(), b.len()), ("pma-voice", "client/main.lua", 500));
         assert_eq!(read_start(&got[2].1), Some(("pma-voice".into(), vec!["shared.lua".into(), "client/main.lua".into()])));
+    }
+
+    #[test]
+    fn chat_round_trip_and_cleaning() {
+        let body = chat(7, "Lucía", "¿vamos al puerto?");
+        assert_eq!(read_chat(&body), Some((7, "Lucía".into(), "¿vamos al puerto?".into())));
+        assert_eq!(read_chat(&[1]), None);
+        assert_eq!(clean_chat(b"  hola \n\t mundo  "), Some("hola mundo".into()));
+        assert_eq!(clean_chat(b" \r\n "), None);
+        assert_eq!(clean_chat(&[0x68, 0xFF, 0x69]), Some("h\u{FFFD}i".into()));
+        let long = "ñ".repeat(400);
+        assert_eq!(clean_chat(long.as_bytes()).unwrap().chars().count(), MAX_CHAT_CHARS);
     }
 
     #[test]
