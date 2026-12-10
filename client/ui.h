@@ -194,7 +194,8 @@ bool g_typing = false;
 std::string g_entry;                   // UTF-8
 wchar_t g_dead = 0;                    // a dead key (´ ¨ ` ^ ~) waiting for its letter
 int g_chatKey = 'T';                   // chat_key=T (a letter or F1-F24)
-bool g_chatOn = true;                  // chat=0: no chat at all
+bool g_chatOn = true;                  // chat=0: no chat at all (the settings menu turns it on and off)
+bool g_menuOpen = false;               // the settings menu (settings.h) has the keyboard
 
 size_t utf8Count(const std::string& s) {
     size_t n = 0;
@@ -238,7 +239,7 @@ std::wstring keyChars(DWORD vk, BYTE scan, bool& dead) {
 void sendChat(const std::string& line);  // vimp.cpp
 
 void onKey(DWORD key, WORD, BYTE scan, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
-    if (!g_chatOn || isUp) return;
+    if (!g_chatOn || isUp || g_menuOpen) return;
     if (!g_typing) {
         // Only once in the world and joined, and only on a fresh press (not the key repeating).
         if (static_cast<int>(key) == g_chatKey && !wasDown && g_myId >= 0) {
@@ -272,7 +273,7 @@ void chatLoad() {
     if (k.size() == 1 && std::isalnum(static_cast<unsigned char>(k[0]))) g_chatKey = std::toupper(static_cast<unsigned char>(k[0]));
     else if (k.size() > 1 && (k[0] == 'F' || k[0] == 'f') && std::atoi(k.c_str() + 1) >= 1 && std::atoi(k.c_str() + 1) <= 24)
         g_chatKey = VK_F1 + std::atoi(k.c_str() + 1) - 1;
-    if (g_chatOn) keyboardHandlerRegister(onKey);
+    keyboardHandlerRegister(onKey);  // always: the settings menu may turn the chat on later
     logf("ui: chat %d (key %s)", (int)g_chatOn, k.c_str());
 }
 
@@ -305,7 +306,7 @@ int draw(Ped me, bool meValid, uint64_t now) {
     lookAtWindow(now);
     if (!kit::g_log) kit::g_log = [](const char* m) { logf("%s", m); };
     kit::begin(g_w, g_h, s.scale, now);
-    if (GetAsyncKeyState(s.listKey) & 1) g_listShown = !g_listShown;
+    if ((GetAsyncKeyState(s.listKey) & 1) && !g_menuOpen) g_listShown = !g_listShown;
     if (g_sentHealth != INT32_MIN) g_maxHealth = std::max<int>(g_maxHealth, static_cast<int16_t>(g_sentHealth & 0xFFFF));
 
     Vector3 mePos = meValid ? ENTITY::GET_ENTITY_COORDS(me, FALSE) : vec(0, 0, 0);
@@ -360,6 +361,7 @@ int draw(Ped me, bool meValid, uint64_t now) {
     playerList(rows, meValid);
     kit::notices();
     if (g_typing) {
+        if (!g_chatOn) g_typing = false;
         // Closed when we leave the server or the world; the game gets no keys while it is open.
         if (g_myId < 0 || !meValid) g_typing = false;
         else blockGameInput(VH_BLOCK_KEYBOARD);

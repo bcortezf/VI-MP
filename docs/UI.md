@@ -21,6 +21,15 @@ UI, and images, so `ui_kit.h` draws each string in Barlow Condensed into a textu
   typed with the game window's keyboard layout, accents with dead keys included (´ then a gives á). What players type
   is drawn in ViceHook's own Segoe UI, not as textures: every texture stays until the game closes, and a chat would
   run out of them. Each line also goes to `vimp.log` as `chat: ...`.
+- **Settings menu**, in the middle (`menu_key`, F2: Esc is the game's own menu): the debug panel, name tags and their
+  distance, the player list, notices, the text chat, the interface size, and the voice chat (on or off, push to talk
+  or open microphone, volume, microphone gain). Up and down choose a row, left and right or Enter change it, Esc or F2
+  close it; a pad's D-pad, A and B work too. While it is open the game gets no keyboard. A change shows at once and is
+  written to `vimp.ini` (code: `client/settings.h`).
+
+`vimp.ini` is watched while playing: when another program changes one of the menu's keys (the launcher's Settings,
+whose *In game* section has the same rows, or an editor), the game applies it within a second and says so in a notice.
+A `VIMP_*` variable still wins at start, but a later change to the file is applied.
 
 A full health bar is the highest health seen (ours or anyone's), because a character's maximum cannot be read
 without a native that is not tested yet.
@@ -35,12 +44,15 @@ without a native that is not tested yet.
 | `notices` | 1 | 0: no notices |
 | `ui_scale` | 1 | everything bigger or smaller (0.5 to 3) |
 | `tags` | 1 | 0: no tags |
-| `chat` | 1 | 0: no chat (the server is not told we show it) |
+| `chat` | 1 | 0: no chat lines are shown and T does nothing |
 | `chat_key` | T | the key that opens the chat: a letter, a digit or F1 to F24 |
+| `menu_key` | F2 | the key that opens the settings menu: a letter, a digit or F1 to F24 |
+| `debug` | 1 | the debug panel (`debug_key`, F11, shows and hides it) |
 
 ## Trying it without the game
 
-`build\client\Release\ui_preview.exe <background.jpg> <out.png>` draws every part with sample players over an image.
+`build\client\Release\ui_preview.exe <background.jpg> <out.png>` draws every part with sample players over an image;
+scene 4 (`ui_preview <in> <out> 1920 1080 4`) draws the settings menu.
 `vimp-bot --names Lucia,Mateo,Sofia --showcase` puts three bots on a server to look at in game: one loses health and
 goes down for 4 s out of every 30, one has a pistol and aims half the time, and one is healthy.
 

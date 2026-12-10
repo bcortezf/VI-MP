@@ -22,6 +22,7 @@ use wry::http::{header::CONTENT_TYPE, Request, Response};
 use wry::{WebContext, WebViewBuilder};
 
 use crate::hostcfg::{self, HostCfg};
+use crate::ini::Ini;
 use crate::{exe_dir, game_exe, host_cfg_path, jstr, now_ms, resolve, Ctx};
 use vimp_proto::{info_request, ServerInfo, DEFAULT_PORT, VERSION};
 
@@ -349,8 +350,58 @@ const PLAY_OPTIONS: [(&str, &str); 5] =
     [("resolution", "--resolution"), ("upscaler", "--upscaler"), ("quality", "--quality"), ("fg", "--fg"), ("controls", "--controls")];
 
 fn settings_json(ctx: &Ctx) -> String {
-    let fields: Vec<String> = SETTINGS.iter().map(|k| format!("{}:{}", jstr(k), jstr(&ctx.get(k).unwrap_or_default()))).collect();
+    let mut fields: Vec<String> = SETTINGS.iter().map(|k| format!("{}:{}", jstr(k), jstr(&ctx.get(k).unwrap_or_default()))).collect();
+    // The in-game ones, from the client's vimp.ini; null when there is no larp folder yet.
+    match game_ini(ctx) {
+        Some(path) => {
+            let ini = Ini::load(&path);
+            let g: Vec<String> = GAME_SETTINGS.iter().map(|(k, d)| format!("{}:{}", jstr(k), jstr(&ini.get("vimp", k).unwrap_or_else(|| d.to_string())))).collect();
+            fields.push(format!("\"ingame\":{{{}}}", g.join(",")));
+        }
+        None => fields.push("\"ingame\":null".into()),
+    }
     format!("{{{}}}", fields.join(","))
+}
+
+/// The client's settings the in-game menu (F2) has too, with the client's defaults. The launcher writes them
+/// to larp\mods\vimp.ini, and a running game picks the change up within a second.
+const GAME_SETTINGS: [(&str, &str); 11] = [
+    ("debug", "1"),
+    ("tags", "1"),
+    ("tag_range", "150"),
+    ("players_list", "1"),
+    ("notices", "1"),
+    ("chat", "1"),
+    ("ui_scale", "1"),
+    ("voice", "1"),
+    ("voice_mode", "ptt"),
+    ("voice_volume", "1"),
+    ("mic_gain", "1"),
+];
+
+/// The client's vimp.ini: in the mods folder of the larp the launcher plays with.
+fn game_ini(ctx: &Ctx) -> Option<std::path::PathBuf> {
+    ctx.larp(None).ok().map(|l| l.join("mods").join("vimp.ini"))
+}
+
+/// Checks one in-game setting; the value as it goes in vimp.ini.
+fn check_game_setting(key: &str, value: &str) -> Result<String, String> {
+    let v = value.trim();
+    let range = |lo: f32, hi: f32| match v.parse::<f32>() {
+        Ok(x) if (lo..=hi).contains(&x) => Ok(v.to_string()),
+        _ => Err(format!("{key}: {v} is not a number from {lo} to {hi}")),
+    };
+    match key {
+        "debug" | "tags" | "players_list" | "notices" | "chat" | "voice" if v == "0" || v == "1" => Ok(v.to_string()),
+        "debug" | "tags" | "players_list" | "notices" | "chat" | "voice" => Err(format!("{key}: {v} is not 0 or 1")),
+        "voice_mode" if v == "ptt" || v == "open" => Ok(v.to_string()),
+        "voice_mode" => Err(format!("voice_mode: {v} is not ptt or open")),
+        "tag_range" => range(10.0, 2000.0),
+        "ui_scale" => range(0.5, 3.0),
+        "voice_volume" => range(0.0, 2.0),
+        "mic_gain" => range(0.0, 4.0),
+        _ => Err(format!("unknown setting {key}")),
+    }
 }
 
 /// The profiles: the names in [profiles], with the one in use first if it is not there.
@@ -550,6 +601,29 @@ impl Host {
                 }
                 if let Some(n) = ctx.get("name") {
                     ctx.cfg.set("profiles", &n, "");
+                }
+                // The in-game settings go to the client's vimp.ini, where a running game reads them.
+                let mut game_saved = Ok(());
+                if let Some(path) = game_ini(&ctx) {
+                    let mut ini = Ini::load(&path);
+                    let mut changed = false;
+                    for (k, _) in GAME_SETTINGS {
+                        let Some(v) = field(msg, k) else { continue };
+                        match check_game_setting(k, &v) {
+                            Ok(v) if ini.get("vimp", k).as_deref() != Some(v.as_str()) => {
+                                ini.set("vimp", k, &v);
+                                changed = true;
+                            }
+                            Ok(_) => {}
+                            Err(e) => bad.push(e),
+                        }
+                    }
+                    if changed {
+                        game_saved = ini.save(&path).map_err(|e| format!("cannot write {}: {e}", path.display()));
+                    }
+                }
+                if let Err(e) = game_saved {
+                    bad.push(e);
                 }
                 match ctx.save() {
                     Err(e) => self.notice("bad", &e),
@@ -1005,6 +1079,17 @@ mod tests {
         assert_eq!(check_setting("upscaler", ""), Ok(None));
         assert_eq!(check_setting("name", "  Lu[c]ia=  "), Ok(Some("Lucia".into())));
         assert!(check_setting("larp", "C:\\nowhere").is_err());
+    }
+
+    #[test]
+    fn game_settings_are_checked() {
+        assert_eq!(check_game_setting("debug", "0"), Ok("0".into()));
+        assert!(check_game_setting("debug", "yes").is_err());
+        assert_eq!(check_game_setting("ui_scale", " 1.25 "), Ok("1.25".into()));
+        assert!(check_game_setting("ui_scale", "9").is_err());
+        assert_eq!(check_game_setting("voice_mode", "open"), Ok("open".into()));
+        assert!(check_game_setting("server", "1").is_err());
+        assert!(GAME_SETTINGS.iter().all(|(k, d)| check_game_setting(k, d).is_ok()));
     }
 
     #[test]

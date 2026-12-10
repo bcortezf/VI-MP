@@ -98,6 +98,29 @@
     fg: [['', "larp's default"], ['off', 'Off'], ['2x', '2×'], ['3x', '3×'], ['4x', '4×']],
     controls: [['', "larp's default"], ['mnk', 'Mouse and keyboard'], ['pad', 'Controller']],
   };
+  // In game (the client's vimp.ini; the game's F2 menu has the same rows and picks a change up while playing).
+  const ONOFF = [['1', 'On'], ['0', 'Off']];
+  const PCT = (vs) => vs.map((v) => [String(v), Math.round(v * 100) + '%']);
+  const GAME = [
+    ['debug', 'Debug panel', ONOFF, 'The network and sync panel, top left.'],
+    ['tags', 'Name tags', ONOFF],
+    ['tag_range', 'Name tag distance', [50, 100, 150, 250, 500].map((v) => [String(v), v + ' m'])],
+    ['players_list', 'Player list', ONOFF],
+    ['notices', 'Notices', ONOFF],
+    ['chat', 'Text chat', ONOFF],
+    ['ui_scale', 'Interface size', PCT([0.75, 0.9, 1, 1.1, 1.25, 1.5])],
+    ['voice', 'Voice chat', ONOFF],
+    ['voice_mode', 'Talk', [['ptt', 'Push to talk'], ['open', 'Open microphone']]],
+    ['voice_volume', 'Voice volume', PCT([0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2])],
+    ['mic_gain', 'Microphone gain', PCT([0.5, 0.75, 1, 1.5, 2, 3])],
+  ];
+  const gamePick = (g, [k, label, opts, hint]) => {
+    const cur = g[k] ?? '';
+    const list = opts.some(([val]) => val === cur) || cur === '' ? opts : [[cur, cur], ...opts];
+    return `<div class="row"><label for="g-${k}">${label}</label>
+      <select id="g-${k}" data-game>${list.map(([val, l]) => `<option value="${esc(val)}" ${cur === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span></span>
+      ${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+  };
   function drawSettings() {
     const v = st.info.settings || {};
     const text = (k, label, hint, browse) => `<div class="row"><label for="s-${k}">${label}</label>
@@ -111,11 +134,13 @@
       <h2>Game</h2>${text('larp', 'larp folder', 'The folder with bin\\larp.exe.', true)}${text('game', 'Game', 'game_scarlett_master.exe. Empty: the one larp knows (game-dir.txt).', true)}
       <h2>Graphics and controls</h2>${pick('resolution', 'Resolution')}${pick('upscaler', 'Upscaler')}${pick('quality', 'Upscaler quality')}
       ${pick('fg', 'Frame generation', 'Needs DLSS or FSR.')}${pick('controls', 'Controls')}
+      <h2>In game</h2>${v.ingame ? '<div class="hint">Also in the game: F2. Saving here changes a running game within a second.</div>' + GAME.map((r) => gamePick(v.ingame, r)).join('') : '<div class="hint">Pick the larp folder first: these live in its mods\\vimp.ini.</div>'}
       <div class="save"><div class="connect" id="s-save"><span>Save</span></div></div>`;
   }
   const saveSettings = () => {
     const m = { cmd: 'settings' };
     ['name', 'larp', 'game', 'resolution', 'upscaler', 'quality', 'fg', 'controls'].forEach((k) => { m[k] = $(`#s-${k}`).value; });
+    document.querySelectorAll('[data-game]').forEach((el) => { m[el.id.slice(2)] = el.value; });
     send(m);
   };
 

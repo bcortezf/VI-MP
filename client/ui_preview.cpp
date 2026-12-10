@@ -105,6 +105,26 @@ int wmain(int argc, wchar_t** argv) {
             notices();
             chat(true, "give me 2 min");
             badge({1, "Leonida Roleplay", "Alex", "", 38});
+        } else if (scene == 4) {
+            // The settings menu (settings.h) over the badge and the list.
+            playerList({{"Alex", "you", kSun, false, true, 1.0f, -1}}, 0, "PLAYERS", "0 near", "F3");
+            badge({1, "Leonida Roleplay", "Alex", "", 38});
+            MenuView v;
+            v.keyName = "F2";
+            v.sel = 1;
+            v.status = "Saved";
+            v.rows = {{"Interface", "Debug panel", "", "The network and sync panel, top left, and the world marks.", 0},
+                      {"Interface", "Name tags", "", "Names, health and state over other players.", 1},
+                      {"Interface", "Name tag distance", "150 m", "", -1, 0.5f},
+                      {"Interface", "Player list", "", "", 1},
+                      {"Interface", "Notices", "", "", 1},
+                      {"Interface", "Text chat", "", "", 1},
+                      {"Interface", "Interface size", "100%", "", -1, 0.4f},
+                      {"Voice", "Voice chat", "", "", 1},
+                      {"Voice", "Talk", "Push to talk", ""},
+                      {"Voice", "Voice volume", "100%", "", -1, 4 / 7.f},
+                      {"Voice", "Microphone gain", "100%", "", -1, 0.4f}};
+            menu(v);
         } else {
             playerList({}, 0, "PLAYERS", "0 near", "F3");
             badge({scene == 1 ? 0 : (scene == 2 ? 2 : 3), "190.12.44.7:7788", "Alex", "server full", 0});
