@@ -53,7 +53,8 @@ play options:
   --controls mnk|pad   --console x|s             --data DIR --cache DIR   larp's save and cache folders
   --save               freeroam starting from your save (default in freeroam: no save game, a data
                        folder of VI:MP's own, <larp>\\vimp\\<name>\\data, made once from larp's without
-                       the saves; settings and profile kept, your story is never touched)
+                       the saves; settings and profile kept, the game's autosaves there cleared on
+                       every start, your story is never touched)
   --set KEY=VALUE      any variable for the game (LARP_PERF_OVERLAY=1...)
   --vimp key=value     any client setting of vimp.ini for this start (debug=0, tags=0...)
   --log FILE           larp's output (default: <larp>\\vimp-play.log)
@@ -778,9 +779,15 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
 
 /// A data folder with no save game: a copy of `from` without the save slots (SARC*) and temp files, made once.
 /// The profile (and the legal screens it accepted) and the settings stay, so the game goes straight to a new game.
+/// The game autosaves into this folder while it runs (a SARC* slot in the middle of the prologue), and the next
+/// start would load that save instead of a new game: every start clears the save slots again.
 fn fresh_data(from: &Path, to: &Path) -> Result<(), String> {
     let mark = to.with_extension("made");
     if mark.exists() {
+        let n = clear_saves(to).map_err(|e| format!("cannot clear the saves in {}: {e}", to.display()))?;
+        if n > 0 {
+            println!("  cleared {n} autosave(s) from {}", to.display());
+        }
         return Ok(());
     }
     if !from.is_dir() {
@@ -806,6 +813,33 @@ fn fresh_data(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::write(&mark, from.display().to_string()).map_err(|e| e.to_string())?;
     println!("  made {} (no save game) from {}", to.display(), from.display());
     Ok(())
+}
+
+/// Removes the save slots (SARC*) and lock files (*.inuse) under `dir`, VI:MP's own data folder; returns how
+/// many save slots went.
+fn clear_saves(dir: &Path) -> std::io::Result<usize> {
+    let mut n = 0;
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        let is_dir = e.file_type()?.is_dir();
+        if name.starts_with("SARC") {
+            if is_dir {
+                std::fs::remove_dir_all(e.path())?;
+            } else {
+                std::fs::remove_file(e.path())?;
+            }
+            n += 1;
+        } else if !is_dir && name.ends_with(".inuse") {
+            std::fs::remove_file(e.path())?;
+        } else if is_dir {
+            n += clear_saves(&e.path())?;
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(windows)]
@@ -1076,5 +1110,35 @@ mod tests {
     #[test]
     fn json_strings_are_escaped() {
         assert_eq!(jstr("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn fresh_data_drops_the_autosaves_on_every_start() {
+        let root = std::env::temp_dir().join(format!("vimp-fresh-{}-{}", std::process::id(), now_ms()));
+        let (from, to) = (root.join("larp-data"), root.join("vimp").join("p").join("data"));
+        let slots = |d: &Path| d.join("ID").join("saves").join("0009").join("user");
+        std::fs::create_dir_all(slots(&from).join("SARC0001~aa")).unwrap();
+        std::fs::write(slots(&from).join("Player~bb"), "profile").unwrap();
+        std::fs::write(from.join("settings.ini"), "s").unwrap();
+
+        fresh_data(&from, &to).unwrap();
+        assert!(slots(&to).join("Player~bb").is_file());
+        assert!(!slots(&to).join("SARC0001~aa").exists());
+
+        // The game autosaves while it runs; the next start must not load that.
+        std::fs::create_dir_all(slots(&to).join("SARC0015~cc")).unwrap();
+        std::fs::write(slots(&to).join("SARC0015~cc").join("x"), "save").unwrap();
+        std::fs::write(slots(&to).join("SARC0016~dd"), "save").unwrap();
+        std::fs::write(to.join("data.inuse"), "1").unwrap();
+        fresh_data(&from, &to).unwrap();
+        assert!(!slots(&to).join("SARC0015~cc").exists());
+        assert!(!slots(&to).join("SARC0016~dd").exists());
+        assert!(!to.join("data.inuse").exists());
+        assert!(slots(&to).join("Player~bb").is_file());
+        assert!(to.join("settings.ini").is_file());
+        // larp's own data keeps its saves.
+        assert!(slots(&from).join("SARC0001~aa").is_dir());
+        assert_eq!(clear_saves(&to).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
