@@ -201,21 +201,12 @@ ensure vimp-trainer
         Front | Out-Null; [T]::Turn(2, 1); Start-Sleep 2
         Shot 'trainer-05-driving'
     }
-    # 3. Teleport > Places > Jason's house (the car comes along).
-    if (Open) {
-        Menu @($DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 1
-        Shot 'trainer-06-teleport'
-        Menu @($DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 5
-        Shot 'trainer-07-teleported'
-        Menu @($ESC) | Out-Null; Start-Sleep 3
-        Front | Out-Null; [T]::Turn(2, 1); Start-Sleep 2
-        Shot 'trainer-08-after-teleport'
-    }
-    # 4. World: Heavy rain in daylight, then Sunset (19:30), for the whole server.
+    # 3. World: Noon and Heavy rain, then Sunset (19:30), for the whole server.
     if (Open) {
         Menu @($DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 1
         Shot 'trainer-09-world'
-        Menu @($DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 3
+        Menu @($DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 2   # Noon
+        Menu @($DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 3   # Heavy rain
         Shot 'trainer-10-rain-set'
         Menu @($ESC) | Out-Null; Start-Sleep 15
         Front | Out-Null; Start-Sleep 2
@@ -228,6 +219,16 @@ ensure vimp-trainer
         Menu @($DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 3
         Shot 'trainer-13-sunset'
         Menu @($ESC) | Out-Null; Start-Sleep 3
+    }
+    # 4. Teleport > Places > Jason's house (indoors: the player goes on foot, the car stays).
+    if (Open) {
+        Menu @($DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 1
+        Shot 'trainer-06-teleport'
+        Menu @($DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 5
+        Shot 'trainer-07-teleported'
+        Menu @($ESC) | Out-Null; Start-Sleep 3
+        Front | Out-Null; [T]::Turn(2, 1); Start-Sleep 2
+        Shot 'trainer-08-after-teleport'
     }
     # 5. Player > Heal and God mode; then close with F1.
     if (Open) {

@@ -48,6 +48,16 @@ the server window sends the new list to everyone.
 The four cars listed are the models VI:MP already uses (`/car`, seen in the game's own vehicle pool); their names are
 placeholders until the models are identified.
 
+A place with `indoors = true` (Jason's house) is reached on foot: a player in a vehicle gets out of it first, so the
+vehicle does not end up inside the house.
+
+## Tested in the game (2026-12-10)
+
+Works: the menu over the game (keyboard and mouse focus), making a car (everyone sees it; the player is put at the
+wheel), teleporting with the car to a place, the server's time (noon, sunset) for everyone, toasts. Not seen working:
+**heavy rain** (`SET_WEATHER_TYPE` is called as ViceHook's ViceMenu does; the sky clouded over but no rain fell in
+30 s), so the weather list is unconfirmed. Not tried: `indoors` places on foot, noclip, weapon sets, coordinates.
+
 ## What it needs from VI:MP
 
 These were added for it, and any resource can use them:
