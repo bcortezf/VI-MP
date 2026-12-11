@@ -1,0 +1,132 @@
+{
+    "_comment": "VI:MP (GTA VI multiplayer) server egg. Needs the image from packaging/pterodactyl/Dockerfile on each node.",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-11T20:30:00+00:00",
+    "name": "VI:MP",
+    "author": "noreply@vi-mp.invalid",
+    "description": "VI:MP server (GTA VI multiplayer, UDP and its info.json on TCP, same port). Built from source at the first start; with Auto update on, every restart brings in the newest commit of the branch and rebuilds when the code changed. The first build needs about 2 GB of RAM and a few minutes; the server itself uses a few MB. Build the image first on the node: docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest packaging/pterodactyl",
+    "features": null,
+    "docker_images": {
+        "VI:MP (Rust + g++)": "ghcr.io/bcortezf/vimp-pterodactyl:latest"
+    },
+    "file_denylist": [],
+    "startup": "bash src/packaging/pterodactyl/start.sh",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"VI:MP server \\\"\"}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# VI:MP egg install: clone the repository. The server builds itself at its first start (start.sh).\n# \"Reinstall\" in the panel fetches GIT_BRANCH again and forces a fresh build, keeping server.cfg,\n# resources and everything else in the server's folder.\nset -e\napt-get update -qq\napt-get install -y -qq --no-install-recommends git ca-certificates > /dev/null\ncd /mnt/server\nBRANCH=\"${GIT_BRANCH:-main}\"\nif [ -d src/.git ]; then\n    git -c safe.directory='*' -C src remote set-url origin \"$GIT_REPO\"\n    git -c safe.directory='*' -C src fetch -q --depth 1 origin \"$BRANCH\"\n    git -c safe.directory='*' -C src reset -q --hard FETCH_HEAD\nelse\n    rm -rf src\n    git clone --depth 1 -b \"$BRANCH\" \"$GIT_REPO\" src\nfi\nrm -f .vimp-built\necho \"VI:MP: $(git -c safe.directory='*' -C src log -1 --format='%h %s')\"\necho \"Install done: the first start builds vimp-server (a few minutes).\"\n",
+            "container": "ghcr.io/ptero-eggs/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Git repository",
+            "description": "The VI:MP repository the server is built from.",
+            "env_variable": "GIT_REPO",
+            "default_value": "https://github.com/bcortezf/VI-MP.git",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:256",
+            "field_type": "text"
+        },
+        {
+            "name": "Branch",
+            "description": "The branch to build and to follow (main, develop, feat/...).",
+            "env_variable": "GIT_BRANCH",
+            "default_value": "main",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Auto update",
+            "description": "1: every start brings in the branch's newest commit and rebuilds when the code changed. 0: keep the code as it is (Reinstall still updates).",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:0,1",
+            "field_type": "text"
+        },
+        {
+            "name": "Server name",
+            "description": "The name the server list shows.",
+            "env_variable": "SERVER_NAME",
+            "default_value": "VI:MP",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Max players",
+            "description": "Players at once.",
+            "env_variable": "MAX_PLAYERS",
+            "default_value": "32",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,1024",
+            "field_type": "text"
+        },
+        {
+            "name": "Range",
+            "description": "Metres within which players see each other (50 to 1000). Smaller sends less.",
+            "env_variable": "RANGE",
+            "default_value": "300",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:50,1000",
+            "field_type": "text"
+        },
+        {
+            "name": "Tick rate",
+            "description": "Snapshots a second (10 to 30). Clients send 20 a second.",
+            "env_variable": "TICK_HZ",
+            "default_value": "20",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:10,30",
+            "field_type": "text"
+        },
+        {
+            "name": "Password",
+            "description": "Players must give it to join. Empty: open.",
+            "env_variable": "SERVER_PASSWORD",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Spawn",
+            "description": "Where freeroam players start: x,y,z[,heading]. Empty: the server's default.",
+            "env_variable": "SPAWN",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|regex:/^-?[0-9.]+,-?[0-9.]+,-?[0-9.]+(,-?[0-9.]+)?$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Extra arguments",
+            "description": "More vimp-server options, as typed after the command.",
+            "env_variable": "EXTRA_ARGS",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:256",
+            "field_type": "text"
+        }
+    ]
+}
