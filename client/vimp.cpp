@@ -39,6 +39,7 @@
 #include "pending.h"
 #include "pads.h"
 #include "vehstate.h"
+#include "arm.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -149,6 +150,8 @@ struct Settings {
     bool vehParts = true;                    // veh_parts=0: doors, tyres, windows and health are left alone
     bool vehLights = true;                   // veh_lights=0: headlights and high beams are not read or put on
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
+    // The weapon in a copy's hand (weaponsync.h).
+    bool weaponGive = true;                  // weapon_give=0: a copy is only told SET_CURRENT_PED_WEAPON
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -454,6 +457,7 @@ void loadSettings() {
     g_cfg.vehParts = iniString("veh_parts", "1") != "0";
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
+    g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -488,9 +492,10 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
-    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d",
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
+         "weapon_give %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend);
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -583,6 +588,8 @@ struct Remote {
     float aimAt[3] = {};  // where it aims (the weapon node's 21-byte form), and when that came
     uint64_t aimAtWhen = 0;
     uint64_t weaponTried = 0;  // the weapon last put in the ped's hand
+    arm::State arm;            // weapon_give: what its ped was given and holds (weaponsync.h), for ped armPed
+    Ped armPed;
     int16_t health = 0;
     bool dead = false, haveHealth = false;
     uint64_t lastShot = 0;
@@ -2315,8 +2322,8 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
     return true;
 }
 
-// The weapon a remote holds: this build has no GIVE_WEAPON_TO_PED, so it is only put in hand
-// (works if the ped has it); guarded, as the arguments are a guess.
+// The weapon a remote holds: this build has no GIVE_WEAPON_TO_PED native, so with weapon_give=0 it is only put
+// in hand (works if the ped has it; weaponsync.h gives it first); guarded, as the arguments are a guess.
 bool guardedSetWeapon(Ped ped, uint64_t weapon) {
     __try {
         vh::invoke<void>(0xAB6883F352096D4Dull, ped, weapon, TRUE, 0, FALSE, FALSE, 0);  // SET_CURRENT_PED_WEAPON
@@ -2494,7 +2501,10 @@ void bb(uint16_t id, const char* what, const float* at = nullptr, float extra = 
     std::fflush(f);
 }
 
+namespace wsync { bool apply(uint16_t id, Remote& rm, uint64_t now); }  // weaponsync.h
+
 void applyWeapon(uint16_t id, Remote& rm) {
+    if (wsync::apply(id, rm, nowMs())) return;  // weapon_give: given, drawn and put away there
     if (rm.weapon == rm.weaponTried) return;
     rm.weaponTried = rm.weapon;
     bool ok = guardedSetWeapon(rm.ped, rm.weapon);
@@ -2701,6 +2711,7 @@ namespace {
 
 #include "pendingguard.h"
 #include "vehsync.h"
+#include "weaponsync.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -3775,7 +3786,7 @@ void sendStage2(Ped me, uint64_t now) {
     }
 
     // Weapon in hand, aiming.
-    uint64_t weapon = currentWeapon(me);
+    uint64_t weapon = wsync::sendable(me, currentWeapon(me));  // its item hash (weapon_give), 0 for none
     int player = vh::invoke<int>(0x26A8372BB81C7A4Full);                   // GET_PLAYER_INDEX
     bool aiming = weapon && vh::invoke<BOOL>(0xB41E31626C906982ull, player);  // IS_PLAYER_FREE_AIMING
     uint64_t packedW = (weapon & ~(1ull << 63)) | (aiming ? 1ull << 63 : 0);

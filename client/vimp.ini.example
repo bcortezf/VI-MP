@@ -136,6 +136,12 @@ veh_parts=1
 veh_burnout=1
 veh_lights=1
 
+; weapon_give=1: the weapon another player holds is given to their copy here (into its inventory, 120 rounds, with
+; the game's own function, checked against the dump first), drawn, and put away when they hold none; a weapon this
+; game does not define is logged and left alone. Yours goes out as its item hash. 0: the copy is only told
+; SET_CURRENT_PED_WEAPON, which works only if it already has the weapon. No shots or damage from it. [weapon:]
+weapon_give=1
+
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
 ; than voice_vad (0..1). voice_range: metres you are heard at, until a resource (pma-voice) says.

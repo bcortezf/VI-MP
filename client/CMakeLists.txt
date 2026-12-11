@@ -124,6 +124,10 @@ add_executable(pads_test pads_test.cpp)
 target_compile_options(pads_test PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(pads_test PRIVATE xinput)
 
+# arm_test: arming a copy of another player (arm.h: give, wait, draw, put away), no game.
+add_executable(arm_test arm_test.cpp)
+target_compile_options(arm_test PRIVATE /W4 /EHsc /utf-8)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)

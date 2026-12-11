@@ -65,7 +65,7 @@ Nodes:
 |---|---|---|---|
 | 1 | IDENTITY | the name (UTF-8) | the server, from HELLO (a client cannot change it) |
 | 2 | APPEARANCE | u64 model key, u64 outfit (0: unknown) | the owner, when it changes |
-| 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming) | the owner, when it changes |
+| 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming); while aiming also f32 x, y, z (where it aims) | the owner, when it changes; the weapon is the game's item hash (low 32 bits; `weapon_give` maps an info hash back to its item and sends empty hands as 0) |
 | 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
 | 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
@@ -92,6 +92,10 @@ The owner reads the car it is in, and its own cars within 30 m, four times a sec
 changes (health only by 8 or more), and again every 15 s while the car is not whole. A copy applies only what
 differs from what it last applied; a broken part that is whole again is the game's own repair; its doors are left
 alone while someone gets in or out and for 3 s after.
+
+A copy is given the weapon in WEAPON (`weapon_give`, client/weaponsync.h): into its inventory with 120 rounds, drawn once it is
+there (or given up after 5 s), and put away for 0 or WEAPON_UNARMED; a weapon the receiver's game does not define is
+logged and left alone. Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
 
 VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (reserved), bits 4 and 5 left and
 right indicators (reserved), bit 6 the sender could read the lights (without it bits 1 and 2 say nothing and a copy's
