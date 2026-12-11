@@ -559,7 +559,7 @@ struct Remote {
     // A remote car's copy, measured each second (driveVehicle): off its pose across the ground, its height above
     // the ground here and its pose's, and how many times it was put back at once.
     struct CarStats {
-        int n = 0, snaps = 0;
+        int n = 0, snaps = 0, wheels = 0, still = 0;  // frames on all four wheels; frames left alone (still)
         double errSum = 0, errMax = 0, aglSum = 0, aglMax = 0, poseAglSum = 0, speedSum = 0;
     } car;
     // What the debug tools say about it (ents, the F11 panel, the marks over remote cars), logged when it changes.
@@ -1944,6 +1944,13 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         float k = g_cfg.carRot == 1 ? 57.29578f : 1.0f;
         vh::invoke<void>(0x0121BBE16337CEB2ull, rm.ped, vec(p.rot[0] * k, p.rot[1] * k, p.heading * k), 2, TRUE);  // SET_ENTITY_ROTATION
     }
+    // Beta 4: the copy sat about 0.2 m lower than its driver's car and, standing, hit the ground and bounced with a
+    // thud. Every frame its velocity was written with our own gravity added (-0.32 m/s), even with its wheels on
+    // the ground, pushing it into its springs. Now: on all four wheels, no gravity of ours (its springs hold it); at
+    // rest where it should be (pose under 0.3 m/s, within 0.3 m), its velocity is not written at all.
+    bool wheels = vh::invoke<BOOL>(0xD69AB11FF2A2EE6Aull, rm.ped) != 0;  // IS_VEHICLE_ON_ALL_WHEELS
+    float poseSpeed = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
+    bool still = !snap && poseSpeed < 0.3f && err < 0.3f;
     float vx = p.vel[0], vy = p.vel[1], vz = p.vel[2];
     if (!snap) {
         float pull = g_cfg.carPull, cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
@@ -1952,9 +1959,9 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         vy += cy;
         // Its own fall or climb, from its height last frame (this build has no GET_ENTITY_VELOCITY in our table).
         float own = rm.carPrevT && now > rm.carPrevT ? (cur.z - rm.carPrevZ) * 1000.f / static_cast<float>(now - rm.carPrevT) : 0.f;
-        vz = std::fabs(dz) > 1.0f ? p.vel[2] + dz * pull : own - 9.8f * 0.033f;  // near: gravity and its wheels
+        vz = std::fabs(dz) > 1.0f ? p.vel[2] + dz * pull : wheels ? own : own - 9.8f * 0.033f;  // near: its wheels, else gravity
     }
-    vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
+    if (!still) vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
     rm.carPrevZ = cur.z;
     rm.carPrevT = now;
     rm.lastErr = err;
@@ -1968,6 +1975,8 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (agl > cs.aglMax) cs.aglMax = agl;
     cs.poseAglSum += agl + dz;  // the pose's height above our ground here (near enough over a metre or two)
     cs.speedSum += std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
+    cs.wheels += wheels ? 1 : 0;
+    cs.still += still ? 1 : 0;
     if (!rm.carSince) rm.carSince = now;
     if (now - rm.carSince >= 1000 && cs.n) {
         {
@@ -1977,10 +1986,11 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
                  g_cfg.carRot == 1 ? "deg" : g_cfg.carRot == 2 ? "flat" : "rad");
         }
         double speed = cs.speedSum / cs.n;
-        if (speed > 0.5 || cs.snaps || cs.errMax > 0.5 || g_cfg.observe)
-            logf("car %u: off its pose %.2f m (max %.2f) across, %.2f m above our ground (max %.2f), its pose %.2f m; "
-                 "%d put back at once; %.1f m/s",
-                 id, cs.errSum / cs.n, cs.errMax, cs.aglSum / cs.n, cs.aglMax, cs.poseAglSum / cs.n, cs.snaps, speed);
+        // Every second, moving or standing (standing too: is it at its driver's height, does it bounce?).
+        logf("car %u: off its pose %.2f m (max %.2f) across, %.2f m above our ground (max %.2f), its pose %.2f m; "
+             "%d put back at once; %.1f m/s; on all wheels %d%%, left alone (still) %d%%",
+             id, cs.errSum / cs.n, cs.errMax, cs.aglSum / cs.n, cs.aglMax, cs.poseAglSum / cs.n, cs.snaps, speed,
+             cs.wheels * 100 / cs.n, cs.still * 100 / cs.n);
         cs = {};
         rm.carSince = now;
     }
