@@ -1288,7 +1288,7 @@ void onItem(const Item& it, uint64_t now) {
             if (it.blobKind == 8) ui::onChat(body);  // KIND_CHAT
             else if (vehicleBlob(it.blobKind, body, now)) {
             }
-            else scripts::onBlob(it.blobKind, body);
+            else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
     }
@@ -4805,6 +4805,7 @@ void scriptMain() {
         env.vehicleResult = scriptCarResult;
         // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
         env.nuiHost = iniString("nui_host", "");
+        env.enabled = g_cfg.scripts;
         scripts::init(env, g_dir);
     }
     voiceStart();

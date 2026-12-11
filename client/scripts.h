@@ -33,6 +33,8 @@ struct Env {
     int (*vehicleResult)(int ticket, Entity* out) = nullptr;
     // The vimp.exe that shows resource pages (nui.h); empty: none.
     std::string nuiHost;
+    // scripts=0 in vimp.ini: onBlob takes nothing.
+    bool enabled = true;
 };
 
 void init(const Env& env, const std::string& dataDir);

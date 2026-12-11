@@ -2,14 +2,17 @@
 // server; this file is the host under it: msgpack and json, natives by FiveM name, resources,
 // events, exports, state bags, convars, commands, key mappings and key-value storage.
 //
-// Scripts come from the server. They get no `io`, no `package`, no binary chunks and only the
-// clock part of `os` (FiveM's sandbox): a server must not reach a player's files.
+// Scripts come from the server. They get no `io`, no `package`, no binary chunks, only the clock
+// part of `os` and only debug.traceback (script_sandbox.cpp): a server must not reach a player's files.
+// What the server names (resources, their files) is checked first (script_guard.h).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
 #include "nui.h"
+#include "script_guard.h"
+#include "script_sandbox.h"
 #include "scripts.h"
 #include "native_prompts.h"
 #include "voice.h"
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <set>
@@ -62,6 +66,7 @@ struct Vm {
 
 Env g_env;
 std::string g_dataDir;
+bool g_enabled = true;
 std::vector<std::unique_ptr<Vm>> g_vms;
 // Files that came for each resource, until (and after) it starts: resource -> path -> bytes.
 std::map<std::string, std::map<std::string, std::string>> g_files;
@@ -691,6 +696,25 @@ uint32_t argInt(lua_State* L, int i) {
     }
 }
 
+// A string a native returned at `p`, read only from committed readable memory, at most 4 KB; nil
+// when `p` is not such memory.
+void pushSafeString(lua_State* L, uint64_t p) {
+    if (p < 0x10000) { lua_pushnil(L); return; }
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(p), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+        (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+        !(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+        lua_pushnil(L);
+        return;
+    }
+    uint64_t end = reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize;
+    size_t room = static_cast<size_t>(std::min<uint64_t>(end - p, 4096));
+    const char* s = reinterpret_cast<const char*>(p);
+    const void* z = memchr(s, 0, room);
+    if (!z) { lua_pushnil(L); return; }
+    lua_pushlstring(L, s, static_cast<size_t>(static_cast<const char*>(z) - s));
+}
+
 // Pushes the result of a native in Lua, by its result code.
 int pushResult(lua_State* L, char ret, const uint64_t* r) {
     switch (ret) {
@@ -710,13 +734,48 @@ int pushResult(lua_State* L, char ret, const uint64_t* r) {
         lua_call(L, 3, 1);
         return 1;
     }
-    case 's': lua_pushstring(L, reinterpret_cast<const char*>(r[0])); return 1;
+    case 's': pushSafeString(L, r[0]); return 1;
     default: lua_pushinteger(L, static_cast<lua_Integer>(r[0])); return 1;
     }
 }
 
+// Citizen.PointerValueInt() and friends: a pointer argument, to memory this host owns for the call.
+// Its value after the call is one more result, as in FiveM.
+const char* const kPointerMeta = "vimp.pointer";
+struct PointerArg {
+    char type;  // 'i' int, 'f' float, 'v' vector3
+    int32_t i;
+    float f;
+};
+
+// Result markers for Citizen.InvokeNative (Citizen.ResultAsInteger() and friends).
+char kResInt = 'i', kResFloat = 'f', kResString = 's', kResVector = 'v', kResLong = 'a';
+
+// The result marker given among `from`..top, or 0.
+char resultMarker(lua_State* L, int from) {
+    for (int k = from; k <= lua_gettop(L); ++k) {
+        if (lua_type(L, k) != LUA_TLIGHTUSERDATA) continue;
+        void* u = lua_touserdata(L, k);
+        if (u == &kResInt || u == &kResFloat || u == &kResString || u == &kResVector || u == &kResLong) return *static_cast<char*>(u);
+    }
+    return 0;
+}
+
 // Calls native `d` with Lua arguments from `first` on.
+//
+// An `a` (any) argument may be an integer, a pointer or a string: the native table cannot say which.
+// So a pointer is only ever one this host made: a string (copied first, with room to spare) or a
+// Citizen.PointerValue* marker. A plain number is a value, cut to its low 32 bits, so that it cannot
+// name the game's memory (above 4 GB) as an address.
 int callTyped(lua_State* L, const NativeDef* d, int first) {
+    // Nothing here raises a Lua error before the results: it would jump over `strs`.
+    struct Slot {
+        alignas(16) uint8_t bytes[32];
+        char type;
+    };
+    Slot slots[8];
+    int nslots = 0;
+    std::vector<std::unique_ptr<char[]>> strs;
     nativeInit(d->id);
     int i = first;
     for (const char* a = d->args; *a; ++a) {
@@ -753,14 +812,33 @@ int callTyped(lua_State* L, const NativeDef* d, int first) {
             }
             break;
         }
-        default: {  // 'a': a raw cell; strings as a pointer to their bytes (alive while on the stack)
+        default: {  // 'a': see above
             uint64_t c = 0;
             switch (lua_type(L, i)) {
-            case LUA_TSTRING: c = reinterpret_cast<uint64_t>(lua_tostring(L, i)); break;
+            case LUA_TSTRING: {
+                size_t n;
+                const char* s = lua_tolstring(L, i, &n);
+                if (n > (1u << 20)) break;  // a native has no use for more; it gets 0
+                strs.emplace_back(new char[n + 64]());
+                memcpy(strs.back().get(), s, n);
+                c = reinterpret_cast<uint64_t>(strs.back().get());
+                break;
+            }
             case LUA_TBOOLEAN: c = lua_toboolean(L, i) ? 1 : 0; break;
             case LUA_TNUMBER:
-                if (lua_isinteger(L, i)) c = static_cast<uint64_t>(lua_tointeger(L, i));
+                if (lua_isinteger(L, i)) c = static_cast<uint32_t>(lua_tointeger(L, i));
                 else { float f = static_cast<float>(lua_tonumber(L, i)); memcpy(&c, &f, 4); }
+                break;
+            case LUA_TUSERDATA:
+                if (auto pa = static_cast<PointerArg*>(luaL_testudata(L, i, kPointerMeta))) {
+                    if (nslots == 8) break;  // more than any native takes; 0
+                    Slot& sl = slots[nslots++];
+                    memset(sl.bytes, 0, sizeof sl.bytes);
+                    sl.type = pa->type;
+                    if (pa->type == 'i') memcpy(sl.bytes, &pa->i, 4);
+                    else if (pa->type == 'f') memcpy(sl.bytes, &pa->f, 4);
+                    c = reinterpret_cast<uint64_t>(sl.bytes);
+                }
                 break;
             default: break;
             }
@@ -769,7 +847,27 @@ int callTyped(lua_State* L, const NativeDef* d, int first) {
         }
         }
     }
-    return pushResult(L, d->ret, nativeCall());
+    const uint64_t* r = nativeCall();
+    char ret = d->ret;
+    // ResultAsString() on a native whose result the table does not type.
+    if (ret == 'a' && resultMarker(L, i) == 's') ret = 's';
+    int n = pushResult(L, ret, r);
+    for (int k = 0; k < nslots; ++k) {
+        const Slot& sl = slots[k];
+        if (sl.type == 'i') { int32_t v; memcpy(&v, sl.bytes, 4); lua_pushinteger(L, v); }
+        else if (sl.type == 'f') { float v; memcpy(&v, sl.bytes, 4); lua_pushnumber(L, v); }
+        else {
+            Vector3 v;
+            memcpy(&v, sl.bytes, sizeof v);
+            lua_getglobal(L, "vector3");
+            lua_pushnumber(L, v.x);
+            lua_pushnumber(L, v.y);
+            lua_pushnumber(L, v.z);
+            lua_call(L, 3, 1);
+        }
+        ++n;
+    }
+    return n;
 }
 
 int l_native(lua_State* L) {
@@ -777,52 +875,30 @@ int l_native(lua_State* L) {
     return callTyped(L, d, 1);
 }
 
-// Result markers for Citizen.InvokeNative (Citizen.ResultAsInteger() and friends).
-char kResInt = 'i', kResFloat = 'f', kResString = 's', kResVector = 'v', kResLong = 'a';
-
 int l_result_marker(lua_State* L) {
     lua_pushlightuserdata(L, lua_touserdata(L, lua_upvalueindex(1)));
     return 1;
 }
 
-// Citizen.InvokeNative(id, ...): typed when the id is a known native; else every argument is a cell
-// (integers, floats, booleans, strings as pointers, vectors as two cells).
+// Citizen.PointerValueInt(), PointerValueIntInitialized(v), PointerValueFloat(),
+// PointerValueFloatInitialized(v), PointerValueVector(): the type is the closure's upvalue.
+int l_pointer_value(lua_State* L) {
+    char type = static_cast<char>(lua_tointeger(L, lua_upvalueindex(1)));
+    auto pa = static_cast<PointerArg*>(lua_newuserdatauv(L, sizeof(PointerArg), 0));
+    pa->type = type;
+    pa->i = type == 'i' && lua_isnumber(L, 1) ? static_cast<int32_t>(lua_tointeger(L, 1)) : 0;
+    pa->f = type == 'f' && lua_isnumber(L, 1) ? static_cast<float>(lua_tonumber(L, 1)) : 0.0f;
+    luaL_setmetatable(L, kPointerMeta);
+    return 1;
+}
+
+// Citizen.InvokeNative(id, ...): natives this client knows only (natives_fivem.inc), each with its
+// argument types; an id it does not know is an error, as its arguments could not be checked.
 int l_invoke(lua_State* L) {
     uint64_t id = static_cast<uint64_t>(luaL_checkinteger(L, 1));
-    if (const NativeDef* d = findNativeById(id)) return callTyped(L, d, 2);
-    char ret = 'i';
-    int top = lua_gettop(L);
-    nativeInit(id);
-    for (int i = 2; i <= top; ++i) {
-        switch (lua_type(L, i)) {
-        case LUA_TLIGHTUSERDATA: ret = *static_cast<char*>(lua_touserdata(L, i)); break;
-        case LUA_TBOOLEAN: nativePush64(lua_toboolean(L, i) ? 1 : 0); break;
-        case LUA_TNUMBER:
-            if (lua_isinteger(L, i)) nativePush64(static_cast<uint64_t>(lua_tointeger(L, i)));
-            else pushF(static_cast<float>(lua_tonumber(L, i)));
-            break;
-        case LUA_TSTRING: nativePush64(reinterpret_cast<uint64_t>(lua_tostring(L, i))); break;
-        case LUA_TVECTOR: {
-            float nv[4];
-            if (nativeVec(L, i, nv) >= 3) pushVec(nv[0], nv[1], nv[2]);
-            else nativePush64(0);
-            break;
-        }
-        case LUA_TTABLE:
-            if (vecSize(L, i) >= 3) {
-                float c[3];
-                for (int k = 0; k < 3; ++k) {
-                    lua_rawgeti(L, i, k + 1);
-                    c[k] = static_cast<float>(lua_tonumber(L, -1));
-                    lua_pop(L, 1);
-                }
-                pushVec(c[0], c[1], c[2]);
-            } else nativePush64(0);
-            break;
-        default: nativePush64(0);
-        }
-    }
-    return pushResult(L, ret, nativeCall());
+    const NativeDef* d = findNativeById(id);
+    if (!d) return luaL_error(L, "InvokeNative: unknown native 0x%016llx", static_cast<unsigned long long>(id));
+    return callTyped(L, d, 2);
 }
 
 // ---- resources and the host functions --------------------------------------------------------------
@@ -946,10 +1022,19 @@ int vkOf(std::string k) {
     return f == names.end() ? 0 : f->second;
 }
 
-std::string kvpPath(const Vm* vm) { return g_dataDir + "vimp-kvp-" + vm->name + ".txt"; }
+// The file of a resource's key-value storage; empty when its name cannot make a file in the data folder.
+std::string kvpPath(const Vm* vm) {
+    if (!script_guard::validResourceName(vm->name)) return {};
+    std::filesystem::path base(g_dataDir.empty() ? std::string(".") : g_dataDir);
+    std::filesystem::path file = base / ("vimp-kvp-" + vm->name + ".txt");
+    if (!script_guard::pathInside(base, file)) return {};
+    return file.string();
+}
 
 void kvpLoad(Vm* vm) {
-    FILE* f = fopen(kvpPath(vm).c_str(), "rb");
+    std::string path = kvpPath(vm);
+    if (path.empty()) return;
+    FILE* f = fopen(path.c_str(), "rb");
     if (!f) return;
     std::string all;
     char buf[4096];
@@ -968,7 +1053,10 @@ void kvpSave(Vm* vm) {
         putStr(out, kv.first);
         putStr(out, kv.second);
     }
-    if (FILE* f = fopen(kvpPath(vm).c_str(), "wb")) {
+    std::string path = kvpPath(vm);
+    if (path.empty()) {
+        logLine("scripts: no storage file for " + vm->name);
+    } else if (FILE* f = fopen(path.c_str(), "wb")) {
         fwrite(out.data(), 1, out.size(), f);
         fclose(f);
     }
@@ -1382,51 +1470,10 @@ int h_kvp_set(lua_State* L) {
     return 0;
 }
 
-// `load` without binary chunks: a server must not hand players bytecode.
-int l_load_text(lua_State* L) {
-    int n = lua_gettop(L);
-    lua_pushvalue(L, lua_upvalueindex(1));  // the original load
-    lua_pushvalue(L, 1);
-    if (n >= 2) lua_pushvalue(L, 2); else lua_pushnil(L);
-    lua_pushstring(L, "t");
-    int args = 3;
-    if (n >= 4) {
-        lua_pushvalue(L, 4);
-        args = 4;
-    }
-    lua_call(L, args, LUA_MULTRET);
-    return lua_gettop(L) - n;
-}
-
-void sandbox(lua_State* L) {
-    luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
-    luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
-    luaL_requiref(L, LUA_TABLIBNAME, luaopen_table, 1);
-    luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1);
-    luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1);
-    luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1);
-    luaL_requiref(L, LUA_DBLIBNAME, luaopen_debug, 1);
-    luaL_requiref(L, LUA_OSLIBNAME, luaopen_os, 1);
-    lua_pop(L, 8);
-    // os: the clock only.
-    lua_getglobal(L, "os");
-    for (const char* k : {"execute", "exit", "getenv", "remove", "rename", "tmpname", "setlocale"}) {
-        lua_pushnil(L);
-        lua_setfield(L, -2, k);
-    }
-    lua_pop(L, 1);
-    for (const char* k : {"dofile", "loadfile"}) {
-        lua_pushnil(L);
-        lua_setglobal(L, k);
-    }
-    lua_getglobal(L, "load");
-    lua_pushcclosure(L, l_load_text, 1);
-    lua_setglobal(L, "load");
-}
-
 void stopResource(const std::string& name);
 
 bool startResource(const std::string& name, const std::vector<std::string>& scriptsList) {
+    if (!script_guard::validResourceName(name)) return false;
     // A START of a resource that runs replaces it (the server's restart): the old state is closed
     // first, with its threads, handlers, commands and key mappings, and the new files run.
     if (findVm(name)) stopResource(name);
@@ -1435,14 +1482,18 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
     {
         auto& files = g_files[name];
         auto pg = files.find(kUiPageFile);
-        if (pg != files.end()) nui::page(name, pg->second, files);
+        if (pg != files.end()) {
+            std::string page = script_guard::normalizedPagePath(pg->second);
+            if (script_guard::validResourceFile(page)) nui::page(name, page, files);
+            else logLine("scripts: " + name + ": ui_page refused");
+        }
     }
     auto vm = std::make_unique<Vm>();
     vm->name = name;
     lua_State* L = luaL_newstate();
     vm->L = L;
     Vm* raw = vm.get();
-    sandbox(L);
+    script_sandbox::open(L);
     // msgpack, json
     lua_newtable(L);
     lua_pushcfunction(L, l_pack); lua_setfield(L, -2, "pack");
@@ -1504,6 +1555,24 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         lua_pushcclosure(L, l_result_marker, 1);
         lua_setfield(L, -2, m.first);
     }
+    const std::pair<const char*, char> pointers[] = {{"PointerValueInt", 'i'}, {"PointerValueIntInitialized", 'i'},
+                                                     {"PointerValueFloat", 'f'}, {"PointerValueFloatInitialized", 'f'},
+                                                     {"PointerValueVector", 'v'}};
+    for (auto& m : pointers) {
+        lua_pushinteger(L, m.second);
+        lua_pushcclosure(L, l_pointer_value, 1);
+        lua_setfield(L, -2, m.first);
+    }
+    // ReturnResultAnyway(): results come back anyway here; a marker that changes nothing.
+    lua_pushlightuserdata(L, &kResLong);
+    lua_pushcclosure(L, l_result_marker, 1);
+    lua_setfield(L, -2, "ReturnResultAnyway");
+    lua_pop(L, 1);
+    luaL_newmetatable(L, kPointerMeta);
+    lua_pushstring(L, "pointer value");
+    lua_setfield(L, -2, "__name");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
     lua_pop(L, 1);
     kvpLoad(raw);
     g_vms.push_back(std::move(vm));
@@ -1558,6 +1627,16 @@ void stopResource(const std::string& name) {
     logLine("scripts: stopped " + name);
 }
 
+// A resource name that is not allowed: the blob is dropped, and said once in the log.
+void refusedName(const std::string& res) {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    std::string shown;
+    for (char c : res.substr(0, 64)) shown.push_back(c >= 0x20 && c < 0x7F ? c : '?');
+    logLine("scripts: refused a resource with a name that is not allowed (\"" + shown + "\"); only A-Z a-z 0-9 _ - are");
+}
+
 bool gameFocused() {
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
@@ -1569,28 +1648,45 @@ bool gameFocused() {
 void init(const Env& env, const std::string& dataDir) {
     g_env = env;
     g_dataDir = dataDir;
+    g_enabled = env.enabled;
     nui::init(env.nuiHost, env.log);
 }
 
 void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
+    if (!script_guard::acceptBlob(kind, g_enabled)) return;
     const uint8_t* p = body.data();
     size_t n = body.size();
     switch (kind) {
     case KIND_FILE: {
         std::string res, path;
-        if (takeStr(p, n, res) && takeStr(p, n, path)) g_files[res][path] = std::string(reinterpret_cast<const char*>(p), n);
+        if (!takeStr(p, n, res) || !takeStr(p, n, path)) break;
+        if (!script_guard::validResourceName(res)) {
+            refusedName(res);
+            break;
+        }
+        // The ui_page file holds a path; the rest are the resource's own files.
+        if (path != kUiPageFile && !script_guard::validResourceFile(path)) {
+            logLine("scripts: " + res + ": a file with a path that is not allowed was left out");
+            break;
+        }
+        g_files[res][path] = std::string(reinterpret_cast<const char*>(p), n);
         break;
     }
     case KIND_START: {
         std::string res, s;
         std::vector<std::string> list;
         if (!takeStr(p, n, res)) break;
+        if (!script_guard::validResourceName(res)) {
+            refusedName(res);
+            break;
+        }
         while (n && takeStr(p, n, s)) list.push_back(s);
         if (!startResource(res, list)) logLine("scripts: could not start " + res);
         break;
     }
     case KIND_STOP: {
         std::string res(reinterpret_cast<const char*>(p), n);
+        if (!script_guard::validResourceName(res)) break;
         stopResource(res);
         // A restart sends the files again; a file the new version dropped must not linger.
         g_files.erase(res);

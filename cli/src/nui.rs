@@ -218,11 +218,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         if let (Some(res), Some(path), Some(bytes)) = (f.first(), f.get(1), f.get(2)) {
                             let res = String::from_utf8_lossy(res).to_string();
                             let path = String::from_utf8_lossy(path).replace('\\', "/");
-                            files.lock().unwrap().entry(res).or_default().insert(path, bytes.clone());
+                            if valid_resource_name(&res) && valid_file_path(&path) {
+                                files.lock().unwrap().entry(res).or_default().insert(path, bytes.clone());
+                            }
                         }
                     }
                     TO_PAGE => {
                         let (res, path) = (s(0), s(1).replace('\\', "/"));
+                        let path = path.trim_start_matches('/').to_string();
+                        if !valid_resource_name(&res) || !valid_file_path(&path) {
+                            return;
+                        }
                         pages += 1;
                         let _ = webview.evaluate_script(&format!(
                             "__vimpPage({},{})",
@@ -282,6 +288,25 @@ fn send(w: &Arc<Mutex<TcpStream>>, kind: u8, fields: &[&[u8]]) {
     let mut out = (body.len() as u32).to_le_bytes().to_vec();
     out.extend_from_slice(&body);
     let _ = w.lock().unwrap().write_all(&out);
+}
+
+/// A resource name the game may send: 1 to 64 of A-Z a-z 0-9 _ - (client/script_guard.h).
+fn valid_resource_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The path of a file in a resource: relative, '/' between non-empty parts, none "." or "..", and no
+/// character a URL or Windows path could read another way (client/script_guard.h).
+fn valid_file_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 260
+        && !s.starts_with('/')
+        && s.split('/').all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && !p.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        })
 }
 
 /// A JavaScript string literal (JSON's rules, which JavaScript reads).
@@ -436,6 +461,22 @@ mod tests {
         assert_eq!(get("/menu/html/none.js").status(), 404);
         assert_eq!(get("/other/html/app.js").status(), 404);
         assert!(String::from_utf8(get("/").body().to_vec()).unwrap().contains("__vimpCall"));
+    }
+
+    #[test]
+    fn names_and_paths_from_the_game_are_checked() {
+        for ok in ["menu", "my-res_2", "A"] {
+            assert!(valid_resource_name(ok), "{ok}");
+        }
+        for bad in ["", "a.b", "../x", "a/b", "a\\b", "a:b", "a\0b", "evil.com", &"x".repeat(65)] {
+            assert!(!valid_resource_name(bad), "{bad}");
+        }
+        for ok in ["html/index.html", "__vimp_ui_page", "a b/c.js"] {
+            assert!(valid_file_path(ok), "{ok}");
+        }
+        for bad in ["", "/x", "../x", "a/../b", "a//b", "./a", "a\\b", "c:/x", "a:stream", "a\0b", "x?y"] {
+            assert!(!valid_file_path(bad), "{bad}");
+        }
     }
 
     #[test]
