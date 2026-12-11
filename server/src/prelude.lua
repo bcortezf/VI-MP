@@ -237,12 +237,26 @@ if IS_SERVER then
 	function TriggerClientEventInternal(name, target, payload, len)
 		host.trigger_client(name, tostring(target), payload)
 	end
-	TriggerLatentClientEvent = function(name, target, bps, ...) TriggerClientEvent(name, target, ...) end
+	-- In pieces, at so many bytes a second (0: 25 000), so a large event does not hold back the others.
+	TriggerLatentClientEvent = function(name, target, bps, ...)
+		host.trigger_client_latent(name, tostring(target), msgpack.pack_args(...), tonumber(bps) or 0)
+	end
+	function TriggerLatentClientEventInternal(name, target, payload, len, bps)
+		host.trigger_client_latent(name, tostring(target), payload, tonumber(bps) or 0)
+	end
 else
 	function TriggerServerEvent(name, ...)
 		host.trigger_server(name, msgpack.pack_args(...))
 	end
-	TriggerLatentServerEvent = function(name, bps, ...) TriggerServerEvent(name, ...) end
+	TriggerLatentServerEvent = function(name, bps, ...)
+		host.trigger_server_latent(name, msgpack.pack_args(...), tonumber(bps) or 0)
+	end
+	function TriggerServerEventInternal(name, payload, len)
+		host.trigger_server(name, payload)
+	end
+	function TriggerLatentServerEventInternal(name, payload, len, bps)
+		host.trigger_server_latent(name, payload, tonumber(bps) or 0)
+	end
 end
 
 -- ---- exports -------------------------------------------------------------------------------------

@@ -233,6 +233,7 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
             match o {
                 Out::Print(t) => log(&t),
                 Out::ClientEvent { target, name, args } => core.trigger_client(target, &name, &args),
+                Out::LatentClientEvent { target, name, args, rate } => core.trigger_client_latent(target, &name, &args, rate),
                 Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
                 Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
                 Out::Drop { id, reason } => core.drop_player(id, &format!("dropped: {reason}")),

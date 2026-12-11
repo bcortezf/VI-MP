@@ -1337,3 +1337,48 @@ fn coming_back_from_a_new_address_drops_the_old_session_at_once() {
     assert!(matches!(core.take_out().iter().find_map(|o| Msg::decode(&o.1)), Some(Msg::Refuse { .. })));
     assert_eq!(core.player_names().len(), 2);
 }
+
+/// Latent events both ways, over a lossy network: whole, at their rate, and without holding back the
+/// ordinary events sent after them. A client that does not put pieces together gets them at once.
+#[test]
+fn latent_events_arrive_whole_at_their_rate_and_do_not_hold_back_the_others() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::bad(0.10), 31);
+    let a = w.add("Ana");
+    let old = w.add("Viejo");
+    w.cl[a].hello_latent();
+    w.cl[a].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.cl[old].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.run(2_000, |_| {});
+    assert!(w.cl[a].latent, "the server said it puts latent events together");
+    w.core.take_script_in();
+    w.cl[a].blobs.clear();
+    w.cl[old].blobs.clear();
+    let big: Vec<u8> = (0..60_000u32).map(|i| (i % 253) as u8).collect();
+    let whole = (blob::KIND_EVENT, blob::event("big", &big));
+    let quick = (blob::KIND_EVENT, blob::event("quick", &[0x90]));
+    let start = w.now;
+    w.core.trigger_client_latent(-1, "big", &big, 20_000);
+    w.core.trigger_client(-1, "quick", &[0x90]);
+    w.run(1_000, |_| {});
+    assert_eq!(w.cl[a].blobs, vec![quick.clone()], "the later event does not wait for the latent one");
+    let mut done = 0;
+    for _ in 0..2_000 {
+        w.run(10, |_| {});
+        if done == 0 && w.cl[a].blobs.len() == 2 {
+            done = w.now - start;
+        }
+    }
+    assert_eq!(w.cl[a].blobs, vec![quick.clone(), whole.clone()]);
+    assert!((2_900..6_000).contains(&done), "60 000 bytes at 20 000/s took {done} ms");
+    assert_eq!(w.cl[old].blobs, vec![whole, quick], "an older client gets both as ordinary events, in order");
+
+    // And from the client: one ScriptIn::Event, once it is whole.
+    let (ida, up) = (w.id(a), big[..40_000].to_vec());
+    assert!(w.cl[a].latent_event("up", &up, 20_000));
+    w.run(1_000, |_| {});
+    assert!(w.core.take_script_in().is_empty(), "40 000 bytes at 20 000/s are not in after a second");
+    w.run(6_000, |_| {});
+    assert_eq!(w.core.take_script_in(), vec![ScriptIn::Event { from: ida, name: "up".into(), args: up }]);
+}

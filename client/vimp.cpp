@@ -1451,7 +1451,10 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             scripts::reset();
             g_blob.clear();
             g_blobKind = 0;
-            if (g_cfg.scripts) sendBlob(1, {});  // KIND_HELLO_SCRIPTS
+            if (g_cfg.scripts) {
+                sendBlob(14, {});                 // KIND_HELLO_LATENT: before the scripts, so none is sent whole
+                sendBlob(1, {});                  // KIND_HELLO_SCRIPTS
+            }
             sendBlob(9, {});                     // KIND_HELLO_CHAT: send us chat lines
             g_srvVehicles = false;               // until this server answers:
             g_vehInfo.clear();
@@ -4791,6 +4794,7 @@ void scriptMain() {
     {
         scripts::Env env;
         env.sendBlob = [](uint8_t kind, const std::vector<uint8_t>& body) { sendBlob(kind, body); };
+        env.pending = []() { return g_relSend.pending.size(); };
         env.log = [](const char* line) { logf("%s", line); };
         env.myServerId = []() { return g_myId; };
         env.myName = []() { return g_cfg.name; };

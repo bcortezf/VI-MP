@@ -125,12 +125,23 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 11 | OWNER | u16 vehicle, u16 owner, u16 epoch, u8 reason | server |
 | 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take | client |
 | 13 | SEAT | u16 vehicle, i8 seat, u16 player, u8 result | server |
+| 14 | HELLO_LATENT | (none) | both ways: I put latent events back together (below) |
+| 15 | LATENT | u32 transfer number, u32 total, u32 offset, bytes | both ways: a piece of a latent event |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
 line), and hands every line to every player that sent HELLO_CHAT, the sender included: that copy is how the
 sender sees its line went through. Its own lines (from 0, no name) say who joined, left or lost connection, and
 say <text> typed into the server's console sends one.
+
+Latent events (`TriggerLatentClientEvent`, `TriggerLatentServerEvent`; `proto/src/latent.rs`,
+`client/latent.h`): a client sends HELLO_LATENT after WELCOME (before HELLO_SCRIPTS) and the server answers
+with the same. Between peers that said so, the EVENT body goes in LATENT pieces of at most 1000 bytes, at the
+bytes a second the script gave (25 000 when it gave none); the receiver appends them and treats the whole as
+an EVENT. No piece is queued while 128 reliable items wait to be acked, so later events and chat are not held
+back. A sender works on 8 transfers at once (8 MB between them) and keeps at most 32 MB waiting per peer; one
+event is at most 4 MB. A piece that does not follow the one before drops its transfer. A peer that never said
+HELLO_LATENT (0.2.x) gets the event as an ordinary EVENT at once, as it did before.
 
 ## Rules
 

@@ -38,6 +38,11 @@ pub const KIND_OWNER: u8 = 11;
 pub const KIND_SEAT_REQUEST: u8 = 12;
 /// Server to client: who sits in a seat now, or why a request of ours was refused (see `seat`).
 pub const KIND_SEAT: u8 = 13;
+/// Both ways, after WELCOME (body: nothing). Client: "I put latent events back together". Server, in
+/// answer: the same. Only such a peer is sent KIND_LATENT; any other gets the event as KIND_EVENT at once.
+pub const KIND_HELLO_LATENT: u8 = 14;
+/// Both ways: a piece of a latent event (`latent`).
+pub const KIND_LATENT: u8 = 15;
 
 /// Why a vehicle changed hands (KIND_OWNER).
 pub const OWNER_DRIVER: u8 = 1;

@@ -60,7 +60,7 @@ RelRecv g_rx;
 std::vector<uint8_t> g_blob;
 uint8_t g_blobKind = 0;
 int g_errors = 0;
-int g_blobs[8] = {};
+int g_blobs[32] = {};
 int g_rels = 0;
 int g_prompts = 0;  // prompts the scripts registered (native_prompts saw them)
 
@@ -95,7 +95,8 @@ void receive() {
             if (r.ok && g_id < 0) {
                 g_id = got;
                 printf("welcome, id %d\n", g_id);
-                sendBlob(1, {});  // HELLO_SCRIPTS
+                sendBlob(14, {});  // HELLO_LATENT
+                sendBlob(1, {});   // HELLO_SCRIPTS
             }
             break;
         }
@@ -118,7 +119,7 @@ void receive() {
                     std::vector<uint8_t> body;
                     body.swap(g_blob);
                     g_blobKind = 0;
-                    ++g_blobs[got.blobKind];
+                    if (got.blobKind < 32) ++g_blobs[got.blobKind];
                     scripts::onBlob(got.blobKind, body);
                 }
             }
@@ -151,6 +152,7 @@ int main(int argc, char** argv) {
 
     scripts::Env env;
     env.sendBlob = [](uint8_t kind, const std::vector<uint8_t>& body) { sendBlob(kind, body); };
+    env.pending = []() { return g_tx.pending.size(); };
     env.log = [](const char* line) {
         printf("%s\n", line);
         if (strstr(line, "script error")) ++g_errors;
@@ -193,8 +195,8 @@ int main(int argc, char** argv) {
         static uint64_t lastStat = 0;
         if (now - lastStat >= 1000) {
             lastStat = now;
-            printf("t=%llus rel=%d blobs: event %d file %d start %d state %d convar %d\n", (unsigned long long)((now - start) / 1000), g_rels,
-                   g_blobs[2], g_blobs[3], g_blobs[4], g_blobs[6], g_blobs[7]);
+            printf("t=%llus rel=%d blobs: event %d file %d start %d state %d convar %d latent %d\n", (unsigned long long)((now - start) / 1000),
+                   g_rels, g_blobs[2], g_blobs[3], g_blobs[4], g_blobs[6], g_blobs[7], g_blobs[15]);
         }
         Sleep(16);
     }

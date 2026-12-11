@@ -27,6 +27,8 @@ pub enum Out {
     Print(String),
     /// TriggerClientEvent: to a player, or every player with -1.
     ClientEvent { target: i32, name: String, args: Vec<u8> },
+    /// TriggerLatentClientEvent: as ClientEvent, in pieces at `rate` bytes a second (0: the default).
+    LatentClientEvent { target: i32, name: String, args: Vec<u8>, rate: i64 },
     /// A replicated state bag key changed (value packed; nil packs as 0xc0).
     State { bag: String, key: String, value: Vec<u8> },
     /// A replicated convar changed.
@@ -247,6 +249,18 @@ impl Runtime {
                 let target: i32 = target.trim().parse().unwrap_or(0);
                 if target != 0 {
                     h.lock().unwrap().out.push(Out::ClientEvent { target, name, args: args.as_bytes().to_vec() });
+                }
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "trigger_client_latent",
+            lua.create_function(move |_, (name, target, args, rate): (String, String, mlua::LuaString, f64)| {
+                let target: i32 = target.trim().parse().unwrap_or(0);
+                if target != 0 {
+                    let rate = rate.clamp(0.0, u32::MAX as f64) as i64;
+                    h.lock().unwrap().out.push(Out::LatentClientEvent { target, name, args: args.as_bytes().to_vec(), rate });
                 }
                 Ok(())
             })?,
@@ -763,6 +777,7 @@ mod tests {
                     RegisterNetEvent('a:hi', function(v, t)
                         print(('net from %s: %s %s %s'):format(source, tostring(v), t.k, #(v - vector3(0, 0, 0)) ))
                         TriggerClientEvent('a:back', source, 'ok', { 1, 2, 3 })
+                        TriggerLatentClientEvent('a:slow', source, 5000, 'ok')
                     end)
                     AddEventHandler('local:only', function() print('local ran, source ' .. tostring(source)) end)
                     AddEventHandler('playerJoining', function() print('joining ' .. source .. ' ' .. GetPlayerName(source)) end)
@@ -833,6 +848,7 @@ mod tests {
         assert!(has("[a] cmd 0 world hello world"), "{p:#?}");
         assert!(!p.iter().any(|x| x.contains("local ran") && x.contains("source 7")), "{p:#?}");
         assert!(out.iter().any(|o| matches!(o, Out::ClientEvent { target: 7, name, .. } if name == "a:back")));
+        assert!(out.iter().any(|o| matches!(o, Out::LatentClientEvent { target: 7, name, rate: 5000, .. } if name == "a:slow")));
         assert!(out.iter().any(|o| matches!(o, Out::State { bag, key, .. } if bag == "player:7" && key == "radio")));
         // The thread waits 100 ms.
         rt.tick();

@@ -17,8 +17,9 @@ pub mod script;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use vimp_proto::blob;
+use vimp_proto::{blob, latent};
 use vimp_proto::{
     newer16, read_info_request, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
     DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
@@ -117,6 +118,10 @@ struct Player {
     sees: HashSet<u16>,
     /// Pieces of the blob this player is sending.
     asm: blob::Asm,
+    /// It said it puts latent events back together (HELLO_LATENT): it is sent them in pieces.
+    latent: bool,
+    latent_out: latent::Outbox,
+    latent_in: latent::Inbox,
     /// It said it runs scripts (HELLO_SCRIPTS): it may be sent blobs.
     scripts: bool,
     /// It said it shows chat (HELLO_CHAT): it is sent chat lines.
@@ -329,6 +334,32 @@ impl Core {
     /// TriggerClientEvent: to player `target`, or to every player that runs scripts with -1.
     pub fn trigger_client(&mut self, target: i32, name: &str, args: &[u8]) {
         self.send_blob(target, blob::KIND_EVENT, &blob::event(name, args));
+    }
+
+    /// TriggerLatentClientEvent: as `trigger_client`, in pieces at `rate` bytes a second (0 or less:
+    /// the default). A client that does not put pieces together gets it at once.
+    pub fn trigger_client_latent(&mut self, target: i32, name: &str, args: &[u8], rate: i64) {
+        let body = Arc::new(blob::event(name, args));
+        if body.len() > blob::MAX_BLOB {
+            self.say(&format!("latent event {name} not sent: {} bytes, the most is {}", body.len(), blob::MAX_BLOB));
+            return;
+        }
+        let mut full = Vec::new();
+        for (&id, p) in self.players.iter_mut() {
+            if !p.scripts || (target >= 0 && target != id as i32) {
+                continue;
+            }
+            if !p.latent {
+                for it in blob::split(blob::KIND_EVENT, &body) {
+                    p.tx.push(it);
+                }
+            } else if !p.latent_out.push(body.clone(), rate) {
+                full.push(id);
+            }
+        }
+        for id in full {
+            self.say(&format!("latent event {name} not sent to player {id}: too much is waiting to go to them"));
+        }
     }
 
     /// A blob to player `target` (-1: every player that runs scripts), if it runs scripts.
@@ -611,6 +642,9 @@ impl Core {
                 rx: RelRecv::default(),
                 sees: HashSet::new(),
                 asm: blob::Asm::default(),
+                latent: false,
+                latent_out: latent::Outbox::default(),
+                latent_in: latent::Inbox::default(),
                 scripts: false,
                 chat: false,
                 said: VecDeque::new(),
@@ -689,6 +723,15 @@ impl Core {
                     }
                     blob::KIND_EVENT => {
                         if let Some((name, args)) = blob::read_event(&body) {
+                            self.script_in.push(ScriptIn::Event { from: id, name, args });
+                        }
+                    }
+                    blob::KIND_HELLO_LATENT if !p.latent => {
+                        p.latent = true;
+                        self.blob_to(id, blob::KIND_HELLO_LATENT, &[]);
+                    }
+                    blob::KIND_LATENT => {
+                        if let Some((name, args)) = p.latent_in.push(&body).and_then(|b| blob::read_event(&b)) {
                             self.script_in.push(ScriptIn::Event { from: id, name, args });
                         }
                     }
@@ -1126,6 +1169,12 @@ impl Core {
                 p.tx.push(Item::Gone { net });
             }
             p.sees = sees;
+            // The next pieces of its latent events, behind what is already waiting.
+            for piece in p.latent_out.pump(now, p.tx.unacked()) {
+                for it in blob::split(blob::KIND_LATENT, &piece) {
+                    p.tx.push(it);
+                }
+            }
             let addr = p.addr;
             let mut out: Vec<Msg> = Vec::new();
             if moved.is_empty() {

@@ -2,8 +2,9 @@
 //! of the other entities. vimp-bot and the tests use it; client/vimp.cpp does the same in C++.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use crate::blob;
+use crate::{blob, latent};
 use crate::{newer16, ClockSync, Item, Moved, Msg, Pose, RelRecv, RelSend, Timeline, VERSION};
 
 /// An entity of someone else's, as this client knows it.
@@ -48,6 +49,10 @@ pub struct Client {
     pub seats: BTreeMap<(u16, i8), u16>,
     /// Seat requests of mine the server refused: (vehicle, seat, who holds it, blob::SEAT_*).
     pub refused_seats: Vec<(u16, i8, u16, u8)>,
+    /// The server puts latent events back together (it answered HELLO_LATENT).
+    pub latent: bool,
+    latent_out: latent::Outbox,
+    latent_in: latent::Inbox,
     asm: blob::Asm,
     my_nodes: HashMap<(u16, u8), (u16, Vec<u8>)>,
     last_hello: Option<u64>,
@@ -87,6 +92,9 @@ impl Client {
             owners: BTreeMap::new(),
             seats: BTreeMap::new(),
             refused_seats: Vec::new(),
+            latent: false,
+            latent_out: latent::Outbox::default(),
+            latent_in: latent::Inbox::default(),
             asm: blob::Asm::default(),
             my_nodes: HashMap::new(),
             last_hello: None,
@@ -158,8 +166,19 @@ impl Client {
             Item::Event { net, t, event, data } => self.events.push((net, t, event, data)),
             Item::Blob { kind, more, data } => {
                 if let Some((kind, body)) = self.asm.push(kind, more, &data) {
-                    self.on_vehicle_blob(kind, &body);
-                    self.blobs.push((kind, body));
+                    match kind {
+                        // A latent event: handed over as an ordinary one once it is whole.
+                        blob::KIND_LATENT => {
+                            if let Some(event) = self.latent_in.push(&body) {
+                                self.blobs.push((blob::KIND_EVENT, event));
+                            }
+                        }
+                        _ => {
+                            self.latent |= kind == blob::KIND_HELLO_LATENT;
+                            self.on_vehicle_blob(kind, &body);
+                            self.blobs.push((kind, body));
+                        }
+                    }
                 }
             }
             Item::Claim { .. } => {}
@@ -255,6 +274,22 @@ impl Client {
         }
     }
 
+    /// Say we put latent events back together (HELLO_LATENT).
+    pub fn hello_latent(&mut self) {
+        self.send_blob(blob::KIND_HELLO_LATENT, &[]);
+    }
+
+    /// TriggerLatentServerEvent: in pieces at `rate` bytes a second (0: the default); at once to a
+    /// server that has not answered HELLO_LATENT. False: too big, or too much waits already.
+    pub fn latent_event(&mut self, name: &str, args: &[u8], rate: i64) -> bool {
+        let body = blob::event(name, args);
+        if self.latent {
+            return self.latent_out.push(Arc::new(body), rate);
+        }
+        self.send_blob(blob::KIND_EVENT, &body);
+        true
+    }
+
     pub fn claim(&mut self, local: u16, kind: u8) {
         self.tx.push(Item::Claim { local, kind });
     }
@@ -283,6 +318,9 @@ impl Client {
                 self.out.push(Msg::Ping { t: now }.encode());
                 self.last_ping = Some(now);
                 self.pings += 1;
+            }
+            for piece in self.latent_out.pump(now, self.tx.unacked()) {
+                self.send_blob(blob::KIND_LATENT, &piece);
             }
             for m in self.tx.due(now, 32) {
                 self.out.push(m.encode());

@@ -36,12 +36,14 @@ extern "C" {
 #include "main.h"
 #include "prelude_lua.h"  // kPreludeLua: server/src/prelude.lua, made by CMake
 #include "prelude_compat_lua.h"  // kPreludeCompatLua: server/src/prelude_compat.lua
+#include "latent.h"
 
 namespace scripts {
 namespace {
 
 // proto/src/blob.rs
-enum : uint8_t { KIND_HELLO_SCRIPTS = 1, KIND_EVENT = 2, KIND_FILE = 3, KIND_START = 4, KIND_STOP = 5, KIND_STATE = 6, KIND_CONVAR = 7 };
+enum : uint8_t { KIND_HELLO_SCRIPTS = 1, KIND_EVENT = 2, KIND_FILE = 3, KIND_START = 4, KIND_STOP = 5, KIND_STATE = 6, KIND_CONVAR = 7,
+                 KIND_HELLO_LATENT = 14, KIND_LATENT = 15 };
 constexpr int kFromServer = 65535;
 // The file that holds a resource's ui_page path (server/src/manager.rs, UI_PAGE_FILE).
 const char* const kUiPageFile = "__vimp_ui_page";  // `source` of an event from the server, as in FiveM
@@ -67,6 +69,10 @@ struct Vm {
 Env g_env;
 std::string g_dataDir;
 bool g_enabled = true;
+// Latent events (latent.h): in pieces once the server said it puts them together.
+bool g_latent = false;
+latent::Outbox g_latentOut;
+latent::Inbox g_latentIn;
 std::vector<std::unique_ptr<Vm>> g_vms;
 // Files that came for each resource, until (and after) it starts: resource -> path -> bytes.
 std::map<std::string, std::map<std::string, std::string>> g_files;
@@ -1086,6 +1092,23 @@ int h_trigger_server(lua_State* L) {
     return 0;
 }
 
+// TriggerLatentServerEvent: in pieces at so many bytes a second; at once to an older server.
+int h_trigger_server_latent(lua_State* L) {
+    size_t n;
+    const char* p = luaL_checklstring(L, 2, &n);
+    const char* name = luaL_checkstring(L, 1);
+    const lua_Number rate = luaL_optnumber(L, 3, 0);
+    std::vector<uint8_t> body;
+    putStr(body, name);
+    body.insert(body.end(), p, p + n);
+    if (!g_latent) {
+        if (g_env.sendBlob) g_env.sendBlob(KIND_EVENT, body);
+    } else if (!g_latentOut.push(std::move(body), rate > 0 && rate < 4e9 ? static_cast<int64_t>(rate) : 0)) {
+        logLine(std::string("latent event ") + name + " not sent: too big, or too much is waiting");
+    }
+    return 0;
+}
+
 // Runs global `fn` of resource `target` with (s1, payload, s3) and returns its packed result.
 int callOther(lua_State* L, const char* fn, const std::string& target, const std::string& a, const std::string& payload, const std::string& c) {
     Vm* other = findVm(target);
@@ -1509,6 +1532,7 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
     const std::pair<const char*, lua_CFunction> fns[] = {
         {"resource_name", h_resource_name}, {"is_server", h_is_server}, {"now", h_now}, {"print", h_print},
         {"error", h_error}, {"trigger_local", h_trigger_local}, {"trigger_server", h_trigger_server},
+        {"trigger_server_latent", h_trigger_server_latent},
         {"call_export", h_call_export}, {"call_ref", h_call_ref}, {"register_command", h_register_command},
         {"execute", h_execute}, {"get_convar", h_get_convar}, {"set_convar", h_set_convar},
         {"state_get", h_state_get}, {"state_set", h_state_set}, {"players", h_players},
@@ -1697,6 +1721,15 @@ void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
         if (takeStr(p, n, name)) dispatch(name, std::string(reinterpret_cast<const char*>(p), n), kFromServer, true, nullptr);
         break;
     }
+    case KIND_HELLO_LATENT:
+        g_latent = true;
+        break;
+    case KIND_LATENT: {
+        // A latent event: an ordinary one once it is whole.
+        std::vector<uint8_t> event;
+        if (g_latentIn.push(body, event)) onBlob(KIND_EVENT, event);
+        break;
+    }
     case KIND_STATE: {
         std::string bag, key;
         if (takeStr(p, n, bag) && takeStr(p, n, key)) setState(bag, key, std::string(reinterpret_cast<const char*>(p), n), true);
@@ -1722,6 +1755,9 @@ void tick() {
             return 3;
         });
     });
+    if (g_latent)
+        for (const auto& piece : g_latentOut.pump(GetTickCount64(), g_env.pending ? g_env.pending() : 0))
+            if (g_env.sendBlob) g_env.sendBlob(KIND_LATENT, piece);
     if (g_vms.empty()) return;
     bool focused = gameFocused();
     for (size_t i = 0; i < g_keys.size(); ++i) {
@@ -1759,6 +1795,9 @@ void reset() {
     g_files.clear();
     g_convars.clear();
     g_states.clear();
+    g_latent = false;
+    g_latentOut.clear();
+    g_latentIn.clear();
 }
 
 size_t running() { return g_vms.size(); }

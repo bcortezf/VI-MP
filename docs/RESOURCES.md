@@ -60,6 +60,7 @@ The command runs once the script that asked has returned, so a resource may rest
 | State bags: Player(id).state, GlobalState, Entity(id).state, AddStateBagChangeHandler | done; replicated to clients |
 | Players: GetPlayers, GetPlayerName, GetPlayerPed, GetEntityCoords, DropPlayer, `vimp:<name>` identifiers | done |
 | Events playerJoining, playerDropped, onResourceStart, onResourceStop | done |
+| Latent events: TriggerLatentClientEvent(Internal), TriggerLatentServerEvent(Internal) | done (`proto/src/latent.rs`, `client/latent.h`) |
 | `restart`, `ensure`, `start`, `stop`, `refresh` while the server runs; `vimp_autoreload` | done (`server/src/manager.rs`) |
 | ACE permissions | done (`server/src/ace.rs`) |
 | Client scripts in vimp.asi | done (`client/scripts.cpp`) |

@@ -17,6 +17,7 @@
 
 #include "wire.h"
 #include "anim.h"
+#include "latent.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -245,6 +246,27 @@ void check(bool ok, const char* what) {
     if (!ok) ++fails;
 }
 
+// latent.h alone (the same cases as proto/src/latent.rs): whole, at the rate, and bad pieces dropped.
+void latentChecks() {
+    latent::Outbox out;
+    latent::Inbox in;
+    std::vector<uint8_t> big(50000), got, small(700, 7);
+    for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>(i * 7);
+    check(out.push(big, 10000) && out.push(small, 1000000), "latent: two events queued");
+    std::vector<std::vector<uint8_t>> whole;
+    uint64_t t = 1000;
+    for (; !out.empty() && t < 100000; t += 50)
+        for (const auto& piece : out.pump(t, 0))
+            if (in.push(piece, got)) whole.push_back(got);
+    check(whole.size() == 2 && whole[0] == small && whole[1] == big, "latent: both arrive whole, the small one first");
+    check(t - 1000 >= 4800 && t - 1000 <= 5300, "latent: 50 000 bytes at 10 000/s take 5 s");
+    check(!out.push({}, 0) && !out.push(std::vector<uint8_t>(latent::kMaxBlob + 1), 0), "latent: empty and too big refused");
+    check(out.push(big, 1000000), "latent: queued again");
+    check(out.pump(0, latent::kWindow).empty(), "latent: waits while the lane is full");
+    auto p = out.pump(10, 0);
+    check(p.size() > 2 && !in.push(p[0], got) && !in.push(p[2], got) && !in.push(p[1], got), "latent: a gap drops the transfer");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -256,6 +278,7 @@ int main(int argc, char** argv) {
     Client a{"A"}, b{"B"};
     if (!open(a, host.c_str(), port.c_str()) || !open(b, host.c_str(), port.c_str())) return 2;
     printf("wire_test against %s, %.0f %% loss each way\n", addr.c_str(), g_loss * 100);
+    latentChecks();
 
     const uint64_t model = 0xFBF1DAE41545B75Dull;
     uint64_t start = nowMs(), lastMove = 0;

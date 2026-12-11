@@ -17,6 +17,7 @@
 
 pub mod blob;
 pub mod client;
+pub mod latent;
 pub mod rec;
 pub mod sim;
 mod timeline;

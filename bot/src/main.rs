@@ -46,12 +46,16 @@ struct Cfg {
     /// event (msgpack arguments in hex, e.g. 9105 for (5)) once in.
     scripts: bool,
     events: Vec<(String, Vec<u8>)>,
+    /// --latent name:bytes[:rate]: once in, send that script event as a latent one, with one string of that
+    /// many bytes as its argument.
+    latents: Vec<(String, usize, i64)>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "vimp-bot [--server 127.0.0.1:{DEFAULT_PORT}] [--count 3] [--prefix bot] [--radius 5] [--speed 1.4]\n\
          \x20        [--center x,y,z] [--model 0x32EDCFD0174003E8] [--wander] [--seconds N] [--names Ana,Mateo] [--showcase]\n\
+         \x20        [--scripts] [--event name:hex] [--latent name:bytes[:rate]]\n\
          \x20        [--ghost <player name> [--delay 3] [--offset 1.5,0]]   (one bot that repeats that player)
 \n                  [--replay vimp-rec-<name>.csv [--offset 1.5,0]]   (one bot that plays a recording, in a loop)"
     );
@@ -77,6 +81,7 @@ fn cfg() -> Cfg {
         showcase: false,
         scripts: false,
         events: Vec::new(),
+        latents: Vec::new(),
     };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
@@ -125,6 +130,19 @@ fn cfg() -> Cfg {
                 c.events.push((name.to_string(), bytes.unwrap_or_else(|| usage())));
                 c.scripts = true;
             }
+            "--latent" => {
+                let p: Vec<&str> = v.rsplitn(3, ':').collect();
+                // name:bytes or name:bytes:rate; a name may have colons of its own.
+                let (name, bytes, rate) = match p.as_slice() {
+                    [rate, bytes, name] if bytes.parse::<usize>().is_ok() => (name.to_string(), *bytes, rate.parse().ok()),
+                    _ => {
+                        let (name, bytes) = v.rsplit_once(':').unwrap_or_else(|| usage());
+                        (name.to_string(), bytes, Some(0))
+                    }
+                };
+                c.latents.push((name, bytes.parse().unwrap_or_else(|_| usage()), rate.unwrap_or_else(|| usage())));
+                c.scripts = true;
+            }
             "--seconds" => c.seconds = Some(v.parse().unwrap_or_else(|_| usage())),
             "--model" => {
                 c.model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage())
@@ -140,6 +158,14 @@ fn cfg() -> Cfg {
         }
     }
     c
+}
+
+/// Event arguments for FiveM: a msgpack array of one string of `n` bytes.
+fn one_string(n: usize) -> Vec<u8> {
+    let mut v = vec![0x91, 0xdb];
+    v.extend_from_slice(&(n as u32).to_be_bytes());
+    v.resize(v.len() + n, b'x');
+    v
 }
 
 /// Where a bot is `t` seconds into its walk around `c`.
@@ -162,6 +188,7 @@ struct Bot {
     phase: f32,
     prev: Option<[f32; 3]>,
     model_set: bool,
+    latent_sent: bool,
     shown: (i16, bool, u64, bool),
     last_show: u64,
     /// The showcase turn this bot last chatted in.
@@ -209,6 +236,7 @@ fn main() {
                 phase,
                 prev: None,
                 model_set: false,
+                latent_sent: false,
                 shown: (i16::MIN, false, u64::MAX, false),
                 last_show: 0,
                 said: usize::MAX,
@@ -259,10 +287,19 @@ fn main() {
                 b.cl.set_node(id, NODE_APPEARANCE, appearance(c.model, 0));
                 b.model_set = true;
                 if c.scripts {
+                    b.cl.hello_latent();
                     b.cl.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
                     for (name, args) in &c.events {
                         b.cl.send_blob(blob::KIND_EVENT, &blob::event(name, args));
                     }
+                }
+            }
+            // Latent events wait for the server to say it puts them together.
+            if b.cl.latent && !b.latent_sent {
+                b.latent_sent = true;
+                for (name, bytes, rate) in &c.latents {
+                    b.cl.latent_event(name, &one_string(*bytes), *rate);
+                    println!("{}: latent event {name}, {bytes} bytes", b.cl.name);
                 }
             }
             for (kind, body) in std::mem::take(&mut b.cl.blobs) {
@@ -270,7 +307,7 @@ fn main() {
                 match kind {
                     blob::KIND_EVENT => {
                         if let Some((n, a)) = blob::read_event(&body) {
-                            println!("{}: event {n} {}", b.cl.name, hex(&a));
+                            println!("{}: event {n} ({} bytes) {}", b.cl.name, a.len(), hex(&a));
                         }
                     }
                     blob::KIND_FILE => {
