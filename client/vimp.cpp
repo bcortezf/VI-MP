@@ -2704,9 +2704,12 @@ int askScriptCar(uint64_t model, float x, float y, float z, float heading) {
     return c.ticket;
 }
 
+int g_scriptCarMaking = 0;  // the ticket spawnVehicle is on: it left the queue but is not done
+
 int scriptCarResult(int ticket, Entity* out) {
     auto f = g_scriptCarsDone.find(ticket);
     if (f == g_scriptCarsDone.end()) {
+        if (ticket == g_scriptCarMaking) return 0;
         for (auto& c : g_scriptCars)
             if (c.ticket == ticket) return 0;
         return -1;
@@ -2721,6 +2724,7 @@ void scriptCarStep() {
     if (g_scriptCars.empty()) return;
     ScriptCar c = g_scriptCars.front();
     g_scriptCars.pop_front();
+    g_scriptCarMaking = c.ticket;
     uint64_t t0 = nowMs();
     if (!vh::invoke<BOOL>(0xD21824F5CAB09D98ull, c.model)) {  // IS_MODEL_A_VEHICLE
         logf("script car %d: 0x%016llX is no vehicle model", c.ticket, (unsigned long long)c.model);
@@ -2734,6 +2738,7 @@ void scriptCarStep() {
         c.state = -1;
     }
     g_scriptCarsDone[c.ticket] = c;
+    g_scriptCarMaking = 0;
     while (g_scriptCarsDone.size() > 32) g_scriptCarsDone.erase(g_scriptCarsDone.begin());  // never asked for
 }
 
