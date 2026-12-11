@@ -117,6 +117,7 @@ std::unordered_set<uintptr_t> keptPointers(Ped me, int& n, std::unordered_set<ui
 
 bool start(Ped me, bool peds, bool cars, const char* why) {
     if (g.on) {
+        logf("clearworld: already clearing: not started again");
         kit::chatLine("clearworld", "already clearing", kit::kSun);
         return false;
     }
@@ -126,6 +127,7 @@ bool start(Ped me, bool peds, bool cars, const char* why) {
         return false;
     }
     if (g_refBroken) {
+        logf("clearworld: off since the reference check failed: nothing done");
         kit::chatLine("clearworld", "off: the reference check failed earlier (see the log)", kit::kSun);
         return false;
     }
@@ -319,8 +321,13 @@ bool command(const std::string& line) {
         kit::chatLine("clearworld", "clearworld, clearworld peds or clearworld cars", kit::kSun);
         return true;
     }
+    logf("clearworld: asked in the chat (%s)", line.c_str());
     Ped me = PLAYER::PLAYER_PED_ID();
-    if (!me.valid()) return true;
+    if (!me.valid()) {
+        logf("clearworld: PLAYER_PED_ID invalid: nothing done");
+        kit::chatLine("clearworld", "no ped of ours yet: nothing done", kit::kSun);
+        return true;
+    }
     if (start(me, peds, cars, "chat")) {
         char b[96];
         snprintf(b, sizeof b, "deleting %zu within %.0f m (log: clearworld)", g.list.size(), kRadius);

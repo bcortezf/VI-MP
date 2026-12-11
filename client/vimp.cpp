@@ -8,6 +8,7 @@
 //
 // Settings: vimp.ini beside this file (see vimp.ini.example). Log: vimp.log beside it.
 // Protocol: docs/PROTOCOL.md (the Rust side is proto/src/lib.rs).
+#include <mutex>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -3237,8 +3238,28 @@ void markStep(Ped me) {
 
 #include "gamescripts.h"
 
-// A line we typed, to the server (KIND_CHAT); it comes back to us with everyone else's copy.
+// A line we typed. The chat's key handler runs outside the game's script thread, where natives (PLAYER_PED_ID and
+// the rest) do not work: clearworld and tasks did nothing in beta 4 for that. So the line is only queued here, and
+// chatQueueStep runs it from the tick.
+std::mutex g_chatQMu;
+std::vector<std::string> g_chatQ;
+void runChatLine(const std::string& line);
 void ui::sendChat(const std::string& line) {
+    std::lock_guard<std::mutex> lk(g_chatQMu);
+    if (g_chatQ.size() < 32) g_chatQ.push_back(line);
+}
+void chatQueueStep() {
+    std::vector<std::string> q;
+    {
+        std::lock_guard<std::mutex> lk(g_chatQMu);
+        q.swap(g_chatQ);
+    }
+    for (auto& l : q) runChatLine(l);
+}
+
+// A chat line, on the script thread: one of our commands, else to the server (KIND_CHAT); it comes back to us with
+// everyone else's copy.
+void runChatLine(const std::string& line) {
     if (carCommand(line)) return;  // ours, not the server's
     if (entsCommand(line) || markCommand(line) || phone::command(line) || clearworld::command(line) || actionprobe::command(line) || gamescripts::command(line)) return;
     sendBlob(8, std::vector<uint8_t>(line.begin(), line.end()));
@@ -4363,6 +4384,7 @@ void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
     receiveAll(now);
+    chatQueueStep();  // lines typed since the last tick (natives only work here)
     freeroam::step(me, now);
     phone::step(me, now);
     population::step(me, now);

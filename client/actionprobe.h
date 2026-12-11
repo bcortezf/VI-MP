@@ -249,8 +249,13 @@ bool command(const std::string& line) {
     if (l != "tasks" && l.rfind("tasks ", 0) != 0) return false;
     int s = l.size() > 6 ? std::atoi(l.c_str() + 6) : 30;
     if (s < 5 || s > 300) s = 30;
+    logf("tasks: asked in the chat (%s)", line.c_str());
     Ped me = PLAYER::PLAYER_PED_ID();
-    if (!me.valid()) return true;
+    if (!me.valid()) {
+        logf("tasks: PLAYER_PED_ID invalid: nothing done");
+        kit::chatLine("tasks", "no ped of ours yet: nothing done", kit::kSun);
+        return true;
+    }
     uint64_t now = nowMs();
     g.me = Who{};
     g.rem = Who{};
