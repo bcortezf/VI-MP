@@ -412,6 +412,7 @@ int main(int argc, char** argv) {
             c.blob(12, {static_cast<uint8_t>(net & 0xFF), static_cast<uint8_t>(net >> 8), static_cast<uint8_t>(static_cast<int8_t>(seat)), take});
         };
         static int stage = 0;
+        static uint64_t lastWheelAsk = 0;
         uint64_t el = now - start;
         if (b.vehicles && a.car && stage == 0 && el > 5000) {
             seatAsk(b, a.car, -1, 1);
@@ -429,6 +430,13 @@ int main(int argc, char** argv) {
             seatAsk(b, a.car, 0, 0);  // B leaves seat 0 and asks for the wheel
             seatAsk(b, a.car, -1, 1);
             stage = 2;
+            lastWheelAsk = now;
+        }
+        // B's request and A's "got out" travel on different connections, so under loss the request can reach the
+        // server first and be refused. A game asks again (seatStep); so does B, until it drives the car.
+        if (stage == 2 && !(b.owners.count(a.car) && b.owners[a.car].first == b.id) && now - lastWheelAsk > 700) {
+            seatAsk(b, a.car, -1, 1);
+            lastWheelAsk = now;
         }
         static bool inCar = false;
         if (a.car && !inCar) {  // A drives its car: the VEHICLE node says so
