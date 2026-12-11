@@ -60,16 +60,18 @@ foreach ($f in 'OFL-Barlow.txt', 'OFL-BarlowCondensed.txt', 'OFL-MrDafoe.txt') {
   Write-Crlf "$root\assets\fonts\$f" "$dir\licenses\$f"
 }
 
-# Example server: server.cfg and the hello resource
+# Example server: server.cfg, the default resources and the hello example
 $cfg = [IO.File]::ReadAllText("$root\testdata\example\server.cfg") -replace "`r`n", "`n"
 $cfg = $cfg -replace '(?m)^# Example: .*$', '# Example: vimp-server --cfg server\server.cfg --bind 0.0.0.0:7788'
 [IO.File]::WriteAllText("$dir\server\server.cfg", ($cfg -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
-$hello = "$root\testdata\example\resources\hello"
-Get-ChildItem $hello -Recurse -File | ForEach-Object {
-  $rel = $_.FullName.Substring($hello.Length + 1)
-  $to = Join-Path "$dir\server\resources\hello" $rel
-  New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-  Write-Crlf $_.FullName $to
+foreach ($resource in 'hello', 'playerblips') {
+  $from = "$root\testdata\example\resources\$resource"
+  Get-ChildItem $from -Recurse -File | ForEach-Object {
+    $rel = $_.FullName.Substring($from.Length + 1)
+    $to = Join-Path "$dir\server\resources\$resource" $rel
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    Write-Crlf $_.FullName $to
+  }
 }
 
 # Zip with the folder at its root (tar.exe makes standard zips with forward slashes)
