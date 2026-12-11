@@ -1907,6 +1907,29 @@ fn hardcap_refuses_past_sv_maxclients() {
     assert_eq!(w.cl[bo].refused.as_deref(), Some("This server is full (1 players)."), "{log:?}");
 }
 
+/// The default sessionmanager resource keeps the list of who is in.
+#[test]
+fn sessionmanager_lists_who_is_in() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::{Out, Runtime};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/example/resources/sessionmanager");
+    let mut rt = Runtime::new(Default::default());
+    rt.start(&Resource::load("sessionmanager", &dir).unwrap()).unwrap();
+    let said = |rt: &mut Runtime| {
+        assert!(rt.command("session", 0));
+        rt.tick();
+        let mut lines: Vec<String> =
+            rt.take_out().into_iter().filter_map(|o| if let Out::Print(s) = o { Some(s) } else { None }).collect();
+        lines.sort();
+        lines
+    };
+    rt.player_joined(1, "Ana", "127.0.0.1:1", None);
+    rt.player_joined(2, "Bo", "127.0.0.1:2", None);
+    assert_eq!(said(&mut rt), ["[sessionmanager] [1] Ana, 0 s", "[sessionmanager] [2] Bo, 0 s"]);
+    rt.player_dropped(1, "left");
+    assert_eq!(said(&mut rt), ["[sessionmanager] [2] Bo, 0 s"]);
+}
+
 /// A chat line "/name ..." of a command a resource registered goes to the scripts, not to the other
 /// players; any other line stays a chat line.
 #[test]
