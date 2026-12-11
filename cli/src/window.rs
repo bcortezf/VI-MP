@@ -317,8 +317,6 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public) -> String {
                 Some((i, rtt)) => {
                     let d = if i.version != VERSION {
                         format!("This server speaks protocol version {}, this client {VERSION}: update one of them.", i.version)
-                    } else if let Some(d) = pl.map(|l| l.description.clone()).filter(|d| !d.is_empty()) {
-                        d
                     } else if i.spawn.is_some() {
                         "Freeroam: you start at the server's spawn point, with no save game and no police.".to_string()
                     } else {
@@ -336,20 +334,12 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public) -> String {
                 Some(l) if r.found.info.is_some() && !l.eq_ignore_ascii_case(&name) => format!("{name} ({l})"),
                 _ => name,
             };
-            let mode = pl.map(|l| l.mode.to_ascii_lowercase()).filter(|m| !m.is_empty()).map(|m| match m.as_str() {
-                "roleplay" => "rp".to_string(),
-                "freeroam" => "free".to_string(),
-                "racing" | "race" => "races".to_string(),
-                _ => m,
-            });
-            let resources = pl.map(|l| l.resources.iter().map(|x| jstr(x)).collect::<Vec<_>>().join(",")).unwrap_or_default();
             format!(
-                "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":{},\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
+                "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":\"free\",\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
                  \"fav\":{},\"manual\":{},\"recent\":{},\"public\":{},\"from\":\"{}\",\"local\":{here},\"lan\":{lan},\"locked\":{locked},\
-                 \"description\":{},\"resources\":[{resources}]}}",
+                 \"description\":{}}}",
                 jstr(&name),
                 jstr(&format!("{} · {place}", r.addr)),
-                jstr(mode.as_deref().unwrap_or("free")),
                 r.fav,
                 r.manual.as_deref().map(jstr).unwrap_or_else(|| "null".into()),
                 recent.iter().any(|x| x == &r.addr),
