@@ -16,7 +16,10 @@
 //                    (state.servers[].manual: the address it was added as, or null)
 //   Where a server comes from (Servers' tabs): servers[].public (on the masterlist), .manual, .local (this PC),
 //                    .lan (local network), .fav, .recent, and .from: fav|manual|public|scan|recent, the first of them.
-//                    state.publicList: { tried, count, error } how the last masterlist fetch went
+//                    state.publicList: { open, tried, count, error } how the last masterlist fetch went
+//                    { cmd: 'public', on } the page shows Servers > Public (or left it): only then does the host
+//                    fetch the masterlist (on opening the tab, every minute while open, and on Refresh) and ask
+//                    its servers; meanwhile state.servers has none of them and publicList.count is the last count
 //                    { cmd: 'refresh' } | { cmd: 'ready' } | { cmd: 'settings', name, larp, game, resolution, ... }
 //                    { cmd: 'profile', name, remove } | { cmd: 'browse', what: 'larp'|'game'|'resources' }
 //   state.host: the Host server screen's server.cfg; state.hosting: the server this window runs (or null)
@@ -104,7 +107,10 @@
     $('#count').textContent = `${on.length} online · ${on.reduce((n, s) => n + s.players, 0)} playing`;
     $('#filters').innerHTML = FILTERS.map((f) => `<span data-f="${f[0]}" class="${f[0] === st.filter ? 'on' : ''}">${f[1]}</span>`).join('');
     $('#sources').hidden = st.view !== 'all';
-    $('#sources').innerHTML = SOURCES.map(([k, label, f]) => `<a data-src="${k}" class="${k === (st.src || 'public') ? 'on' : ''}">${label}<em>${st.servers.filter(f).length}</em></a>`).join('')
+    // (After the first state: until then the tab is not picked yet.)
+    const pubOn = !!st.got && st.view === 'all' && (st.src || 'public') === 'public';
+    if (pubOn !== st.pubOn) { st.pubOn = pubOn; send({ cmd: 'public', on: pubOn }); }
+    $('#sources').innerHTML = SOURCES.map(([k, label, f]) => `<a data-src="${k}" class="${k === (st.src || 'public') ? 'on' : ''}">${label}<em>${k === 'public' ? publicCount() : st.servers.filter(f).length}</em></a>`).join('')
       + `<span class="src-note">${esc(sourceNote())}</span>`;
     // Remove all (Added) or Clear (Recent), when there is something to take out.
     const clr = $('#btn-clear');
@@ -115,6 +121,11 @@
     drawConfirm();
     drawDetail();
   }
+  // Public's number: the list's own, the last one fetched while the tab is closed (nothing until it is opened).
+  const publicCount = () => {
+    const p = st.info.publicList || {};
+    return p.open ? st.servers.filter(inSource('public')).length : p.tried ? p.count : '';
+  };
   // A line under the tabs: what the tab is.
   function sourceNote() {
     if ((st.src || 'public') === 'public') {
@@ -663,7 +674,7 @@
     state(e) {
       st.info = e; st.servers = hide(e.servers || []);
       if (st.refreshing) doneRefresh();
-      pickSource();
+      pickSource(); st.got = true;
       // A server just added: select it, so its details (and Remove) show.
       if (st.added) { const s = st.servers.find((x) => x.manual === st.added); if (s) { st.sel = s.id; st.added = null; } }
       drawFooter();
@@ -743,7 +754,7 @@
       pub({ id: 'keys', name: 'Keys Cruisers', addr: '198.51.100.22:7788', sub: 'no answer since yesterday', mode: 'free', players: 0, slots: 32, ping: null, fav: true, from: 'fav' }),
       { id: 'old', name: '198.51.100.90:7788', addr: '198.51.100.90:7788', sub: '198.51.100.90:7788 · internet', mode: 'free', players: 0, slots: 0, ping: null, recent: true, from: 'recent' },
     ];
-    const publicList = kind === 'offline' ? { tried: true, count: 0, error: 'Could not resolve host: masterlist.vimp.app' } : { tried: true, count: servers.filter((x) => x.public).length, error: null };
+    const publicList = kind === 'offline' ? { open: true, tried: true, count: 0, error: 'Could not resolve host: masterlist.vimp.app' } : { open: true, tried: true, count: servers.filter((x) => x.public).length, error: null };
     if (kind === 'offline') servers.forEach((x) => { x.public = false; });
     return { servers, publicList };
   }

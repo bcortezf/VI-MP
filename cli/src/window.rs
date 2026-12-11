@@ -201,7 +201,10 @@ fn manual_addr(host: &str, port: &str) -> Result<String, String> {
 /// Each server says where it comes from, for the page's tabs: `public` (on the masterlist), `manual` (added by
 /// hand: the address it was added as), `local`/`lan` (this PC / the local network), `fav`, `recent`, and
 /// `from`, the first of fav, manual, public, scan (found by asking this PC and the network) and recent.
-fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public) -> String {
+///
+/// The masterlist's servers are only listed (and asked) while the Public tab is open (`public_open`); else
+/// only how many there were last time is sent, for the tab.
+fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open: bool) -> String {
     let saved = ctx.cfg.pairs("servers");
     // Added by hand (Add server): address = name, the name may be empty.
     let manual = ctx.cfg.pairs(MANUAL);
@@ -211,7 +214,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public) -> String {
     known.extend(recent.iter().filter_map(|r| resolve(r)));
     // The masterlist's (host names resolved once every few minutes, not on every list).
     let listed: Vec<(&masterlist::Listed, Option<SocketAddr>)> =
-        public.servers.iter().map(|l| (l, resolve_cached(&l.addr))).collect();
+        public.servers.iter().filter(|_| public_open).map(|l| (l, resolve_cached(&l.addr))).collect();
     known.extend(listed.iter().filter_map(|(_, s)| *s));
     let got = probe(&known, Duration::from_millis(700));
 
@@ -352,7 +355,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public) -> String {
         .collect();
     // How the masterlist went, for the Public tab's empty state.
     let public_json = format!(
-        "{{\"tried\":{},\"count\":{},\"error\":{}}}",
+        "{{\"open\":{public_open},\"tried\":{},\"count\":{},\"error\":{}}}",
         public.at.is_some(),
         public.servers.len(),
         public.error.as_deref().map(jstr).unwrap_or_else(|| "null".into())
@@ -680,6 +683,8 @@ struct Host {
     /// The masterlist, as last fetched (Servers > Public).
     public: Mutex<masterlist::Public>,
     public_busy: AtomicBool,
+    /// The page shows Servers > Public: only then is the masterlist fetched and its servers asked.
+    public_open: AtomicBool,
 }
 
 impl Host {
@@ -943,6 +948,16 @@ impl Host {
                     self.eval(format!("window.vimp.picked&&window.vimp.picked({{what:{},path:{}}})", jstr(&what), jstr(&p.display().to_string())));
                 }
             }
+            // { on }: the page opened (or left) Servers > Public.
+            "public" => {
+                let on = field(msg, "on").as_deref() == Some("true");
+                if self.public_open.swap(on, Ordering::SeqCst) != on {
+                    if on {
+                        self.fetch_public(true);
+                    }
+                    let _ = self.refresh.send(());
+                }
+            }
             "refresh" => {
                 self.fetch_public(true);
                 let _ = self.refresh.send(());
@@ -1101,9 +1116,12 @@ impl Host {
         }
     }
 
-    /// Fetches the masterlist in the background: when `force` (Refresh, at most every 5 s) or when the last
-    /// try is a minute old. The list follows when it comes.
+    /// Fetches the masterlist in the background, only while the Public tab is open: when `force` (Refresh or
+    /// opening the tab, at most every 5 s) or when the last try is a minute old. The list follows when it comes.
     fn fetch_public(self: &Arc<Self>, force: bool) {
+        if !self.public_open.load(Ordering::SeqCst) {
+            return;
+        }
         let age = self.public.lock().ok().and_then(|p| p.at.map(|t| t.elapsed()));
         let due = match age {
             None => true,
@@ -1505,6 +1523,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         updating: AtomicBool::new(false),
         public: Mutex::new(masterlist::Public::default()),
         public_busy: AtomicBool::new(false),
+        public_open: AtomicBool::new(false),
     });
 
     // The server list, every few seconds or when something changed.
@@ -1533,7 +1552,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
             let ctx = Ctx::load();
             let state = {
                 let public = host.public.lock().unwrap_or_else(|e| e.into_inner());
-                state_json(&ctx, &host.hosting_json(), &public)
+                state_json(&ctx, &host.hosting_json(), &public, host.public_open.load(Ordering::SeqCst))
             };
             host.eval(format!("window.vimp&&window.vimp.state({state})"));
             if let Some(js) = test.take() {

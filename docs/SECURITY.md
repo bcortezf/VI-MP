@@ -65,12 +65,15 @@ in `server.cfg`); versions without it never contact the masterlist.
 
 - **The launcher window** downloads the list with an HTTPS `GET https://masterlist.vimp.app/servers`, through
   Windows' own `curl.exe`, with `VI-MP-launcher/<version>` as its user agent and nothing else in the request
-  (`cli/src/masterlist.rs`). It does so whenever the window is open, whichever tab is shown: once when it opens,
-  then again when the last try is a minute old, and on Refresh (at most every 5 seconds) (`fetch_public` in
-  `cli/src/window.rs`). Like any web server, the masterlist sees the IP address the request comes from.
-- It then asks every listed server (up to 500, IPv4 only) itself for its ping and player count, with the same small
-  UDP "info" requests as for your saved servers, every few seconds while the window is open (the same loop that
-  refreshes the whole list). Those servers, run by other people, see your IP address too.
+  (`cli/src/masterlist.rs`). It does so only while the Servers > Public tab is on screen: once when you open the
+  tab, then again when the last try is a minute old, and on Refresh (at most every 5 seconds) (`fetch_public` in
+  `cli/src/window.rs`). Opening the window, or any other tab (Added, Local, Favorites, Recent, My server,
+  Settings), sends nothing to the masterlist. Like any web server, the masterlist sees the IP address the request
+  comes from.
+- While the Public tab is open, it also asks every listed server (up to 500, IPv4 only) itself for its ping and
+  player count, with the same small UDP "info" requests as for your saved servers, every few seconds (the same loop
+  that refreshes the whole list). Those servers, run by other people, see your IP address too. When you leave the
+  tab, those requests stop.
 - `masterlist` in `config.ini` changes the address: another `https://` list, or a `file://` one, which keeps the
   window off the Internet for this.
 - **A server you host** contacts the masterlist only with `sv_master 1` in `server.cfg`, which is off by default
