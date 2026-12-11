@@ -10,7 +10,28 @@ vimp-server --cfg server.cfg [--resources folder]
 
 `server.cfg`: `ensure`/`start`/`stop`, `set`/`setr`/`sets` (convars; `setr` also reaches the clients), `exec`.
 `[category]` folders inside `resources\` are walked as in FiveM. What you type in the server window runs as a
-command (`RegisterCommand`, source 0). `testdata\example` is a small working example.
+command (`RegisterCommand`, source 0). `testdata\example` is a small working example, with the default
+resources below; the release zip's `server\` folder is made from it.
+
+## Default resources
+
+The server comes with these in `resources\`, and its example `server.cfg` ensures them. Remove an `ensure` line
+to do without one.
+
+| Resource | What it does |
+|---|---|
+| `playerblips` | A minimap blip on every other player. Only for players in range (`vimp_range`, 300 m by default): further away there is no copy to put it on |
+| `hardcap` | Refuses a player while the server holds `sv_maxclients` players, also when a script lowers it while the server runs |
+| `admin` | `/players` (ids, names, distance), `/tp <id\|name>`, `/bring <id\|name>`, `/announce <text>`. Each needs ACE `command.<name>`; `players` typed in the server window also shows licenses |
+| `sessionmanager` | `exports.sessionmanager:getSession()`, `GlobalState.sessionPlayers`, `session` in the server window, and an answer to the old `hostingSession` event |
+| `spawnmanager` | FiveM's exports (`addSpawnPoint`, `spawnPlayer`, `setAutoSpawn`...) for gamemodes that call them. It does nothing until a script uses it; a spawn point's model is not applied |
+
+`playerblips`, `hardcap`, `sessionmanager` and `spawnmanager` are adapted from vimp (gecko-vimp), GPL-3.0-or-later
+(`THIRD_PARTY.md`). Its other resources are not included: `chat` and `playernames` are part of VI:MP itself;
+`mapmanager` needs resource metadata on the client and `onResourceStarting`, which VI:MP does not have yet, and
+`basic-gamemode` needs `mapmanager`; `races` is driven by client commands, which cannot be typed in VI:MP's chat
+yet, and draws with natives VI:MP has no names for; `rconlog` logs chat lines through an event VI:MP's server does
+not raise.
 
 ## Changing resources while the server runs
 

@@ -339,7 +339,9 @@ the console commands `restart`, `ensure`, `start`, `stop` and `refresh` (also th
 - `loadscreen`: depends on NUI.
 - FiveM's system resources (`sessionmanager`, `spawnmanager`, `mapmanager`, `chat`, `hardcap`, `baseevents`) come
   from `cfx-server-data`. Their licence has to be checked. Several resources require them as a dependency
-  (`spawnmanager` above all), so VI:MP needs its own versions.
+  (`spawnmanager` above all), so VI:MP needs its own versions. VI:MP now ships `sessionmanager`, `spawnmanager`
+  and `hardcap`, adapted from vimp (gecko-vimp), GPL-3.0-or-later (`docs/RESOURCES.md`); `chat` is part of VI:MP.
+  `mapmanager` and `baseevents` are missing.
 
 **Decided (2026-12-10).** `GetGameName()` answers `fivem`, as in FiveM, so that resources that check it run
 unchanged. `IsVimp()` answers `true` for those who want to tell the difference.
