@@ -157,6 +157,18 @@ outfit_body=1
 ; only and drops every other such item: without it a copy wore 13 to 17 of its player's 33 items. 0: list left alone.
 outfit_allow=1
 
+; PvP (docs/PROTOCOL.md, "PvP"). The server decides who may hurt whom (vimp_pvp in its server.cfg; /passive, /pvp).
+; copy_target=1: copies of other players join the civilians' group, so they can be aimed at (a story character's
+; model comes up as our ally and the game will not let us aim at it), and can be hurt while the server's PvP is on;
+; with an older server, or 0, they stay invincible.
+copy_target=1
+; damage_sync=1: health a copy loses to our shot, blow or car goes to its player (it is put back here: a copy only
+; dies when its player does), and a copy's health follows its player's; a hit on us from another player is taken.
+damage_sync=1
+; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
+; take within 0.3 s. 0: our health is set at once.
+hurt_apply=1
+
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
 ; than voice_vad (0..1). voice_range: metres you are heard at, until a resource (pma-voice) says.

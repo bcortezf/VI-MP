@@ -41,6 +41,7 @@
 #include "vehstate.h"
 #include "arm.h"
 #include "outfit.h"
+#include "combat.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -157,6 +158,10 @@ struct Settings {
     bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
     int outfitBody = 1;                      // outfit_body: 1 the copy's body first, items with a slot; 2 also fit; 0 all
     bool outfitAllow = true;                 // outfit_allow=0: the game's list of allowed bodies is left alone
+    // PvP (combatsync.h).
+    bool copyTarget = true;                  // copy_target=0: copies stay invincible and in their own group
+    bool damageSync = true;                  // damage_sync=0: no hits sent, no hurts taken
+    int hurtApply = 1;                       // hurt_apply: 1 APPLY_DAMAGE_TO_PED, then set if it did not take; 0 set
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -209,6 +214,10 @@ void reset();
 namespace osync {  // outfitsync.h
 void onNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& d);
 void reset();
+}
+namespace csync {  // combatsync.h
+bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
+void hello();
 }
 
 FILE* g_log = nullptr;
@@ -470,6 +479,9 @@ void loadSettings() {
     g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.outfitBody = std::clamp(std::atoi(iniString("outfit_body", "1").c_str()), 0, 2);
     g_cfg.outfitAllow = iniString("outfit_allow", "1") != "0";
+    g_cfg.copyTarget = iniString("copy_target", "1") != "0";
+    g_cfg.damageSync = iniString("damage_sync", "1") != "0";
+    g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -509,6 +521,8 @@ void loadSettings() {
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
          (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
          (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
+    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d", (int)g_cfg.copyTarget, (int)g_cfg.damageSync,
+         g_cfg.hurtApply);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -1360,6 +1374,8 @@ void onItem(const Item& it, uint64_t now) {
             if (it.blobKind == 8) ui::onChat(body);  // KIND_CHAT
             else if (vehicleBlob(it.blobKind, body, now)) {
             }
+            else if (csync::onBlob(it.blobKind, body, now)) {
+            }
             else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
@@ -1532,6 +1548,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_srvVehicles = false;               // until this server answers:
             g_vehInfo.clear();
             sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
+            csync::hello();                      // KIND_HELLO_COMBAT: we report hits and take hurts
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -2531,6 +2548,8 @@ void applyWeapon(uint16_t id, Remote& rm) {
 }
 
 // At most one creation per frame: spawnPed waits a few frames itself.
+namespace csync { void tame(uint16_t id, Remote& rm); }  // combatsync.h
+
 bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.spawned) return false;
     if (rm.kind == ENTITY_VEHICLE) return now >= rm.nextSpawnTry || g_job.id == id ? trySpawnVehicle(id, rm, now) : false;
@@ -2584,6 +2603,7 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
     // A created ped is not always drawn: gta6-coop had to make it visible and opaque itself.
     ENTITY::SET_ENTITY_VISIBLE(ped, TRUE);
     ENTITY::SET_ENTITY_ALPHA(ped, 255, FALSE);
+    csync::tame(id, rm);  // copy_target: can be aimed at, and hurt while the server's PvP is on
     Vector3 at = ENTITY::GET_ENTITY_COORDS(ped, FALSE);
     logf("player %u (%s): ped 0x%016llX created in %llu ms at %.1f %.1f %.1f (asked %.1f %.1f %.1f), visible %d", id,
          rm.name.c_str(), (unsigned long long)model, (unsigned long long)(after - now), at.x, at.y, at.z, asked[0], asked[1], asked[2],
@@ -2731,6 +2751,7 @@ namespace {
 #include "vehsync.h"
 #include "weaponsync.h"
 #include "outfitsync.h"
+#include "combatsync.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -4865,6 +4886,7 @@ void tickBody() {
     newcars::step(now);
     vsync::step(me, now);
     osync::step(me, now);
+    csync::step(me, now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;

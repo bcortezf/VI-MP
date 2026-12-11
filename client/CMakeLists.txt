@@ -132,6 +132,10 @@ target_compile_options(arm_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(outfit_test outfit_test.cpp)
 target_compile_options(outfit_test PRIVATE /W4 /EHsc /utf-8)
 
+# combat_test: PvP decisions with no game (combat.h: whose damage a copy's drop is, health that follows, HURTs).
+add_executable(combat_test combat_test.cpp)
+target_compile_options(combat_test PRIVATE /W4 /EHsc /utf-8)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)

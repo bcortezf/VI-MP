@@ -68,6 +68,18 @@ struct Client {
     std::map<uint16_t, outfit::Assembler> outfitParts;              // OUTFIT: player -> its parts as they arrive
     std::map<uint16_t, outfit::List> outfits;                       // and its last whole list
     uint16_t outfitVersion = 0;
+    // PvP (blob kinds 16 HELLO_COMBAT, 17 HIT, 18 HURT; docs/PROTOCOL.md): the server's rule, and the hurts we got.
+    bool combat = false;
+    uint8_t pvpRule = 0xFF;
+    struct Hurt { uint16_t from, damage; uint64_t weapon; };
+    std::vector<Hurt> hurts;
+    void hit(uint16_t target, uint16_t damage, uint64_t weapon) {
+        std::vector<uint8_t> b(12);
+        std::memcpy(b.data(), &target, 2);
+        std::memcpy(b.data() + 2, &damage, 2);
+        std::memcpy(b.data() + 4, &weapon, 8);
+        blob(17, b);
+    }
 
     // Our OUTFIT (as client/outfitsync.h sends it): every part, each a newer version of its node.
     void sendOutfit(const outfit::List& l) {
@@ -155,6 +167,15 @@ struct Client {
             const auto& d = it.data;
             auto u16 = [&](size_t at) { return static_cast<uint16_t>(d[at] | d[at + 1] << 8); };
             if (it.blobKind == 10) vehicles = true;
+            if (it.blobKind == 16) {
+                combat = true;
+                pvpRule = d.empty() ? 0xFF : d[0];
+            }
+            if (it.blobKind == 18 && d.size() >= 12) {
+                Hurt h{u16(0), u16(2), 0};
+                std::memcpy(&h.weapon, d.data() + 4, 8);
+                hurts.push_back(h);
+            }
             if (it.blobKind == 11 && d.size() >= 7) {
                 owners[u16(0)] = {u16(2), u16(4)};
                 if (u16(2) == id) remotes.erase(u16(0));  // ours to drive now: no longer someone else's
@@ -333,6 +354,8 @@ void latentChecks() {
 
 }  // namespace
 
+constexpr uint64_t kPistol = 0x1B06D571;
+
 int main(int argc, char** argv) {
     std::string addr = argc > 1 ? argv[1] : "127.0.0.1:7799";
     if (argc > 2) g_loss = atof(argv[2]);
@@ -371,8 +394,18 @@ int main(int argc, char** argv) {
             modelSet = true;
         }
         static bool helloV[2] = {false, false};
-        if (a.id >= 0 && !helloV[0]) { a.blob(10, {}); helloV[0] = true; }
-        if (b.id >= 0 && !helloV[1]) { b.blob(10, {}); helloV[1] = true; }
+        if (a.id >= 0 && !helloV[0]) { a.blob(10, {}); a.blob(16, {}); helloV[0] = true; }
+        if (b.id >= 0 && !helloV[1]) { b.blob(10, {}); b.blob(16, {}); helloV[1] = true; }
+        // PvP (only with a server that answered HELLO_COMBAT): at 11 s A hits B twice (the second over the cap),
+        // itself, and C (who never said HELLO_COMBAT).
+        static bool hitsSent = false;
+        if (!hitsSent && a.combat && b.combat && now - start > 11000) {
+            a.hit(static_cast<uint16_t>(b.id), 30, kPistol);
+            a.hit(static_cast<uint16_t>(a.id), 30, kPistol);
+            a.hit(static_cast<uint16_t>(b.id), 900, kPistol);
+            if (joiner.id >= 0) a.hit(static_cast<uint16_t>(joiner.id), 30, kPistol);
+            hitsSent = true;
+        }
         // Vehicles handed over (only with a server that answered): at 5 s B asks for the wheel of A's car (A drives:
         // refused) and for seat 0 (given); at 8 s A gets out and B gets up and asks for the wheel (given: B drives it).
         auto seatAsk = [](Client& c, uint16_t net, int seat, uint8_t take) {
@@ -448,7 +481,7 @@ int main(int argc, char** argv) {
         }
         // Animation sync at 6 s: A gets into its car (MOTION node) and punches B (EVENT_MELEE start and end).
         static bool animSent = false;
-        if (a.id >= 0 && b.id >= 0 && a.car && !animSent && now - start > 6000) {
+        if (a.id >= 0 && b.id >= 0 && a.car && !animSent && now - start > 11000) {
             anim::MotionNode m;
             m.motion = anim::M_RUN;
             m.bits = anim::MB_ENTERING;
@@ -568,6 +601,15 @@ int main(int argc, char** argv) {
         }
     }
     check(a.tx.pending.empty(), "everything A sent was acked");
+    if (b.combat) {
+        check(a.combat && b.pvpRule == 2, "both are told the server takes hits, rule on");
+        bool ok = b.hurts.size() == 2 && b.hurts[0].from == a.id && b.hurts[0].damage == 30 && b.hurts[0].weapon == kPistol &&
+                  b.hurts[1].damage == 250;
+        check(ok, "B is hurt by A's two hits, once each, the second cut to 250");
+        check(a.hurts.empty() && joiner.hurts.empty() && !joiner.combat, "a hit on oneself, or on a client that never said HELLO_COMBAT, goes nowhere");
+    } else {
+        printf("  (the server does not take hits: the PvP checks skipped)\n");
+    }
     {
         auto seen = b.veh.find(a.car);
         check(seen != b.veh.end() && seen->second.second.preset == 0xCAFE1234u && seen->second.second.parts[vehstate::kDoorsOpen] == 1 &&
