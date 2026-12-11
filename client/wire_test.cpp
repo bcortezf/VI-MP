@@ -16,6 +16,7 @@
 #include <set>
 
 #include "wire.h"
+#include "anim.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -36,7 +37,10 @@ struct Remote {
     int8_t seat = 0;
     uint64_t model = 0;
     std::deque<std::pair<uint32_t, Pose>> samples;
-    std::vector<std::pair<uint32_t, uint8_t>> events;
+    std::vector<std::pair<uint32_t, uint8_t>> events;  // the jumps: when, and their number
+    std::vector<anim::Melee> melee;                    // EVENT_MELEE (animation sync)
+    anim::MotionNode motion;
+    bool haveMotion = false;
 };
 
 struct Client {
@@ -94,6 +98,7 @@ struct Client {
             if (f == remotes.end()) break;
             if (it.node == NODE_IDENTITY) f->second.name.assign(it.data.begin(), it.data.end());
             if (it.node == NODE_APPEARANCE && it.data.size() >= 8) std::memcpy(&f->second.model, it.data.data(), 8);
+            if (it.node == anim::NODE_MOTION) f->second.haveMotion = anim::readMotion(it.data, f->second.motion);
             if (it.node == NODE_VEHICLE && it.data.size() >= 3) {
                 std::memcpy(&f->second.vehNet, it.data.data(), 2);
                 f->second.seat = static_cast<int8_t>(it.data[2]);
@@ -102,7 +107,10 @@ struct Client {
         }
         case ITEM_EVENT: {
             auto f = remotes.find(it.net);
-            if (f != remotes.end()) f->second.events.push_back({it.t, static_cast<uint8_t>(it.data.empty() ? 0 : it.data[0])});
+            anim::Melee m;
+            if (f != remotes.end() && it.event == anim::EVENT_MELEE && anim::readMelee(it.data, m)) f->second.melee.push_back(m);
+            else if (f != remotes.end() && it.event == EVENT_JUMP)
+                f->second.events.push_back({it.t, static_cast<uint8_t>(it.data.empty() ? 0 : it.data[0])});
             break;
         }
         case ITEM_BLOB: {  // the vehicle blobs are one piece each
@@ -350,6 +358,36 @@ int main(int argc, char** argv) {
             jumpTimes.push_back(it.t);
             ++jumps;
         }
+        // Animation sync at 6 s: A gets into its car (MOTION node) and punches B (EVENT_MELEE start and end).
+        static bool animSent = false;
+        if (a.id >= 0 && b.id >= 0 && a.car && !animSent && now - start > 6000) {
+            anim::MotionNode m;
+            m.motion = anim::M_RUN;
+            m.bits = anim::MB_ENTERING;
+            m.enterNet = a.car;
+            m.enterSeat = -1;
+            Item it;
+            it.kind = ITEM_NODE;
+            it.net = static_cast<uint16_t>(a.id);
+            it.node = anim::NODE_MOTION;
+            it.version = 1;
+            it.data = anim::motionData(m);
+            a.tx.push(it);
+            for (uint8_t phase : {uint8_t{1}, uint8_t{0}}) {
+                anim::Melee me;
+                me.phase = phase;
+                me.target = static_cast<uint16_t>(b.id);
+                me.weapon = 0xA2719263ull;
+                Item ev;
+                ev.kind = ITEM_EVENT;
+                ev.net = static_cast<uint16_t>(a.id);
+                ev.t = a.clock.serverNow(now);
+                ev.event = anim::EVENT_MELEE;
+                ev.data = anim::meleeData(me);
+                a.tx.push(ev);
+            }
+            animSent = true;
+        }
         a.tick(now);
         b.tick(now);
         Sleep(5);
@@ -392,6 +430,12 @@ int main(int argc, char** argv) {
         bool ordered = r.events.size() == 10;
         for (size_t i = 0; ordered && i < r.events.size(); ++i) ordered = r.events[i].second == i + 1;
         check(ordered, "B got the 10 jumps once each, in order");
+        check(r.haveMotion && r.motion.motion == anim::M_RUN && (r.motion.bits & anim::MB_ENTERING) && r.motion.enterNet == a.car &&
+                  r.motion.enterSeat == -1,
+              "B knows A gets into its car (MOTION node)");
+        check(r.melee.size() == 2 && r.melee[0].phase == 1 && r.melee[1].phase == 0 && r.melee[0].target == b.id &&
+                  r.melee[0].weapon == 0xA2719263ull,
+              "B got A's punch, start and end (EVENT_MELEE)");
         int32_t worst = 0;
         for (size_t i = 0; i < r.events.size() && i < jumpTimes.size(); ++i)
             worst = std::max(worst, std::abs(tdiff(r.events[i].first, jumpTimes[i])));
