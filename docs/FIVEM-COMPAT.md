@@ -276,7 +276,7 @@ unchanged. `IsVimp()` answers `true` for those who want to tell the difference.
 
 ## 7. NUI
 
-**Exists** (option 1 below, `docs/TRAINER.md`). A resource's `ui_page` shows in a transparent WebView2 window that
+**Exists** (option 1 below, `docs/NUI.md`). A resource's `ui_page` shows in a transparent WebView2 window that
 `vimp.exe nui` keeps over the game's window. `SendNUIMessage` (a `message` event in the page), `RegisterNUICallback`
 (the page's `fetch` or `XMLHttpRequest` to `https://<resource>/<name>`), `SetNuiFocus`, `IsNuiFocused` and
 `GetParentResourceName()` in the page work. Missing: DUI, `nui://` URLs, `SendLoadingScreenMessage`, and
@@ -430,7 +430,7 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 3. The server's entity registry, network identifiers and routing buckets.
 4. CfxLua with native vectors: done.
 5. Native `oxmysql` and `PerformHttpRequest`.
-6. NUI with WebView2: done (`docs/TRAINER.md`).
+6. NUI with WebView2: done (`docs/NUI.md`).
 7. Emulated natives in batches: entity creation, blips, text and markers, controls.
 8. JavaScript with Node. Then, txAdmin.
 
