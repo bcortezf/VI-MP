@@ -1888,7 +1888,7 @@ fn hardcap_refuses_past_sv_maxclients() {
     let mut rt = Runtime::new(std::collections::HashMap::from([("sv_maxclients".to_string(), ("1".to_string(), false))]));
     rt.start(&Resource::load("hardcap", &dir).unwrap()).unwrap();
     let mut log = Vec::new();
-    let mut knock = |w: &mut World, rt: &mut Runtime, log: &mut Vec<String>, name: &str| {
+    let knock = |w: &mut World, rt: &mut Runtime, log: &mut Vec<String>, name: &str| {
         w.cl.push(Client::new(name));
         w.skew.push(1_000_000 * w.cl.len() as u64 + 37);
         w.dead.push(false);
