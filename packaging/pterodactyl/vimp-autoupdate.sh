@@ -40,10 +40,9 @@ fi
 wings() { curl -s -k -m 10 -H "Authorization: Bearer $TOKEN" -H "Accept: application/json" -H "Content-Type: application/json" "$@"; }
 say() { wings -X POST "$BASE/api/servers/$1/commands" -d "$(python3 -c 'import json,sys; print(json.dumps({"commands": ["say " + sys.argv[1]]}))' "$2")" > /dev/null; }
 
-# One line per server: uuid, ip, port, then each egg variable as NAME=value (tab-separated).
-servers=$(mysql -N -B "$PANEL_DB" -e "
-    SELECT s.uuid, a.ip, a.port,
-           GROUP_CONCAT(CONCAT(ev.env_variable, '=', COALESCE(sv.variable_value, ev.default_value, '')) SEPARATOR '\t')
+# One row per server and egg variable: uuid, ip, port, variable, value (the server's, else the egg's default).
+rows=$(mysql -N -B "$PANEL_DB" -e "
+    SELECT s.uuid, a.ip, a.port, ev.env_variable, COALESCE(sv.variable_value, ev.default_value, '')
     FROM servers s
     JOIN eggs e ON e.id = s.egg_id
     JOIN nodes n ON n.id = s.node_id
@@ -51,14 +50,20 @@ servers=$(mysql -N -B "$PANEL_DB" -e "
     JOIN egg_variables ev ON ev.egg_id = e.id
     LEFT JOIN server_variables sv ON sv.server_id = s.id AND sv.variable_id = ev.id
     WHERE e.name = '${EGG_NAME//\'/}' AND n.uuid = '${NODE_UUID//\'/}' AND s.status IS NULL
-    GROUP BY s.id, s.uuid, a.ip, a.port")
-
-while IFS=$'\t' read -r uuid ip port rest; do
+    ORDER BY s.id")
+declare -A var=() addr=()
+order=()
+while IFS=$'\t' read -r uuid ip port name value; do
     [ -n "$uuid" ] || continue
+    [ -n "${addr[$uuid]:-}" ] || { addr[$uuid]="$ip $port"; order+=("$uuid"); }
+    var["$uuid/$name"]=$value
+done <<< "$rows"
+
+for uuid in "${order[@]}"; do
+    read -r ip port <<< "${addr[$uuid]}"
     unset v
     declare -A v=()
-    IFS=$'\t' read -r -a kvs <<< "$rest"
-    for kv in "${kvs[@]}"; do v[${kv%%=*}]=${kv#*=}; done
+    for name in GIT_REPO GIT_BRANCH UPDATE_FROM AUTO_UPDATE; do v[$name]=${var["$uuid/$name"]:-}; done
     tag="server ${uuid:0:8} (:$port)"
 
     [ "${v[AUTO_UPDATE]:-1}" = "1" ] || continue
@@ -107,4 +112,4 @@ while IFS=$'\t' read -r uuid ip port rest; do
     echo "$want" > "$STATE/$uuid"
     wings -X POST "$BASE/api/servers/$uuid/power" -d '{"action":"restart"}' > /dev/null
     echo "$tag: restarted to update to $ref"
-done <<< "$servers"
+done

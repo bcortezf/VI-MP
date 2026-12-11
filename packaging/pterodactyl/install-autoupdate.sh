@@ -11,8 +11,8 @@ if [ ! -f /etc/default/vimp-autoupdate ]; then
     cat > /etc/default/vimp-autoupdate << 'CONF'
 # vimp-autoupdate settings (see /usr/local/sbin/vimp-autoupdate). Uncomment to change.
 #VIMP_WARN_SECS=120
-#VIMP_SAY_SOON=[VI:MP] The server updates to %s in %d seconds.
-#VIMP_SAY_NOW=[VI:MP] The server is updating now: join again in a minute.
+#VIMP_SAY_SOON="[VI:MP] The server updates to %s in %d seconds."
+#VIMP_SAY_NOW="[VI:MP] The server is updating now: join again in a minute."
 #VIMP_EGG_NAME=VI:MP
 #VIMP_PANEL_DB=panel
 CONF
