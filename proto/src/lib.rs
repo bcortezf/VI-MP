@@ -41,6 +41,8 @@ pub const MIN_RANGE: f32 = 50.0;
 pub const MAX_RANGE: f32 = 1000.0;
 pub const RANGE_HYSTERESIS: f32 = 50.0;
 pub const MAX_NAME: usize = 32;
+/// The most bytes of the whole reason of a REFUSE (`Msg::refuse_with_text`).
+pub const MAX_REFUSE_TEXT: usize = 512;
 /// The most bytes of data in one node or event.
 pub const MAX_DATA: usize = 200;
 
@@ -636,6 +638,30 @@ impl Msg {
             return None;
         }
         Some(u64::from_le_bytes(b[AT..AT + 8].try_into().ok()?))
+    }
+
+    /// A REFUSE with, after the short reason every client reads, the whole one: u16 length and UTF-8, at
+    /// most [`MAX_REFUSE_TEXT`] bytes (an older client reads no further than the short one).
+    pub fn refuse_with_text(reason: &str, text: &str) -> Vec<u8> {
+        let mut b = Msg::Refuse { reason: reason.into() }.encode();
+        let mut end = text.len().min(MAX_REFUSE_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        b.extend_from_slice(&(end as u16).to_le_bytes());
+        b.extend_from_slice(&text.as_bytes()[..end]);
+        b
+    }
+
+    /// The whole reason of a REFUSE, if it carries one.
+    pub fn refuse_text(b: &[u8]) -> Option<String> {
+        if b.len() < 4 || b[..2] != MAGIC || b[2] != REFUSE {
+            return None;
+        }
+        let at = 4 + b[3] as usize;
+        let len = u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize;
+        let s = b.get(at + 2..at + 2 + len.min(MAX_REFUSE_TEXT))?;
+        String::from_utf8(s.to_vec()).ok()
     }
 }
 

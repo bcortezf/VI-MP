@@ -13,7 +13,8 @@ use vimp_server::resources::{self, ServerCfg};
 use vimp_proto::blob;
 use vimp_server::manager::{self, Manager};
 use vimp_server::script::{Out, Runtime};
-use vimp_server::{ClientResource, Config, Core, ScriptIn};
+use vimp_server::bans::Bans;
+use vimp_server::{admin, ClientResource, Config, Core, ScriptIn};
 
 /// The resources' server side: the Lua runtime, and what starts and stops resources in it.
 struct Scripts {
@@ -22,6 +23,8 @@ struct Scripts {
 }
 
 const STATS_EVERY: Duration = Duration::from_secs(10);
+/// How long TempBanPlayer bans for.
+const TEMP_BAN_MINUTES: u64 = 10;
 
 fn usage() -> ! {
     eprintln!(
@@ -38,7 +41,9 @@ fn usage() -> ! {
          Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
          (sv_masterUrl changes where to).
          Console: start/stop/restart/ensure <resource>, refresh (set vimp_autoreload 1 in the cfg to
-         restart a resource when its files change), say <text>, the ACE commands and RegisterCommand's."
+         restart a resource when its files change), say <text>, kick <id> [reason], ban <id|identifier>
+         [minutes] [reason], unban <identifier|#n>, banlist (bans.json beside the cfg), the ACE commands and
+         RegisterCommand's."
     );
     std::process::exit(2)
 }
@@ -236,7 +241,27 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
                 Out::LatentClientEvent { target, name, args, rate } => core.trigger_client_latent(target, &name, &args, rate),
                 Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
                 Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
-                Out::Drop { id, reason } => core.drop_player(id, &format!("dropped: {reason}")),
+                Out::Drop { id, reason } => {
+                    let shown = if reason.trim().is_empty() { "Kicked by the server." } else { reason.trim() };
+                    core.put_out(id, "kicked from the server", shown, &format!("dropped: {reason}"));
+                }
+                Out::Admin { words, by, src, allowed } => {
+                    let lines = match allowed {
+                        true => admin::run(core, &words, &by),
+                        false => vec![format!("Access denied for command {}.", words[0].to_ascii_lowercase())],
+                    };
+                    for line in lines {
+                        log(&line);
+                        if src != 0 {
+                            core.tell(src, &line);
+                        }
+                    }
+                }
+                Out::TempBan { id, reason, by } => {
+                    if let Some((_, Err(e))) = core.ban_player(id, Some(TEMP_BAN_MINUTES), &reason, &by) {
+                        log(&e);
+                    }
+                }
                 Out::VoiceMuted { id, muted } => core.set_voice_muted(id, muted),
                 Out::Resource { verb, name } => manage.push((verb, name)),
             }
@@ -263,8 +288,11 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
     let ins = core.take_script_in();
     let Some(s) = scripts else {
         for i in ins {
-            if let ScriptIn::ScriptsReady { id } = i {
-                core.send_resources(id);
+            match i {
+                ScriptIn::ScriptsReady { id } => core.send_resources(id),
+                // With no scripts there are no access lists: no player may.
+                ScriptIn::Command { from, .. } => core.tell(from, "Access denied: this server has no admins."),
+                _ => {}
             }
         }
         return;
@@ -290,6 +318,9 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
             }
             ScriptIn::Event { from, name, args } => rt.net_event(from, &name, &args),
             ScriptIn::State { from, bag, key, value } => rt.client_state(from, &bag, &key, value),
+            ScriptIn::Command { from, line } => {
+                rt.command(&line, from);
+            }
         }
         handle_out(s, core);
     }
@@ -324,6 +355,19 @@ fn main() {
     let port = bind.parse::<std::net::SocketAddr>().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let tick_hz = cfg.tick_hz;
     let mut core = Core::new(cfg);
+    core.set_unix_time(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+    // bans.json beside server.cfg. One that cannot be read stops the server: an empty list written
+    // over it would lose every ban.
+    if let Some(p) = &opts.cfg_path {
+        let path = std::path::Path::new(p).parent().unwrap_or(std::path::Path::new(".")).join("bans.json");
+        match Bans::load(&path) {
+            Ok(b) => core.set_bans(b),
+            Err(e) => {
+                log(&format!("bans: {e}"));
+                std::process::exit(1)
+            }
+        }
+    }
     let max = cfg_max;
     let mut public: Vec<(String, String)> = Vec::new();
     let mut rt = load_resources(&opts, &mut core, &mut public);
@@ -393,7 +437,14 @@ fn main() {
                 continue;
             }
             let Some(s) = rt.as_mut() else {
-                log(&format!("unknown command: {line} (resource commands need --cfg)"));
+                let words = resources::words(line);
+                if words.first().is_some_and(|w| admin::COMMANDS.contains(&w.to_ascii_lowercase().as_str())) {
+                    for l in admin::run(&mut core, &words, "console") {
+                        log(&l);
+                    }
+                } else {
+                    log(&format!("unknown command: {line} (resource commands need --cfg)"));
+                }
                 continue;
             };
             if !s.rt.command(line, 0) {

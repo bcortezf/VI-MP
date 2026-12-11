@@ -1485,6 +1485,10 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     }
     case REFUSE: {
         std::string why = r.str();
+        if (r.ok && r.n >= 2) {  // then the whole reason (an older server sends none)
+            const size_t len = r.get<uint16_t>();
+            if (len && len <= r.n && len <= 512) why.assign(reinterpret_cast<const char*>(r.p), len);
+        }
         if (r.ok && g_refused != why) logf("refused: %s", why.c_str());
         g_refused = why;
         break;

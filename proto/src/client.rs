@@ -123,7 +123,7 @@ impl Client {
                     self.tx.push(Item::Node { net, node, version, data });
                 }
             }
-            Msg::Refuse { reason } => self.refused = Some(reason),
+            Msg::Refuse { reason } => self.refused = Some(Msg::refuse_text(b).unwrap_or(reason)),
             Msg::Pong { t, server_ms } => self.clock.on_pong(t, server_ms, now),
             Msg::Snapshot { moved, .. } => {
                 for Moved { net, t, pose } in moved {

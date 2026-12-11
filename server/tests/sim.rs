@@ -1382,3 +1382,73 @@ fn latent_events_arrive_whole_at_their_rate_and_do_not_hold_back_the_others() {
     w.run(6_000, |_| {});
     assert_eq!(w.core.take_script_in(), vec![ScriptIn::Event { from: ida, name: "up".into(), args: up }]);
 }
+
+/// A banned player does not get in and is told why and until when; one whose ban is over does. A kick
+/// puts a player out with the reason on its screen, and a chat line "/ban" is a command, not chat.
+#[test]
+fn bans_keep_players_out_until_they_end_and_kicks_say_why() {
+    use vimp_server::{admin, ScriptIn};
+    let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let mut w = World::new(Conditions::bad(0.10), 41);
+    // 2026-12-11 12:00 UTC.
+    w.core.set_unix_time(1_796_990_400);
+    let ana = w.add_keyed("Ana", "aaaaaaaaaaaaaaaa0001");
+    let eva = w.add_keyed("Eva", "eeeeeeeeeeeeeeee0002");
+    let ida = w.id(ana);
+
+    // Ten minutes for Ana.
+    let said = admin::run(&mut w.core, &words(&format!("ban {ida} 10 rude words")), "console");
+    assert!(said[0].starts_with("banned Ana until 2026-12-11 12:10 UTC (#1)"), "{said:?}");
+    w.run(2_000, |_| {});
+    let why = w.cl[ana].refused.clone().expect("told");
+    assert_eq!(why, "Banned (until 2026-12-11 12:10 UTC): rude words");
+    assert_eq!(w.core.player_names().len(), 1, "only Eva is left");
+    // The same install again: refused at HELLO. This computer's own address was not banned.
+    let again = w.cl.len();
+    let mut c = Client::new("Ana");
+    c.key = Some("aaaaaaaaaaaaaaaa0001".into());
+    w.cl.push(c);
+    w.skew.push(5);
+    w.dead.push(false);
+    w.run(3_000, |_| {});
+    assert!(w.cl[again].id.is_none());
+    assert!(w.cl[again].refused.as_deref().is_some_and(|r| r.contains("rude words")), "{:?}", w.cl[again].refused);
+    let l = admin::run(&mut w.core, &words("banlist"), "console");
+    assert!(l[0].contains("#1 Ana [license:"), "{l:?}");
+
+    // Eleven minutes later the ban is over.
+    w.core.set_unix_time(1_796_990_400 + 11 * 60);
+    let later = w.add_keyed("Ana", "aaaaaaaaaaaaaaaa0001");
+    assert!(w.cl[later].id.is_some());
+    assert_eq!(admin::run(&mut w.core, &words("banlist"), "console"), vec!["no bans"]);
+
+    // A kick: out with the reason, but free to come back.
+    let ide = w.id(eva);
+    assert_eq!(admin::run(&mut w.core, &words(&format!("kick {ide} go away")), "console"), vec![format!("kicked Eva (id {ide})")]);
+    w.run(2_000, |_| {});
+    assert_eq!(w.cl[eva].refused.as_deref(), Some("Kicked: go away"));
+    assert_eq!(w.core.player_names().len(), 1);
+    assert!(w.add_keyed("Eva", "eeeeeeeeeeeeeeee0002") > 0);
+
+    // By identifier, with nobody on it, then lifted.
+    let said = admin::run(&mut w.core, &words("ban ip:127.0.0.9 0"), "console");
+    assert!(said[0].starts_with("banned ip:127.0.0.9 permanently"), "{said:?}");
+    assert_eq!(admin::run(&mut w.core, &words("unban ip:127.0.0.9"), "console"), vec!["lifted 1 ban(s)"]);
+    assert_eq!(admin::run(&mut w.core, &words("kick 999"), "console"), vec!["no player 999"]);
+
+    // "/kick 1" typed in the chat is a command for the scripts' access lists to judge; the others
+    // do not see it.
+    let bo = w.add("Bo");
+    let cy = w.add("Cy");
+    for i in [bo, cy] {
+        w.cl[i].send_blob(vimp_proto::blob::KIND_HELLO_CHAT, &[]);
+    }
+    w.run(2_000, |_| {});
+    w.core.take_script_in();
+    w.cl[cy].blobs.clear();
+    w.cl[bo].send_blob(vimp_proto::blob::KIND_CHAT, b"/kick 1 bye");
+    w.run(2_000, |_| {});
+    let from = w.id(bo);
+    assert_eq!(w.core.take_script_in(), vec![ScriptIn::Command { from, line: "/kick 1 bye".into() }]);
+    assert!(w.cl[cy].blobs.is_empty(), "not a chat line");
+}

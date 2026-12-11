@@ -7,6 +7,8 @@
 //! nodes that change and the events that happen. It simulates nothing.
 
 pub mod ace;
+pub mod admin;
+pub mod bans;
 pub mod http;
 pub mod ident;
 pub mod luaval;
@@ -33,6 +35,24 @@ pub const TIMEOUT_MS: u64 = 20_000;
 pub const RECONNECTED: &str = "reconnecting";
 /// Session numbers of earlier starts remembered per address (a HELLO with one of them is ignored).
 pub const REPLACED_KEPT: usize = 4;
+/// How long a kicked player's PINGs are answered with REFUSE again, in case the first was lost.
+pub const KICKED_MEMORY_MS: u64 = 30_000;
+
+/// A player just put out: its REFUSE, and the session it was for.
+struct Kicked {
+    session: Option<u64>,
+    refuse: Vec<u8>,
+    until: u64,
+}
+
+/// What the ban list may know a client by, as GetPlayerIdentifiers gives them: `license:` of its
+/// install key, `vimp:<name>` and `ip:`.
+fn identifiers_of(from: SocketAddr, name: &str, license: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = license.iter().map(|l| format!("license:{l}")).collect();
+    v.push(format!("vimp:{name}"));
+    v.push(format!("ip:{}", from.ip()));
+    v
+}
 /// Entries per snapshot datagram (43 bytes each: under 1200 bytes).
 pub const PER_PACKET: usize = 27;
 /// Entities a player may claim besides its own.
@@ -164,6 +184,8 @@ pub enum ScriptIn {
     Event { from: u16, name: String, args: Vec<u8> },
     /// A player set a state bag key (LocalPlayer.state:set(k, v, true)).
     State { from: u16, bag: String, key: String, value: Vec<u8> },
+    /// A chat line that is one of the server's own commands (`admin::COMMANDS`): "/ban 3 10 rude".
+    Command { from: u16, line: String },
 }
 
 /// One file each client gets: (resource, path, bytes).
@@ -254,6 +276,10 @@ pub struct Core {
     script_in: Vec<ScriptIn>,
     /// The time of the datagram or tick being handled.
     now: u64,
+    /// The unix time (seconds) when the server's clock was 0: bans end at a date.
+    unix_at_zero: u64,
+    bans: bans::Bans,
+    kicked: HashMap<SocketAddr, Kicked>,
 }
 
 impl Core {
@@ -270,6 +296,120 @@ impl Core {
             client_resources: Vec::new(),
             script_in: Vec::new(),
             now: 0,
+            unix_at_zero: 0,
+            bans: bans::Bans::default(),
+            kicked: HashMap::new(),
+        }
+    }
+
+    /// Tells the date: the unix time, in seconds, at which the clock passed to on_datagram and step was 0.
+    pub fn set_unix_time(&mut self, at_zero: u64) {
+        self.unix_at_zero = at_zero;
+    }
+
+    pub fn unix_time(&self) -> u64 {
+        self.unix_at_zero + self.now / 1000
+    }
+
+    pub fn set_bans(&mut self, bans: bans::Bans) {
+        self.bans = bans;
+    }
+
+    pub fn bans(&self) -> &bans::Bans {
+        &self.bans
+    }
+
+    /// Puts a player out with `reason` (it is shown on its screen). False: no such player.
+    pub fn kick(&mut self, id: u16, reason: &str) -> bool {
+        let reason = reason.trim();
+        let (short, full) = match reason {
+            "" => ("kicked from the server", "Kicked by the server.".to_string()),
+            r => ("kicked from the server", format!("Kicked: {r}")),
+        };
+        self.put_out(id, short, &full, &full)
+    }
+
+    /// REFUSE to a player and drop it; `why` is for the log and playerDropped.
+    pub fn put_out(&mut self, id: u16, short: &str, full: &str, why: &str) -> bool {
+        let Some(p) = self.players.get(&id) else { return false };
+        let (to, session) = (p.addr, p.session);
+        let refuse = Msg::refuse_with_text(short, full);
+        self.out.push((to, refuse.clone()));
+        self.kicked.insert(to, Kicked { session, refuse, until: self.now + KICKED_MEMORY_MS });
+        self.drop_player(id, why);
+        true
+    }
+
+    fn banned_refusal(ban: &bans::Ban) -> (String, String) {
+        let short = match ban.expires {
+            // "banned until 12-11 15:00 UTC": what fits the 32 bytes an older client reads.
+            Some(e) => format!("banned until {}", &bans::utc(e)[5..]),
+            None => "banned from this server".to_string(),
+        };
+        (short, format!("Banned ({}): {}", ban.until(), ban.reason))
+    }
+
+    /// Everyone in whom a ban just made, put out.
+    fn put_out_banned(&mut self, ban: &bans::Ban) {
+        let now = self.unix_time();
+        let hit: Vec<u16> = self
+            .players
+            .iter()
+            .filter(|(_, p)| {
+                let ids = identifiers_of(p.addr, &p.name, p.license.as_deref());
+                ban.active(now) && ids.iter().filter_map(|i| bans::clean_identifier(i)).any(|i| ban.identifiers.contains(&i))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let (short, full) = Self::banned_refusal(ban);
+        for id in hit {
+            self.put_out(id, &short, &full, &full);
+        }
+    }
+
+    /// Bans player `id` for `minutes` (None or 0: permanently) by its license and address, and puts
+    /// it out. None: no such player. The Result says whether the list could be saved.
+    pub fn ban_player(&mut self, id: u16, minutes: Option<u64>, reason: &str, by: &str) -> Option<(bans::Ban, Result<(), String>)> {
+        let p = self.players.get(&id)?;
+        let name = p.name.clone();
+        let mut ids: Vec<String> = p.license.iter().map(|l| format!("license:{l}")).collect();
+        // Not this computer's own address: that would lock the host out of their own server.
+        if !p.addr.ip().is_loopback() {
+            ids.push(format!("ip:{}", p.addr.ip()));
+        }
+        if ids.is_empty() {
+            ids.push(format!("vimp:{name}"));
+        }
+        let now = self.unix_time();
+        let (ban, saved) = self.bans.add(&ids, &name, reason, by, minutes, now);
+        self.log.push(format!("ban #{}: {name} (id {id}) {} by {by}: {}", ban.id, ban.until(), ban.reason));
+        // The player named, even when another ban rule would not match it, and whoever else it does.
+        let (short, full) = Self::banned_refusal(&ban);
+        self.put_out(id, &short, &full, &full);
+        self.put_out_banned(&ban);
+        Some((ban, saved))
+    }
+
+    /// Bans an identifier (`license:..`, `ip:..`, `vimp:..`), and puts out whoever has it.
+    pub fn ban_identifier(&mut self, identifier: &str, minutes: Option<u64>, reason: &str, by: &str) -> Option<(bans::Ban, Result<(), String>)> {
+        let id = bans::clean_identifier(identifier)?;
+        let now = self.unix_time();
+        let (ban, saved) = self.bans.add(&[id], "", reason, by, minutes, now);
+        self.log.push(format!("ban #{}: {identifier} {} by {by}: {}", ban.id, ban.until(), ban.reason));
+        self.put_out_banned(&ban);
+        Some((ban, saved))
+    }
+
+    /// Lifts ban `#n`, or every ban of an identifier; how many.
+    pub fn unban(&mut self, what: &str) -> Result<usize, String> {
+        let now = self.unix_time();
+        self.bans.remove(what, now)
+    }
+
+    /// A line from the server to one player's chat.
+    pub fn tell(&mut self, id: u16, line: &str) {
+        if let Some(line) = blob::clean_chat(line.as_bytes()) {
+            self.chat_to(id, 0, "", &line);
         }
     }
 
@@ -443,6 +583,24 @@ impl Core {
         let id = self.by_addr.get(&from).copied();
         if let Some(p) = id.and_then(|id| self.players.get_mut(&id)) {
             p.last_seen = now;
+        }
+        // A player put out a moment ago: say it again, in case the first REFUSE was lost.
+        if id.is_none() {
+            if let Some(k) = self.kicked.get(&from) {
+                let again = match &m {
+                    Msg::Ping { .. } => true,
+                    Msg::Hello { .. } => Msg::hello_session(b) == k.session,
+                    _ => false,
+                };
+                if again {
+                    self.out.push((from, k.refuse.clone()));
+                    if matches!(m, Msg::Hello { .. }) {
+                        return;
+                    }
+                } else if matches!(m, Msg::Hello { .. }) {
+                    self.kicked.remove(&from);
+                }
+            }
         }
         match (m, id) {
             (Msg::Hello { name, .. }, None) => {
@@ -621,11 +779,17 @@ impl Core {
                 self.drop_player(id, RECONNECTED);
             }
         }
+        let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
+        if let Some(ban) = self.bans.find(&identifiers_of(from, &name, license.as_deref()), self.unix_time()) {
+            let (short, full) = Self::banned_refusal(ban);
+            self.log.push(format!("refused {from} ({name}): banned (#{})", ban.id));
+            self.out.push((from, Msg::refuse_with_text(&short, &full)));
+            return;
+        }
         if self.players.len() >= self.cfg.max {
             self.send(from, &Msg::Refuse { reason: "server full".into() });
             return;
         }
-        let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
         let id = self.free_id();
         self.log.push(format!("join: {name} (id {id}) from {from}"));
         let mut nodes = BTreeMap::new();
@@ -783,6 +947,12 @@ impl Core {
         p.said.push_back(now);
         let name = p.name.clone();
         self.log.push(format!("chat: {name}: {line}"));
+        // "/kick 3", "/ban ..": a command of the server's, not a line for the others.
+        let word = line.strip_prefix('/').and_then(|l| l.split_whitespace().next()).map(str::to_ascii_lowercase);
+        if word.is_some_and(|w| admin::COMMANDS.contains(&w.as_str())) {
+            self.script_in.push(ScriptIn::Command { from: id, line });
+            return;
+        }
         let body = blob::chat(id, &name, &line);
         let to: Vec<u16> = self.players.iter().filter(|(_, p)| p.chat).map(|(&i, _)| i).collect();
         for i in to {
@@ -1125,6 +1295,7 @@ impl Core {
         for id in gone {
             self.drop_player(id, "timed out");
         }
+        self.kicked.retain(|_, k| now < k.until);
         self.vehicles_step(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);

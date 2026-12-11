@@ -13,6 +13,7 @@ use std::time::Instant;
 use mlua::{Function, Lua, MultiValue, Value};
 
 use crate::ace::{self, Acl};
+use crate::admin;
 use crate::luaval;
 use crate::resources::{Manifest, Resource, Val};
 
@@ -35,6 +36,10 @@ pub enum Out {
     Convar { name: String, value: String },
     /// DropPlayer.
     Drop { id: u16, reason: String },
+    /// kick, ban, unban or banlist (`admin`), by the console (src 0), a player or a resource.
+    Admin { words: Vec<String>, by: String, src: u16, allowed: bool },
+    /// TempBanPlayer.
+    TempBan { id: u16, reason: String, by: String },
     /// MumbleSetPlayerMuted: the player's voice reaches no one (or does again).
     VoiceMuted { id: u16, muted: bool },
     /// `start`, `stop`, `restart`, `ensure` or `refresh` (`name` is None for refresh), already
@@ -441,6 +446,14 @@ impl Runtime {
                 Ok(())
             })?,
         )?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "temp_ban",
+            lua.create_function(move |_, (id, reason): (u16, String)| {
+                h.lock().unwrap().out.push(Out::TempBan { id, reason, by: format!("resource {r}") });
+                Ok(())
+            })?,
+        )?;
         let v = vms.clone();
         t.set(
             "load_file",
@@ -581,6 +594,9 @@ impl Runtime {
         let mut v = vec![format!("player.{id}")];
         if let Some(p) = h.players.get(&id) {
             v.push(format!("identifier.vimp:{}", p.name));
+            if let Ok(a) = p.endpoint.parse::<std::net::SocketAddr>() {
+                v.push(format!("identifier.ip:{}", a.ip()));
+            }
             if let Some(l) = &p.license {
                 v.push(format!("identifier.license:{l}"));
             }
@@ -612,7 +628,9 @@ impl Runtime {
         }
         let builtin = Acl::is_command(&cmd);
         let owner = host.lock().unwrap().commands.get(&cmd).cloned();
-        if owner.is_none() && !builtin {
+        // The server's own kick and ban, unless a resource has a command of that name.
+        let admin = owner.is_none() && admin::COMMANDS.contains(&cmd.as_str());
+        if owner.is_none() && !builtin && !admin {
             return false;
         }
         {
@@ -622,7 +640,17 @@ impl Runtime {
                 (None, 0) => vec![ace::CONSOLE.to_string()],
                 (None, id) => Self::principals(&h, id),
             };
-            if !h.acl.check_any(&who, &format!("command.{cmd}")) {
+            let allowed = h.acl.check_any(&who, &format!("command.{cmd}"));
+            if admin {
+                let by = match (as_principal, src) {
+                    (Some(p), _) => p.replacen("resource.", "resource ", 1),
+                    (None, 0) => "console".to_string(),
+                    (None, id) => h.players.get(&id).map_or_else(|| format!("player {id}"), |p| p.name.clone()),
+                };
+                h.out.push(Out::Admin { words, by, src, allowed });
+                return true;
+            }
+            if !allowed {
                 h.out.push(Out::Print(format!("Access denied for command {cmd}.")));
                 return true;
             }
@@ -979,8 +1007,8 @@ mod tests {
         assert!(has("[consumer] same object 2"), "{p:#?}");
         assert!(has("[consumer] cfxlua 3 5 nil 5 nil true 5.0 7.0 vector3"), "{p:#?}");
         assert!(has(r#"[consumer] vectors vector3 true true quat 1.0 {"p":{"x":3,"y":4,"z":0}} vector3"#), "{p:#?}");
-        assert!(has("[consumer] ids license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff 3 fivem true"), "{p:#?}");
-        assert!(has("[consumer] ids nil vimp:Eva 1 fivem true"), "{p:#?}");
+        assert!(has("[consumer] ids license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff 4 fivem true"), "{p:#?}");
+        assert!(has("[consumer] ids nil vimp:Eva 2 fivem true"), "{p:#?}");
         assert!(has("[bridge] convar changed voice_x = yes") && !has("convar changed other_thing"), "{p:#?}");
         assert!(has("[consumer] commands of bridge 2"), "{p:#?}");
         // A resource's ExecuteCommand runs as the resource: it may not use another's restricted command.
@@ -998,6 +1026,39 @@ mod tests {
         let sent: Vec<&str> = out.iter().filter_map(|o| if let Out::State { key, .. } = o { Some(key.as_str()) } else { None }).collect();
         assert_eq!(sent, vec!["shared", "direct"]);
         assert!(out.iter().any(|o| matches!(o, Out::Convar { name, .. } if name == "voice_x")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kick_and_ban_need_their_ace_and_tempbanplayer_asks_for_a_ban() {
+        let root = tmp("admin");
+        let r = res(
+            &root,
+            "mod",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 's.lua'\n"),
+                ("s.lua", "RegisterCommand('out', function(src) TempBanPlayer(src, 'cheating') end)"),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&r).unwrap();
+        rt.player_joined(7, "Ana", "10.0.0.7:1000", None);
+        rt.player_joined(8, "Eva", "10.0.0.8:1000", None);
+        assert!(rt.command("add_ace identifier.ip:10.0.0.7 command.ban allow", 0));
+        rt.take_out();
+        let admin = |rt: &mut Runtime| {
+            rt.take_out()
+                .into_iter()
+                .find_map(|o| if let Out::Admin { by, src, allowed, .. } = o { Some((by, src, allowed)) } else { None })
+        };
+        assert!(rt.command("/ban 8 5 x", 7));
+        assert_eq!(admin(&mut rt), Some(("Ana".into(), 7, true)));
+        assert!(rt.command("ban 7", 8));
+        assert_eq!(admin(&mut rt), Some(("Eva".into(), 8, false)));
+        assert!(rt.command("banlist", 0));
+        assert_eq!(admin(&mut rt), Some(("console".into(), 0, true)));
+        assert!(rt.command("out", 8));
+        assert!(rt.take_out().contains(&Out::TempBan { id: 8, reason: "cheating".into(), by: "resource mod".into() }));
         let _ = std::fs::remove_dir_all(&root);
     }
 

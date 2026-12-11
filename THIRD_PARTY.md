@@ -26,6 +26,15 @@ the following.
 | libopus 1.5.2 (Xiph.Org Foundation and contributors), https://opus-codec.org | BSD-3-Clause | The voice chat's codec, built into `vimp.asi` from source. `tools/fetch-opus.ps1` downloads it into `third_party/opus` and checks its SHA-256. |
 | pma-voice (AvarianKnight), https://github.com/AvarianKnight/pma-voice | MIT | Not copied. `testdata/example/resources/pma-test` is our own test resource that calls its exports; get pma-voice from its repository. |
 
+## Code taken from other projects
+
+Each file that holds such code says at its top where it came from, who wrote it, under which licence and what was
+changed.
+
+| Project | Licence | In our files |
+|---|---|---|
+| SixM, https://github.com/DerpyLeader/SixM, commit da49ccc. Copyright (c) 2026 SixM contributors | MIT (`third_party/licenses/SixM-LICENSE.txt`) | `server/src/bans.rs`, adapted from `crates/sixm-server/src/bans.rs` |
+
 ## Reference only, no code taken
 
 FiveM / OneSync (citizenfx/fivem), alt:V, gta6-coop (MIT), and RAGEngineer's GTAVI-Native-Database (MIT) and

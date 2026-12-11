@@ -342,7 +342,7 @@ pub fn unpack_args(lua: &Lua, b: &[u8]) -> Result<MultiValue> {
 
 // ---- JSON ---------------------------------------------------------------------------------------
 
-fn json_str(out: &mut String, s: &str) {
+pub(crate) fn json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {

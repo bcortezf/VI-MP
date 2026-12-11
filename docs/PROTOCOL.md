@@ -36,7 +36,7 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 | 4 | PING | u64 client time (ms) | client: every 1 s (from its own thread: also keeps it alive) |
 | 5 | PONG | u64 the PING's time, u64 server ms | server, answer to PING |
 | 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms; u64 session number, when the HELLO had one | server, answer to HELLO (again if HELLO repeats) |
-| 11 | REFUSE | string reason | server: wrong version, server full |
+| 11 | REFUSE | string reason; then, optionally, u16 + the whole reason (UTF-8, at most 512 bytes) | server: wrong version, server full, banned, kicked |
 | 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram |
 | 6 | INFO | u64 asker's time | anyone, no HELLO needed: the server list (`vimp servers`) and freeroam |
 | 13 | INFO_REPLY | u64 the INFO's time, u16 version, string server name, u8 players, u8 max, u8 has spawn, then if 1: f32 x, y, z, heading | server, answer to INFO |
@@ -142,6 +142,14 @@ an EVENT. No piece is queued while 128 reliable items wait to be acked, so later
 back. A sender works on 8 transfers at once (8 MB between them) and keeps at most 32 MB waiting per peer; one
 event is at most 4 MB. A piece that does not follow the one before drops its transfer. A peer that never said
 HELLO_LATENT (0.2.x) gets the event as an ordinary EVENT at once, as it did before.
+
+## Putting players out
+
+A player kicked or banned (`kick`, `ban`, DropPlayer, TempBanPlayer) is sent REFUSE and dropped; for 30 s its
+PINGs, and a HELLO of the same session, are answered with that REFUSE again, in case the first was lost. A banned
+client's HELLO is answered with REFUSE. A client refused sends no more HELLOs. The short reason fits what an
+older client reads (32 bytes); the whole one follows it. A chat line that starts with `/kick`, `/ban`, `/unban`
+or `/banlist` is a command, not chat: it needs ACE `command.<name>`.
 
 ## Rules
 

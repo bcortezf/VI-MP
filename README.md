@@ -113,6 +113,23 @@ from where you stand. Start the game; the badge in the corner turns green and th
 The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their firewall; every player sets
 `server=<host ip>:7788` in `vimp.ini`.
 
+## Kick and ban
+
+In the server's console: `kick <id> [reason]`, `ban <id|identifier> [minutes] [reason]` (no minutes, or 0: for
+good), `unban <identifier|#n>` and `banlist`. A player with ACE `command.kick`, `command.ban`... types the same
+in the chat with a slash. Give it in `server.cfg`:
+
+```
+add_ace group.admin command.kick allow
+add_ace group.admin command.ban allow
+add_principal identifier.license:<their license> group.admin
+```
+
+Bans are kept in `bans.json` beside `server.cfg` (without `--cfg`, until the server stops). `ban <id>` bans the
+player's install (`license:`) and network address (`ip:`, but never the server's own computer), so others behind
+the same address are kept out too. A player put out sees why on their screen; after a kick, they come back by
+starting the game again. A resource that registers `kick` or `ban` of its own takes the place of these.
+
 ## License
 
 Copyright (C) 2026 VI:MP contributors.
@@ -127,6 +144,7 @@ What it builds on (full notices in `THIRD_PARTY.md`):
 - ViceHook, MIT (Ethan Aldrich; `larp-support` branch by ACDevkit). Not included: build it yourself.
 - CfxLua (Lua 5.4 with FiveM's syntax, from citizenfx/lua) and GLM, MIT, in `third_party/cfxlua`.
 - Native names and ids: the GTA VI NativeDB of ScriptHook VI, CC BY 4.0, via ViceHook (`client/natives_fivem.inc`).
+- SixM, MIT: the ban list (`server/src/bans.rs`) is adapted from it.
 - Barlow, Barlow Condensed and Mr Dafoe typefaces, SIL Open Font License 1.1 (`assets/fonts`).
 - Ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
 
