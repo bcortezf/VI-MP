@@ -1930,6 +1930,58 @@ fn sessionmanager_lists_who_is_in() {
     assert_eq!(said(&mut rt), ["[sessionmanager] [2] Bo, 0 s"]);
 }
 
+/// The default admin resource: its commands need ACE, answer in the chat, and move players by an event.
+#[test]
+fn admin_commands_need_the_right_and_move_players() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::{Out, Runtime};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/example/resources/admin");
+    let mut rt = Runtime::new(Default::default());
+    rt.start(&Resource::load("admin", &dir).unwrap()).unwrap();
+    for line in ["players", "tp", "bring", "announce"] {
+        assert!(rt.command(&format!("add_ace group.admin command.{line} allow"), 0));
+    }
+    assert!(rt.command("add_principal identifier.license:aa group.admin", 0));
+    rt.player_joined(1, "Ana", "127.0.0.1:1", Some("aa"));
+    rt.player_joined(2, "Bo Peep", "127.0.0.1:2", Some("bb"));
+    rt.set_player_pos(1, Some([0.0, 0.0, 10.0]));
+    rt.set_player_pos(2, Some([30.0, 40.0, 10.0]));
+    rt.take_out();
+    // What a command said to whom, and whom it moved.
+    let run = |rt: &mut Runtime, line: &str, src: u16| {
+        assert!(rt.command(line, src), "{line}");
+        rt.tick();
+        let (mut said, mut moved) = (Vec::new(), Vec::new());
+        for o in rt.take_out() {
+            match o {
+                Out::Chat { target, line } => said.push((target, line)),
+                Out::ClientEvent { target, name, .. } if name == "admin:teleport" => moved.push(target),
+                _ => {}
+            }
+        }
+        said.sort_by_key(|s| s.0);
+        (said, moved)
+    };
+    let (said, _) = run(&mut rt, "/players", 1);
+    let lines: Vec<&str> = said.iter().map(|s| s.1.as_str()).collect();
+    assert_eq!(lines, ["admin: 2 player(s)", "admin: #1 Ana (you)", "admin: #2 Bo Peep, 50 m"]);
+    assert_eq!(run(&mut rt, "/tp bo", 1), (vec![(1, "admin: to Bo Peep".to_string())], vec![1]));
+    let (said, moved) = run(&mut rt, "/bring 2", 1);
+    assert_eq!((said.len(), moved), (2, vec![2]));
+    assert_eq!(run(&mut rt, "/announce hello all", 1), (vec![(-1, "ANNOUNCEMENT: hello all".to_string())], vec![]));
+    assert_eq!(run(&mut rt, "/tp nobody", 1), (vec![(1, "admin: no player nobody".to_string())], vec![]));
+    for line in ["/players", "/tp 1", "/bring 1", "/announce x"] {
+        let name = line.split_whitespace().next().unwrap().trim_start_matches('/');
+        let denied = format!("Access denied for command {name}.");
+        assert_eq!(run(&mut rt, line, 2), (vec![(2, denied)], vec![]), "{line}");
+    }
+    // The server window sees licenses.
+    assert!(rt.command("players", 0));
+    rt.tick();
+    let printed: Vec<Out> = rt.take_out();
+    assert!(printed.contains(&Out::Print("[admin] #2 Bo Peep, license:bb".into())), "{printed:?}");
+}
+
 /// A chat line "/name ..." of a command a resource registered goes to the scripts, not to the other
 /// players; any other line stays a chat line.
 #[test]
