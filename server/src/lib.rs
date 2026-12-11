@@ -11,6 +11,7 @@ pub mod http;
 pub mod ident;
 pub mod luaval;
 pub mod manager;
+pub mod master;
 pub mod resources;
 pub mod script;
 

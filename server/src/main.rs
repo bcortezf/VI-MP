@@ -35,6 +35,8 @@ fn usage() -> ! {
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
          sv_password, endpoint_add_udp, and VI:MP's vimp_spawn and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
+         Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
+         (sv_masterUrl changes where to).
          Console: start/stop/restart/ensure <resource>, refresh (set vimp_autoreload 1 in the cfg to
          restart a resource when its files change), say <text>, the ACE commands and RegisterCommand's."
     );
@@ -45,6 +47,8 @@ struct Opts {
     cfg_path: Option<String>,
     cfg: Option<ServerCfg>,
     resources: Option<String>,
+    /// The masterlist's URL, when sv_master 1 publishes the server.
+    master: Option<String>,
 }
 
 fn parse_spawn(s: &str) -> Option<[f32; 4]> {
@@ -56,7 +60,7 @@ fn parse_spawn(s: &str) -> Option<[f32; 4]> {
 }
 
 fn config() -> (String, Config, Opts) {
-    let mut o = Opts { cfg_path: None, cfg: None, resources: None };
+    let mut o = Opts { cfg_path: None, cfg: None, resources: None, master: None };
     let mut bind: Option<String> = None;
     let mut c = Config::default();
     let (mut name, mut max, mut spawn, mut password) = (None, None, None, None);
@@ -116,6 +120,20 @@ fn config() -> (String, Config, Opts) {
                 if bind.is_none() {
                     // FXServer's endpoint_add_udp "0.0.0.0:30120": the UDP one is ours; TCP is the same port.
                     bind = cfg.endpoints.first().cloned();
+                }
+                // Off unless the owner asks: a private server must not show up in the Public tab by accident.
+                match cfg.var("sv_master").map(str::trim) {
+                    Some("1") | Some("true") => {
+                        let url = cfg.var("sv_masterUrl").map(str::trim).filter(|u| !u.is_empty());
+                        match url {
+                            Some(u) if !vimp_server::master::valid_url(u) => {
+                                log(&format!("server.cfg: sv_masterUrl {u} is not an http(s) URL: not publishing"))
+                            }
+                            u => o.master = Some(u.unwrap_or(vimp_server::master::DEFAULT_URL).to_string()),
+                        }
+                    }
+                    None | Some("") | Some("0") | Some("false") => {}
+                    Some(v) => log(&format!("server.cfg: sv_master {v} is not 0 or 1: not publishing")),
                 }
                 if o.resources.is_none() {
                     o.resources = cfg.var("vimp_resources").filter(|r| !r.trim().is_empty()).map(str::to_string);
@@ -300,6 +318,8 @@ fn main() {
     let start = Instant::now();
     let ms = || start.elapsed().as_millis() as u64;
     let cfg_max = cfg.max;
+    let server_name = cfg.name.clone();
+    let port = bind.parse::<std::net::SocketAddr>().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let tick_hz = cfg.tick_hz;
     let mut core = Core::new(cfg);
     let max = cfg_max;
@@ -310,6 +330,19 @@ fn main() {
         Ok(h) => Some(h),
         Err(e) => {
             log(&format!("http: cannot listen on tcp {bind}: {e} (no info.json)"));
+            None
+        }
+    };
+    let mut master = match &opts.master {
+        Some(url) => {
+            if bind.starts_with("127.") || bind.starts_with("localhost") {
+                log(&format!("masterlist: sv_master 1, but the server listens on {bind} only: players elsewhere cannot join (bind 0.0.0.0)"));
+            }
+            log(&format!("masterlist: publishing to {url} every {} s", vimp_server::master::INTERVAL.as_secs()));
+            Some(vimp_server::master::Master::new(url, Instant::now()))
+        }
+        None => {
+            log("masterlist: off (set sv_master 1 in server.cfg to be listed)");
             None
         }
     };
@@ -367,6 +400,18 @@ fn main() {
             handle_out(s, &mut core);
         }
         let now = Instant::now();
+        if let Some(m) = master.as_mut() {
+            let line = m.poll(now, || vimp_server::master::Heartbeat {
+                name: server_name.clone(),
+                port,
+                players: core.player_ids().len(),
+                max_players: max,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            });
+            if let Some(l) = line {
+                log(&l);
+            }
+        }
         if let Some(s) = rt.as_mut() {
             let lines = s.mgr.poll(&mut s.rt, &mut core, now);
             for l in &lines {
