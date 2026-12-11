@@ -1452,3 +1452,37 @@ fn bans_keep_players_out_until_they_end_and_kicks_say_why() {
     assert_eq!(w.core.take_script_in(), vec![ScriptIn::Command { from, line: "/kick 1 bye".into() }]);
     assert!(w.cl[cy].blobs.is_empty(), "not a chat line");
 }
+
+/// A client that sends events too fast has them thrown away, and one far past the limit is put out
+/// with FiveM's message; the others are not touched.
+#[test]
+fn a_flood_of_events_is_thrown_away_and_then_the_client_is_put_out() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::PERFECT, 7);
+    let a = w.add("Ana");
+    let b = w.add("Bo");
+    w.run(1_000, |_| {});
+    w.core.take_script_in();
+    let events = |ins: Vec<ScriptIn>| ins.into_iter().filter(|i| matches!(i, ScriptIn::Event { .. })).count();
+    for _ in 0..300 {
+        w.cl[a].send_blob(blob::KIND_EVENT, &blob::event("spam", &[0x90]));
+    }
+    w.cl[b].send_blob(blob::KIND_EVENT, &blob::event("fine", &[0x90]));
+    w.run(400, |_| {});
+    let got = events(w.core.take_script_in());
+    assert!((200..=230).contains(&got), "a burst of 200 and what it filled meanwhile, and Bo's: {got}");
+    assert!(w.cl[a].refused.is_none());
+    for _ in 0..600 {
+        w.cl[a].send_blob(blob::KIND_EVENT, &blob::event("spam", &[0x90]));
+    }
+    w.run(3_000, |_| {});
+    assert_eq!(w.cl[a].refused.as_deref(), Some("Reliable network event overflow."));
+    assert!(w.cl[b].refused.is_none());
+    assert_eq!(w.core.player_names().len(), 1);
+
+    // One event too big for the byte limit puts its sender out by itself.
+    w.cl[b].send_blob(blob::KIND_EVENT, &blob::event("huge", &vec![0x90; 400 * 1024]));
+    w.run(20_000, |_| {});
+    assert_eq!(w.cl[b].refused.as_deref(), Some("Reliable network event size overflow: huge"));
+}

@@ -34,11 +34,13 @@ changed.
 | Project | Licence | In our files |
 |---|---|---|
 | SixM, https://github.com/DerpyLeader/SixM, commit da49ccc. Copyright (c) 2026 SixM contributors | MIT (`third_party/licenses/SixM-LICENSE.txt`) | `server/src/bans.rs`, adapted from `crates/sixm-server/src/bans.rs` |
+| FiveM, https://github.com/citizenfx/fivem, commit 3853323. Copyright (c) the CitizenFX contributors | GNU Library GPL v2, taken as its section 3 allows under the GNU GPL, version 3 or later | `server/src/ratelimit.rs`, ported from `KeyedRateLimiter.h` and the event limits of `citizen-server-impl` |
 
 ## Reference only, no code taken
 
-FiveM / OneSync (citizenfx/fivem), alt:V, gta6-coop (MIT), and RAGEngineer's GTAVI-Native-Database (MIT) and
-GTAVI-Classes were read to learn how things are done. No code from them is in this repository.
+alt:V, gta6-coop (MIT), and RAGEngineer's GTAVI-Native-Database (MIT) and GTAVI-Classes were read to learn how
+things are done. No code from them is in this repository. Besides what the table above lists, FiveM / OneSync was
+read the same way.
 
 ## The game
 

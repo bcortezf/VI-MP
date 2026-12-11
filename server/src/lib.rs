@@ -14,6 +14,7 @@ pub mod ident;
 pub mod luaval;
 pub mod manager;
 pub mod master;
+pub mod ratelimit;
 pub mod resources;
 pub mod script;
 
@@ -279,6 +280,8 @@ pub struct Core {
     /// The unix time (seconds) when the server's clock was 0: bans end at a date.
     unix_at_zero: u64,
     bans: bans::Bans,
+    /// How many events each client may send.
+    pub limits: ratelimit::EventLimits,
     kicked: HashMap<SocketAddr, Kicked>,
 }
 
@@ -298,6 +301,7 @@ impl Core {
             now: 0,
             unix_at_zero: 0,
             bans: bans::Bans::default(),
+            limits: ratelimit::EventLimits::default(),
             kicked: HashMap::new(),
         }
     }
@@ -839,6 +843,10 @@ impl Core {
     }
 
     fn on_item(&mut self, id: u16, it: Item) {
+        // Put out by an earlier item of the same datagram.
+        if !self.players.contains_key(&id) {
+            return;
+        }
         match it {
             Item::Node { net, node, version, data } => {
                 let Some(e) = self.entities.get_mut(&net) else { return };
@@ -887,7 +895,8 @@ impl Core {
                     }
                     blob::KIND_EVENT => {
                         if let Some((name, args)) = blob::read_event(&body) {
-                            self.script_in.push(ScriptIn::Event { from: id, name, args });
+                            let verdict = self.limits.event(id, &name, args.len(), self.now);
+                            self.net_event(id, name, args, verdict);
                         }
                     }
                     blob::KIND_HELLO_LATENT if !p.latent => {
@@ -896,7 +905,8 @@ impl Core {
                     }
                     blob::KIND_LATENT => {
                         if let Some((name, args)) = p.latent_in.push(&body).and_then(|b| blob::read_event(&b)) {
-                            self.script_in.push(ScriptIn::Event { from: id, name, args });
+                            let verdict = self.limits.latent_event(id, self.now);
+                            self.net_event(id, name, args, verdict);
                         }
                     }
                     blob::KIND_HELLO_CHAT if !p.chat => {
@@ -928,6 +938,17 @@ impl Core {
                 }
             }
             Item::Entity { .. } => {}
+        }
+    }
+
+    /// An event a client sent, as its rate limiters judged it.
+    fn net_event(&mut self, from: u16, name: String, args: Vec<u8>, verdict: ratelimit::Verdict) {
+        match verdict {
+            ratelimit::Verdict::Take => self.script_in.push(ScriptIn::Event { from, name, args }),
+            ratelimit::Verdict::Ignore => {}
+            ratelimit::Verdict::Drop(why) => {
+                self.put_out(from, "kicked from the server", &why, &why);
+            }
         }
     }
 
@@ -996,6 +1017,7 @@ impl Core {
     pub fn drop_player(&mut self, id: u16, why: &str) {
         let Some(p) = self.players.remove(&id) else { return };
         self.by_addr.remove(&p.addr);
+        self.limits.forget(id);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
         if why != RECONNECTED {
             self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));

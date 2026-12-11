@@ -113,6 +113,17 @@ from where you stand. Start the game; the badge in the corner turns green and th
 The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their firewall; every player sets
 `server=<host ip>:7788` in `vimp.ini`.
 
+## Event limits
+
+A client's events (TriggerServerEvent) are limited as in FiveM: `netEvent` (50 a second, 200 at once: past it an
+event is thrown away), `netEventFlood` (75, 300: past it the player is put out) and `netEventSize` (128 KB a second,
+384 KB at once: past it the player is put out). Change them in `server.cfg`:
+
+```
+set rateLimiter_netEvent_rate 100
+set rateLimiter_netEvent_burst 400
+```
+
 ## Kick and ban
 
 In the server's console: `kick <id> [reason]`, `ban <id|identifier> [minutes] [reason]` (no minutes, or 0: for
@@ -146,6 +157,7 @@ What it builds on (full notices in `THIRD_PARTY.md`):
 - Native names and ids: the GTA VI NativeDB of ScriptHook VI, CC BY 4.0, via ViceHook (`client/natives_fivem.inc`).
 - SixM, MIT: the ban list (`server/src/bans.rs`) is adapted from it.
 - Barlow, Barlow Condensed and Mr Dafoe typefaces, SIL Open Font License 1.1 (`assets/fonts`).
-- Ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
+- FiveM (LGPL v2, taken as GPL): the limits on events from clients (`server/src/ratelimit.rs`) are ported from it.
+- Other ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
 
 No game files are included. Grand Theft Auto and Rockstar Games are trademarks of Take-Two Interactive.

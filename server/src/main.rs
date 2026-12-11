@@ -208,6 +208,10 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
         bytes as f64 / 1024.0
     ));
     core.set_client_resources(client);
+    // rateLimiter_<name>_rate and _burst of server.cfg (FiveM's convars).
+    for (name, value) in &loaded.convars {
+        core.limits.set_convar(name, &value.0);
+    }
     let rt = Runtime::new(loaded.convars.clone());
     let mut started = Vec::new();
     let mut s = Scripts { rt, mgr: Manager::new(root.clone(), Vec::new()) };
@@ -241,6 +245,9 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
                 Out::LatentClientEvent { target, name, args, rate } => core.trigger_client_latent(target, &name, &args, rate),
                 Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
                 Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
+                Out::RateLimit { name, value } => {
+                    core.limits.set_convar(&name, &value);
+                }
                 Out::Drop { id, reason } => {
                     let shown = if reason.trim().is_empty() { "Kicked by the server." } else { reason.trim() };
                     core.put_out(id, "kicked from the server", shown, &format!("dropped: {reason}"));

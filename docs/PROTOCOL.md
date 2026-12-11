@@ -143,6 +143,15 @@ back. A sender works on 8 transfers at once (8 MB between them) and keeps at mos
 event is at most 4 MB. A piece that does not follow the one before drops its transfer. A peer that never said
 HELLO_LATENT (0.2.x) gets the event as an ordinary EVENT at once, as it did before.
 
+## Limits on a client's events
+
+As FiveM's server (`server/src/ratelimit.rs`): each EVENT takes one token of `netEvent` (50 a second, burst 200);
+past it the event is ignored and takes one of `netEventFlood` (75, 300), past which the client is put out with
+"Reliable network event overflow.". Then its name and arguments take that many bytes of `netEventSize`
+(128 KB a second, burst 384 KB): past it, "Reliable network event size overflow: <name>". A latent event counts
+only once it is whole, against `netEvent` and `netEventFlood` ("Unreliable network event overflow.", FiveM's
+words). Convars `rateLimiter_<name>_rate` and `_burst` set them.
+
 ## Putting players out
 
 A player kicked or banned (`kick`, `ban`, DropPlayer, TempBanPlayer) is sent REFUSE and dropped; for 30 s its

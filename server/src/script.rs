@@ -38,6 +38,8 @@ pub enum Out {
     Drop { id: u16, reason: String },
     /// kick, ban, unban or banlist (`admin`), by the console (src 0), a player or a resource.
     Admin { words: Vec<String>, by: String, src: u16, allowed: bool },
+    /// SetConvar of a `rateLimiter_...` one.
+    RateLimit { name: String, value: String },
     /// TempBanPlayer.
     TempBan { id: u16, reason: String, by: String },
     /// MumbleSetPlayerMuted: the player's voice reaches no one (or does again).
@@ -383,6 +385,9 @@ impl Runtime {
                 {
                     let mut h = h.lock().unwrap();
                     h.convars.insert(name.clone(), (value.clone(), rep));
+                    if name.starts_with("rateLimiter_") {
+                        h.out.push(Out::RateLimit { name: name.clone(), value: value.clone() });
+                    }
                     if rep {
                         h.out.push(Out::Convar { name: name.clone(), value });
                     }

@@ -140,7 +140,8 @@ it is a lot of work and most resources today are Lua.
 **Exists.** `AddEventHandler`, `RemoveEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerClientEvent` (to
 one, or to all with -1), `TriggerServerEvent`, network event protection, `source`, `GetInvokingResource`,
 `CancelEvent`, `WasEventCanceled`, latent events (`TriggerLatentClientEvent`, `TriggerLatentServerEvent`: in
-pieces at a rate, `docs/PROTOCOL.md`), and the events `playerJoining`, `playerDropped`, `onResourceStart` and
+pieces at a rate, `docs/PROTOCOL.md`), the limits on events from clients (`netEvent`, `netEventFlood`,
+`netEventSize`, with their convars), and the events `playerJoining`, `playerDropped`, `onResourceStart` and
 `onServerResourceStart`.
 
 **Possible and clear.**
@@ -149,7 +150,6 @@ pieces at a rate, `docs/PROTOCOL.md`), and the events `playerJoining`, `playerDr
 |---|---|
 | `playerConnecting(name, setKickReason, deferrals)` | With `deferrals.defer/update/done/presentCard/handover`. This is where servers do whitelists and bans. It needs a connection step before entering the game. `presentCard` (adaptive cards) depends on the launcher UI |
 | `onResourceStarting`, `onResourceListRefresh` | `onResourceStop`, `onServerResourceStop`, `onClientResourceStart` and `onClientResourceStop` run |
-| Size and rate limits for network events | Server protection |
 | `playerEnteredScope`, `playerLeftScope` | The server already filters by distance (300 m): it only has to emit the event |
 | `rconCommand`, `__cfx_internal:commandFallback` | The second is what the `chat` resource uses for unknown commands |
 
