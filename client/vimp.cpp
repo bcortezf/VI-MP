@@ -4959,11 +4959,14 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         scriptRegister(module, scriptMain);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_keepAlive = false;
-        scriptUnregister(module);
+        // The BYE goes first, from fixed bytes: at process exit the other threads are gone, perhaps holding the lock
+        // scriptUnregister takes, or the heap's, and then nothing after that point runs.
         if (g_sock != INVALID_SOCKET) {
-            sendMsg(Writer(BYE));
-            closesocket(g_sock);
+            static const char bye[] = {'V', 'M', static_cast<char>(BYE)};  // Writer(BYE), without allocating
+            sendto(g_sock, bye, sizeof bye, 0, reinterpret_cast<const sockaddr*>(&g_server), g_serverLen);
         }
+        scriptUnregister(module);
+        if (g_sock != INVALID_SOCKET) closesocket(g_sock);
         if (!reserved) pads::restore();  // unloaded while the game goes on: its imports point back at XInput
         if (g_log) fclose(g_log);
     }
