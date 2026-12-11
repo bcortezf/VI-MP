@@ -232,8 +232,9 @@ only once the resources have let the player in, so that they can keep a queue.
 A player kicked or banned (`kick`, `ban`, DropPlayer, TempBanPlayer) is sent REFUSE and dropped; for 30 s its
 PINGs, and a HELLO of the same session, are answered with that REFUSE again, in case the first was lost. A banned
 client's HELLO is answered with REFUSE. A client refused sends no more HELLOs. The short reason fits what an
-older client reads (32 bytes); the whole one follows it. A chat line that starts with `/kick`, `/ban`, `/unban`
-or `/banlist` is a command, not chat: it needs ACE `command.<name>`.
+older client reads (32 bytes); the whole one follows it. A chat line that starts with `/kick`, `/ban`, `/unban`,
+`/banlist` or the name of a command a server script registered (`RegisterCommand`) is a command, not chat: it is
+not shown to anyone, and needs ACE `command.<name>` unless the command is not restricted.
 
 ## Rules
 

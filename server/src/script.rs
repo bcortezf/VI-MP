@@ -39,6 +39,8 @@ pub enum Out {
     Drop { id: u16, reason: String },
     /// kick, ban, unban or banlist (`admin`), by the console (src 0), a player or a resource.
     Admin { words: Vec<String>, by: String, src: u16, allowed: bool },
+    /// A line for the chat of a player, or of every player with -1.
+    Chat { target: i32, line: String },
     /// What playerConnecting's handlers say of connecting player `id`.
     Connect { id: u16, verdict: Connect },
     /// SetConvar of a `rateLimiter_...` one.
@@ -738,7 +740,11 @@ impl Runtime {
                 return true;
             }
             if !allowed {
-                h.out.push(Out::Print(format!("Access denied for command {cmd}.")));
+                let denied = format!("Access denied for command {cmd}.");
+                if src != 0 && as_principal.is_none() {
+                    h.out.push(Out::Chat { target: src.into(), line: denied.clone() });
+                }
+                h.out.push(Out::Print(denied));
                 return true;
             }
             if builtin {
@@ -869,6 +875,11 @@ impl Runtime {
 
     pub fn resource_names(&self) -> Vec<String> {
         self.vms.lock().unwrap().iter().map(|v| v.name.clone()).collect()
+    }
+
+    /// The commands the server scripts have registered (lower case).
+    pub fn command_names(&self) -> Vec<String> {
+        self.host.lock().unwrap().commands.keys().cloned().collect()
     }
 }
 

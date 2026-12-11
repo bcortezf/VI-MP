@@ -259,6 +259,10 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
                 Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
                 Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
                 Out::Connect { id, verdict } => core.connecting(id, verdict),
+                Out::Chat { target, line } => match u16::try_from(target) {
+                    Ok(id) => core.tell(id, &line),
+                    Err(_) => core.say(&line),
+                },
                 Out::RateLimit { name, value } => {
                     core.limits.set_convar(&name, &value);
                 }
@@ -521,6 +525,7 @@ fn main() {
                 }
                 s.rt.tick();
                 handle_out(s, &mut core);
+                core.set_script_commands(s.rt.command_names());
             }
             core.step(ms());
             next_tick += period;

@@ -313,6 +313,9 @@ pub struct Core {
     pub combat: combat::CombatStats,
     /// Scripts run: a hit goes to them first (ScriptIn::WeaponDamage) and is delivered by the caller.
     pub script_damage: bool,
+    /// The commands the server scripts registered (lower case): a chat line "/name ..." of one of
+    /// these is run, not shown.
+    script_commands: HashSet<String>,
     /// The combat counters last logged.
     combat_logged: (combat::CombatStats, pvp::PvpStats),
     combat_log_at: u64,
@@ -344,6 +347,7 @@ impl Core {
             pvp: pvp::Pvp::new(cfg_pvp),
             combat: combat::CombatStats::default(),
             script_damage: false,
+            script_commands: HashSet::new(),
             combat_logged: Default::default(),
             combat_log_at: 0,
         }
@@ -1170,9 +1174,10 @@ impl Core {
             }
             return;
         }
-        // "/kick 3", "/ban ..": a command of the server's, not a line for the others.
+        // "/kick 3", "/ban ..", "/players": a command of the server's or of a resource, not a line
+        // for the others.
         let word = line.strip_prefix('/').and_then(|l| l.split_whitespace().next()).map(str::to_ascii_lowercase);
-        if word.is_some_and(|w| admin::COMMANDS.contains(&w.as_str())) {
+        if word.is_some_and(|w| admin::COMMANDS.contains(&w.as_str()) || self.script_commands.contains(&w)) {
             self.script_in.push(ScriptIn::Command { from: id, line });
             return;
         }
@@ -1181,6 +1186,12 @@ impl Core {
         for i in to {
             self.blob_to(i, blob::KIND_CHAT, &body);
         }
+    }
+
+    /// The commands the server scripts have registered now.
+    pub fn set_script_commands(&mut self, names: impl IntoIterator<Item = String>) {
+        self.script_commands.clear();
+        self.script_commands.extend(names);
     }
 
     /// A line from the server itself (joins, leaves, the console) to every player that shows chat.

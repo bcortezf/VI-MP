@@ -1876,3 +1876,31 @@ mod pvp {
         assert_eq!(w.core.combat.shots_dropped, 2);
     }
 }
+
+/// A chat line "/name ..." of a command a resource registered goes to the scripts, not to the other
+/// players; any other line stays a chat line.
+#[test]
+fn a_resource_command_typed_in_the_chat_is_not_shown_to_the_others() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::PERFECT, 23);
+    let a = w.add("Ana");
+    let b = w.add("Bo");
+    for i in [a, b] {
+        w.cl[i].send_blob(blob::KIND_HELLO_CHAT, &[]);
+    }
+    w.core.set_script_commands(["players".to_string()]);
+    w.run(2_000, |_| {});
+    w.core.take_script_in();
+    w.cl[b].blobs.clear();
+    w.cl[a].send_blob(blob::KIND_CHAT, b"/Players now");
+    w.run(2_000, |_| {});
+    let from = w.id(a);
+    assert_eq!(w.core.take_script_in(), vec![ScriptIn::Command { from, line: "/Players now".into() }]);
+    assert!(w.cl[b].blobs.is_empty(), "not a chat line");
+
+    w.cl[a].send_blob(blob::KIND_CHAT, b"/nothing");
+    w.run(2_000, |_| {});
+    assert!(w.core.take_script_in().is_empty());
+    assert!(w.cl[b].blobs.iter().any(|(kind, _)| *kind == blob::KIND_CHAT), "an unknown word is a chat line, as before");
+}
