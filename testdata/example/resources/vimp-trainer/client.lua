@@ -328,6 +328,13 @@ end
 actions.place = function(i)
 	local p = Config.Places[tonumber(i) or 0]
 	if not p then return false, 'No such place' end
+	if p.indoors and myVehicle() ~= 0 then
+		-- A car does not fit through the door: out of it first, then there on foot.
+		local ped = me()
+		ClearPedTasksImmediately(ped, false, false)
+		SetEntityCoords(ped, vector3(p.x, p.y, p.z), false, false, false, false, -1.0)
+		return true, p.name .. ' (on foot)'
+	end
 	placeAt(p.x, p.y, p.z)
 	return true, p.name
 end

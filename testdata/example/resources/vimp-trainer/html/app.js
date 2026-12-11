@@ -211,8 +211,12 @@ function activate() {
   else if (r.type === 'input') { editing = true; render(); }
 }
 
-function back() {
-  if (stack.length > 1) { stack.pop(); render(); } else close();
+// Keys that close the menu do it when let go: closing on the press gives the game back the keyboard with the key
+// still down, and the game takes the release (Esc opened its pause menu).
+let closeOnUp = null;
+
+function back(key) {
+  if (stack.length > 1) { stack.pop(); render(); } else closeOnUp = key || 'Backspace';
 }
 
 function close() {
@@ -232,20 +236,28 @@ window.addEventListener('keydown', (e) => {
       const d = e.key === 'ArrowLeft' ? -1 : 1;
       if (r && r.type === 'choice') { r.change(d); render(); }
       else if (r && r.type === 'toggle' && r.get() !== d > 0) r.set(d > 0);
-      else if (d < 0) back();
+      else if (d < 0) back(e.key);
       else if (r && r.type === 'link') activate();
       break;
     }
     case 'Enter':
     case ' ': activate(); break;
-    case 'Backspace': back(); break;
-    case 'Escape': close(); break;
+    case 'Backspace': back(e.key); break;
+    case 'Escape': closeOnUp = e.key; break;
     case 'Delete': if (r && r.forget) r.forget(); break;
     default:
-      if (S && e.key === (S.key || 'F1')) close();
+      if (S && e.key === (S.key || 'F1')) closeOnUp = e.key;
       else return;
   }
   e.preventDefault();
+});
+
+window.addEventListener('keyup', (e) => {
+  if (closeOnUp && e.key === closeOnUp) {
+    closeOnUp = null;
+    e.preventDefault();
+    if (!$('menu').hidden) close();
+  }
 });
 
 window.addEventListener('message', (e) => {

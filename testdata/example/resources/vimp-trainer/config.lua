@@ -23,7 +23,8 @@ Config.Vehicles = {
 -- Places for everyone. Each player can save their own in the menu as well (kept on their PC).
 Config.Places = {
 	{ name = 'Default spawn', x = -2283.9, y = -5936.5, z = 2.9 },
-	{ name = "Jason's house", x = -2349.9, y = -5530.5, z = 7.0 },
+	-- indoors: the player arrives on foot; a vehicle stays where it was.
+	{ name = "Jason's house", x = -2349.9, y = -5530.5, z = 7.0, indoors = true },
 }
 
 -- Weather types, by the game's own names.
