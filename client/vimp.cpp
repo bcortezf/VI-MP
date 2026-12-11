@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -1619,6 +1620,66 @@ const char* spotTaken(uint16_t id, const float at[3]) {
     return nullptr;
 }
 
+// ViceHook's spawnVehicle and spawnPed give up after 300 frames (10 s at 30 fps) and the model may still be streaming
+// in then (ronda 2, 2026-12-10: larp refused tens of millions of streaming requests a minute with --stream-budget 1536,
+// and /car failed while a car whose model was already in made in 140 ms). So the model is asked for first
+// (REQUEST_MODEL) and the create waits until HAS_MODEL_LOADED, up to 60 s, a log line a second. On the worker's fiber.
+bool guardedHasModel(uint64_t model, bool& out) {
+    __try {
+        out = vh::invoke<BOOL>(0x622A2E49ED7C4747ull, model) != 0;  // HAS_MODEL_LOADED
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedRequestModel(uint64_t model) {
+    __try {
+        vh::invoke<void>(0x9DB903CF05D701C5ull, model, FALSE);  // REQUEST_MODEL
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool g_modelNativesBroken = false;
+constexpr uint64_t kModelWaitMs = 60000;
+
+// True when the model is in (or the natives failed: then spawnVehicle's own wait is all there is).
+bool waitModel(uint64_t model, const char* what) {
+    if (g_modelNativesBroken) return true;
+    bool in = false;
+    if (!guardedHasModel(model, in)) {
+        g_modelNativesBroken = true;
+        logf("%s: HAS_MODEL_LOADED failed; creating without waiting for the model from now on", what);
+        return true;
+    }
+    if (in) return true;
+    uint64_t t0 = nowMs(), said = t0;
+    if (!guardedRequestModel(model)) {
+        g_modelNativesBroken = true;
+        logf("%s: REQUEST_MODEL failed; creating without waiting for the model from now on", what);
+        return true;
+    }
+    logf("%s: model 0x%016llX not loaded yet: asked for it", what, (unsigned long long)model);
+    while (true) {
+        WAIT(0);
+        uint64_t now = nowMs();
+        if (!guardedHasModel(model, in)) {
+            g_modelNativesBroken = true;
+            return true;
+        }
+        if (in) {
+            logf("%s: model 0x%016llX loaded after %llu ms", what, (unsigned long long)model, (unsigned long long)(now - t0));
+            return true;
+        }
+        if (now - t0 >= kModelWaitMs) {
+            logf("%s: model 0x%016llX still not loaded after %llu s: given up", what, (unsigned long long)model,
+                 (unsigned long long)((now - t0) / 1000));
+            return false;
+        }
+        if (now - said >= 1000) {
+            said = now;
+            guardedRequestModel(model);
+            logf("%s: model 0x%016llX loading, %llu s", what, (unsigned long long)model, (unsigned long long)((now - t0) / 1000));
+        }
+    }
+}
+
 // Remote copies are made on spawnWorker's script fiber: spawnVehicle and spawnPed wait frames (up to 300), and our
 // pass (poses, the interface, notices) must go on meanwhile. One at a time. trySpawn* asks (state "creating"), the
 // worker makes it, and the next trySpawn* for that remote takes the result. A remote that left (or came back as a
@@ -1663,8 +1724,12 @@ void spawnJobStep() {
     if (g_job.state != 1) return;
     g_job.state = 2;
     Entity e{};
-    g_job.ok = g_job.vehicle ? spawnVehicle(g_job.model, g_job.pos, g_job.heading, &e)
-                             : spawnPed(g_job.model, g_job.pos, g_job.heading, &e);
+    char what[48];
+    snprintf(what, sizeof what, "%s %u", g_job.vehicle ? "vehicle" : "player", g_job.id);
+    if (!waitModel(g_job.model, what)) g_job.ok = FALSE;
+    else
+        g_job.ok = g_job.vehicle ? spawnVehicle(g_job.model, g_job.pos, g_job.heading, &e)
+                                 : spawnPed(g_job.model, g_job.pos, g_job.heading, &e);
     g_job.out = e;
     g_job.done = nowMs();
     g_job.state = 3;
@@ -2746,12 +2811,18 @@ const uint64_t kCarModels[] = {0xAB8A9425D879B1C4ull, 0xC90B5928E300DA7Full, 0x6
 uint64_t g_carAsk = 0;
 
 // "/car", "/car 2", "/car 0x..." and the same without the slash (a keyboard whose / the chat missed).
-bool carCommand(const std::string& line) {
+// Also "CAR 2" and "car2" (ronda 2: both were typed and taken as chat).
+uint64_t g_carAuto = 1;  // the model to make: 1 for "car" with nothing after it (one already loaded, if any)
+
+bool carCommand(const std::string& raw) {
+    std::string line = raw;
+    for (char& c : line) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     size_t at = line.rfind("/car", 0) == 0 ? 4 : line.rfind("car", 0) == 0 ? 3 : 0;
-    if (!g_cfg.carCommand || !at || (line.size() > at && line[at] != ' ')) return false;
-    std::string arg = line.size() > at + 1 ? line.substr(at + 1) : "";
+    if (!g_cfg.carCommand || !at) return false;
+    if (line.size() > at && line[at] != ' ' && !std::isdigit(static_cast<unsigned char>(line[at]))) return false;
+    std::string arg = line.size() > at ? line.substr(at) : "";
     while (!arg.empty() && arg[0] == ' ') arg.erase(0, 1);
-    uint64_t model = kCarModels[0];
+    uint64_t model = g_carAuto;
     if (arg.rfind("0x", 0) == 0 || arg.rfind("0X", 0) == 0) model = std::strtoull(arg.c_str(), nullptr, 16);
     else if (!arg.empty()) {
         int n = std::atoi(arg.c_str());
@@ -2761,13 +2832,34 @@ bool carCommand(const std::string& line) {
     return true;
 }
 
+// "car" with nothing after it: the first of /car's models and car_fallback that is already loaded in this game, else
+// the first one (it is then asked for and waited for).
+uint64_t pickCarModel() {
+    std::vector<uint64_t> list(std::begin(kCarModels), std::end(kCarModels));
+    if (g_cfg.carFallback && std::find(list.begin(), list.end(), g_cfg.carFallback) == list.end()) list.push_back(g_cfg.carFallback);
+    std::string tried;
+    for (uint64_t m : list) {
+        bool in = false;
+        if (!guardedHasModel(m, in)) break;
+        char b[24];
+        snprintf(b, sizeof b, " %llX:%d", (unsigned long long)m, in ? 1 : 0);
+        tried += b;
+        if (in) {
+            logf("car command: 0x%016llX chosen: already loaded (loaded:%s)", (unsigned long long)m, tried.c_str());
+            return m;
+        }
+    }
+    logf("car command: 0x%016llX chosen: none of /car's models is loaded yet (loaded:%s)", (unsigned long long)list[0], tried.c_str());
+    return list[0];
+}
+
 // spawnVehicle waits frames (2.8 and 5.5 s in game, 2026-12-10): it runs on a script fiber of its own
 // so our pass (poses, the interface) goes on meanwhile (spawnWorker). tick() only says which ped asked.
 Ped g_carMe;
 
 void carStep(Ped me) {
     if (!g_carAsk) return;
-    uint64_t model = g_carAsk;
+    uint64_t model = g_carAsk == g_carAuto ? pickCarModel() : g_carAsk;
     g_carAsk = 0;
     if (!vh::invoke<BOOL>(0xD21824F5CAB09D98ull, model)) {  // IS_MODEL_A_VEHICLE
         ui::notice("/car", "that is no vehicle model", kit::kDanger);
@@ -2782,6 +2874,14 @@ void carStep(Ped me) {
     Vector3 pos = vec(at.x - std::sin(h) * 4.0f, at.y + std::cos(h) * 4.0f, at.z);
     Vehicle v;
     uint64_t t0 = nowMs();
+    if (!waitModel(model, "car command")) {
+        ui::notice("/car", "its model did not load in 60 s", kit::kDanger);
+        return;
+    }
+    // Where we stand now (we may have walked while it loaded).
+    at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    h = ENTITY::GET_ENTITY_HEADING(me);
+    pos = vec(at.x - std::sin(h) * 4.0f, at.y + std::cos(h) * 4.0f, at.z);
     BOOL ok = spawnVehicle(model, pos, h, &v);
     if (!ok || !v.valid()) {
         logf("car command: spawnVehicle 0x%016llX refused", (unsigned long long)model);
