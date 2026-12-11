@@ -5,7 +5,7 @@ local prompt
 
 local function make()
     prompt = PromptRegisterBegin()
-    local slot = PromptSetControlAction(prompt, `INPUT_CONTEXT`)  -- the control's slot (0-3), 4: refused
+    local slot = PromptSetControlAction(prompt, GetHashKey(GetConvar('prompt_control', 'INPUT_ENTER')))  -- slot 0-3, 4: refused
     local label = tonumber(GetConvar('prompt_label', '0')) or 0
     if label ~= 0 then
         PromptSetText(prompt, label)
