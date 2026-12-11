@@ -94,10 +94,23 @@ source at a pinned commit in the release workflow) hooks game functions, and `vi
 game (`GetAsyncKeyState`, `client/phone.h`) so the game does not see the keys that would open its phone
 (`phone_key` in `vimp.ini`).
 
-Server resources can send Lua scripts and HTML pages to the players' games, as in FiveM. Client scripts run in a
-Lua sandbox: no `io`, no `package`, no binary chunks, and `os` reduced to the clock (`client/scripts.cpp`). Pages run
-in WebView2 (`cli/src/nui.rs`). Only join servers you trust, as with any game that runs server-provided scripts.
-Server-side resources are code the server's owner chose to run, with the server's rights.
+Server resources can send Lua scripts and HTML pages to the players' games, as in FiveM. What the client accepts
+(`client/script_sandbox.cpp`, `client/script_guard.h`, `docs/FIVEM-COMPAT.md`):
+
+- `scripts=0` in `vimp.ini` turns client scripts off: the client then ignores every script, file, start and stop
+  message the server sends, not only the ones it would run.
+- Client scripts run in a Lua sandbox: no `io`, no `package`, `require`, `dofile` or `loadfile`, no binary chunks
+  (`load` takes text only, `string.dump` is gone), `os` reduced to the clock and date, and `debug` reduced to
+  `traceback`.
+- Resource names may only use `A-Z a-z 0-9 _ -`, and file paths inside a resource must be plain relative paths;
+  anything else is refused and logged. Data a script stores (`SetResourceKvp`) stays in one file per resource in the
+  game's `mods` folder, and the client checks that the final path is inside that folder.
+- Natives called from scripts get copies of the strings they are given and only their own result buffers, and a
+  native that returns text is read only from readable memory.
+
+Pages run in WebView2 (`cli/src/nui.rs`), which also checks resource names and page paths. Even so, only join
+servers you trust, as with any game that runs server-provided scripts. Server-side resources are code the server's
+owner chose to run, with the server's rights.
 
 The microphone is opened only for voice chat (`voice=0` in `vimp.ini` turns it off) and by the Settings screen's
 level meter.
@@ -184,3 +197,15 @@ Please report security problems privately, not in a public issue: use **Report a
 Security tab (GitHub private vulnerability reporting). If that is not available, open an issue that only asks for a
 private contact, without details. Say what is affected (version, file), how to reproduce it, and what an attacker
 gains. Fixes go into the next beta and stable release; the release notes credit the reporter if they want.
+
+- **Supported versions:** only the latest stable release (and the current beta, if there is one) gets security
+  fixes. Update before reporting if you can.
+- **In scope:** VI:MP's own code: the launcher and `vimp.exe`, `vimp.asi`, `vimp-server`, the updater and the
+  release workflow. That includes a malicious server attacking the players who join it (through scripts, pages,
+  files or network messages), and a malicious player attacking a server. Bugs in the game, larp or other game
+  layers, ViceHook or WebView2 belong to those projects.
+- **Response:** VI:MP is a small volunteer project, so this is best effort: we aim to acknowledge a report within
+  7 days and to say what we plan to do once we have reproduced it. Please give us a reasonable time to ship a fix
+  before publishing details.
+- Good-faith research on your own machine and your own servers is welcome; don't test against other people's
+  servers or players without their consent.
