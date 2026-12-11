@@ -1,4 +1,4 @@
-// voice_ui.h: voice chat on screen (kit::voiceHud, bottom right).
+// voice_ui.h: voice chat on screen (kit::voiceHud, on the right above the game's prompts).
 //
 // - Ourselves: a chip with the push-to-talk key while we are quiet; while we talk, TALKING, the microphone's
 //   level, and what the server says became of our voice (VOICE_ACK): how many players it went to, nobody in

@@ -22,6 +22,9 @@ teleport_m=8
 debug=0
 ; the key that shows and hides them (larp uses F5 to F10; ViceHook F4)
 debug_key=F11
+; prompt_debug=1: in vimp.log, the state of the prompts the resources make (drawn or why not) and the label
+; (hash and text) of every game prompt you come near, once each: the hashes UiPromptSetText takes
+prompt_debug=0
 
 ; Interface (client\ui.h). Name tags show up to tag_range metres away, smaller and fainter further off.
 tag_range=150

@@ -1,0 +1,10 @@
+{
+  "_about": "Names VI:MP gives to GTA VI natives the NativeDB leaves unnamed (_0x...). tools/gen_fivem_natives.py uses them instead of N_0x<hash>. Only add one when the game's code shows what it does; say how in 'how'.",
+  "natives": {
+    "0x62CFE87AB90C8339": {
+      "name": "UI_PROMPT_SET_TEXT",
+      "params": ["int", "uint"],
+      "how": "Game build 1.0.2.1, disassembled 2026-12-10: its handler (0x508ec0) takes (prompt, label hash), resolves the prompt id like the other UI_PROMPT_* handlers and looks the hash up in the game's text table (0x22db6c0 -> 0x1816dd0), storing the text object at prompt+0xB50. Checked in game the same day: a prompt given a game label's hash shows that label."
+    }
+  }
+}

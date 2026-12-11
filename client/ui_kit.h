@@ -732,8 +732,9 @@ inline void micIcon(float cx, float cy, float s, uint32_t rgb, float a = 1) {
     rect(std::round(cx - bw / 2), top + std::round(s * 0.9f), bw, t, rgb, a);
 }
 
-// Voice chat, bottom right: whether we talk and whether the server passes our voice on, and above it who
-// else is talking.
+// Voice chat, on the right above the bottom corner: whether we talk and whether the server passes our voice on,
+// and above it who else is talking. The bottom right corner itself is the game's: its prompts ("Examinar  E",
+// doors, ATMs, and the ones resources make with UiPrompt*) stack up from there.
 struct VoiceView {
     int mic = 1;                     // 1 open, -1 no microphone, 0 not yet
     bool talking = false;            // our voice is going out now
@@ -746,7 +747,7 @@ struct VoiceView {
 };
 
 inline void voiceHud(const VoiceView& v) {
-    float right = W - u(24), bottom = H - u(24);
+    float right = W - u(24), bottom = H - u(24) - u(140);  // room for three of the game's prompts under it
     // Ourselves.
     bool problem = v.mic < 0;
     float h = v.talking ? u(58) : u(36), edge = u(6);

@@ -16,7 +16,7 @@ as pma-voice can also drive it through the Mumble natives, without changes.
 | `voice_volume`, `mic_gain` | `1` | Volume of others' voices, and of your own microphone |
 | `voice_input_device` | empty | The microphone: a Windows endpoint id. Empty follows Windows' default |
 | `voice_output_device` | empty | The speakers or headphones, the same way |
-| `voice_hud` | `1` | `0` hides the voice chip and the talking players, bottom right |
+| `voice_hud` | `1` | `0` hides the voice chip and the talking players, on the right above the game's prompts |
 
 ### Seeing that you are heard
 

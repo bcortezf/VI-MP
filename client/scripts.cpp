@@ -11,6 +11,7 @@
 
 #include "nui.h"
 #include "scripts.h"
+#include "native_prompts.h"
 #include "voice.h"
 
 #include <algorithm>
@@ -1108,9 +1109,59 @@ int h_player_ped(lua_State* L) {
     return 1;
 }
 
+// ---- the game's prompts (native_prompts.h) --------------------------------------------------------------
+// The UiPrompt* natives are the game's, by their GTA VI names. What the engine needs on top, VI:MP does
+// underneath: UiPromptRegisterEnd also puts the prompt in VI:MP's prompt group (so the game draws it),
+// UiPromptDelete takes it out, and a stopping resource's prompts are deleted.
+constexpr uint64_t kPromptDelete = 0xB2EC30A6FF121772ull;  // UI_PROMPT_DELETE
+
+const NativeDef* upNative(lua_State* L) { return static_cast<const NativeDef*>(lua_touserdata(L, lua_upvalueindex(1))); }
+Vm* upVm(lua_State* L) { return static_cast<Vm*>(lua_touserdata(L, lua_upvalueindex(2))); }
+
+int l_prompt_register_end(lua_State* L) {
+    int prompt = static_cast<int>(argInt(L, 1));
+    int r = callTyped(L, upNative(L), 1);
+    native_prompts::track(prompt, upVm(L)->name);
+    return r;
+}
+
+int l_prompt_delete(lua_State* L) {
+    native_prompts::untrack(static_cast<int>(argInt(L, 1)));
+    return callTyped(L, upNative(L), 1);
+}
+
+// UiPromptSetText(prompt, label): the native takes a game label's hash. VI:MP's extension: a string is the
+// text itself (the game has no native to add a label of our own). A string is never hashed here.
+int l_prompt_set_text(lua_State* L) {
+    if (lua_type(L, 2) == LUA_TSTRING) {
+        native_prompts::setText(static_cast<int>(argInt(L, 1)), lua_tostring(L, 2));
+        return 0;
+    }
+    return callTyped(L, upNative(L), 1);
+}
+
+void deletePrompts(const std::string& owner) {
+    for (int p : native_prompts::untrackOwner(owner)) {
+        nativeInit(kPromptDelete);
+        push32(static_cast<uint32_t>(p));
+        nativeCall();
+    }
+}
+
 int h_native(lua_State* L) {
-    const NativeDef* d = findNative(luaL_checkstring(L, 1));
+    std::string name = luaL_checkstring(L, 1);
+    const NativeDef* d = findNative(name.c_str());
     if (!d) { lua_pushnil(L); return 1; }
+    lua_CFunction wrap = name == "UiPromptRegisterEnd" ? l_prompt_register_end
+                         : name == "UiPromptDelete"    ? l_prompt_delete
+                         : name == "UiPromptSetText"   ? l_prompt_set_text
+                                                       : nullptr;
+    if (wrap) {
+        lua_pushlightuserdata(L, const_cast<NativeDef*>(d));
+        lua_pushlightuserdata(L, vmOf(L));
+        lua_pushcclosure(L, wrap, 2);
+        return 1;
+    }
     lua_pushlightuserdata(L, const_cast<NativeDef*>(d));
     lua_pushcclosure(L, l_native, 1);
     return 1;
@@ -1499,6 +1550,7 @@ void stopResource(const std::string& name) {
     if (it == g_vms.end()) return;
     if ((*it)->kvpDirty) kvpSave(it->get());
     nui::drop(name);
+    deletePrompts(name);
     lua_close((*it)->L);
     g_vms.erase(it);
     for (auto c = g_commands.begin(); c != g_commands.end();) c = c->second == name ? g_commands.erase(c) : std::next(c);

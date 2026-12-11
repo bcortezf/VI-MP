@@ -32,6 +32,7 @@
 #include "follow.h"
 #include "anim.h"
 #include "ui_kit.h"
+#include "native_prompts.h"
 #include "scripts.h"
 #include "voice.h"
 
@@ -122,6 +123,7 @@ struct Settings {
     bool autotest = false;                   // autotest=1 (or VIMP_AUTOTEST=1): walk ourselves through a fixed route, measure
     bool dev = false;                        // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
     bool debug = false;                      // debug=1: the panel and world marks
+    bool promptDebug = false;                // prompt_debug=1: the game prompts' state and labels in vimp.log
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
     // Animation sync (animsync.h, anim.h).
     bool pedGuard = true;                    // ped_guard=0: orders to remote peds without checking they can take them
@@ -324,6 +326,7 @@ void loadSettings() {
             at = comma + 1;
         }
     }
+    g_cfg.promptDebug = iniString("prompt_debug", "0") == "1";
     g_cfg.scripts = iniString("scripts", "1") != "0";
     g_cfg.voice = iniString("voice", "1") != "0";
     {
@@ -4368,6 +4371,7 @@ void tickBody() {
     gamescripts::step(me, now);
     g_carMe = me;  // spawnWorker makes the car
     scripts::tick();
+    native_prompts::tick();
     voiceFrame(me, now, gameInFront());
 
     // The server dropped us (a long stall: a ped being made waits up to 300 frames) or restarted: join again.
@@ -4570,6 +4574,8 @@ void scriptMain() {
     voiceStart();
     logf("VI:MP client up (ViceHook 0x%06X, game build stamp %u)", getHookVersion(), getGameVersion());
     if (getGameVersion() != 1794606036u) logf("warning: this is not game build 1.0.2.1; natives may not match");
+    native_prompts::init(reinterpret_cast<uintptr_t>(getGameBase()), getGameVersion(), [](const char* line) { logf("%s", line); },
+                         g_cfg.promptDebug);
     if (!openSocket()) {
         while (true) {
             drawText("VI:MP: could not open the network (see vimp.log)", 0.01f, 0.965f, 0.02f, 0xFF6060FFu, 0);
