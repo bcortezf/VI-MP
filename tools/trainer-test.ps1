@@ -6,13 +6,16 @@
 # Honours the JUEGO-EN-USO.txt lock (VIMP_LOCK, else C:\Projects\VIctory-runs\JUEGO-EN-USO.txt) and puts back the
 # vimp.asi and vimp.ini that were in mods.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\trainer-test.ps1 [-Port 7789] [-Profile 'Larp 1'] [-Out folder]
+#   powershell -ExecutionPolicy Bypass -File tools\trainer-test.ps1 [-Port 7789] [-Profile 'Larp 1'] [-Out folder] [-GameExe path]
+#
+# The game is the launcher's GameExe; when that file is gone, the folder that C:\Projects\GTA6.lnk points at.
 param(
     [int]$Port = 7789,
     [string]$Profile = 'Larp 1',
     [string]$Name = 'Trainer',
     [string]$Out = '',
-    [string]$Who = 'trainer-test'
+    [string]$Who = 'trainer-test',
+    [string]$GameExe = ''
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -71,6 +74,13 @@ Note 'Lock taken.'
 
 $cfg = Get-Content "$env:LOCALAPPDATA\AmericasLauncher\instances.json" -Raw | ConvertFrom-Json
 $p = $cfg.Profiles | Where-Object Name -eq $Profile | Select-Object -First 1
+if (-not $GameExe) { $GameExe = $cfg.GameExe }
+if (-not (Test-Path $GameExe)) {
+    $lnk = 'C:\Projects\GTA6.lnk'
+    if (Test-Path $lnk) { $GameExe = Join-Path (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath (Split-Path $GameExe -Leaf) }
+}
+if (-not (Test-Path $GameExe)) { Note "No game at $GameExe."; Remove-Item $lock -Force; exit 1 }
+Note "Game: $GameExe"
 $runner = $p.RunnerFolder; $bin = Join-Path $runner 'bin'; $mods = Join-Path $runner 'mods'
 $inst = "$mods\vimp.asi"; $ini = "$mods\vimp.ini"; $hadIni = Test-Path $ini
 Copy-Item $inst "$Out\vimp.asi.before" -Force
@@ -101,7 +111,7 @@ ensure vimp-trainer
     $envs.VIMP_SERVER = "127.0.0.1:$Port"; $envs.VIMP_NAME = $Name; $envs.VIMP_LOG = $vlog; $envs.VIMP_DEBUG = '0'
     $envs.VIMP_NUI_HOST = "$root\target\release\vimp.exe"
     $envs.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } | Set-Content "$Out\env.txt"
-    $psi = New-Object System.Diagnostics.ProcessStartInfo 'cmd.exe', "/d /c `"`"$bin\larp.exe`" run `"$($cfg.GameExe)`" --console series-x --execute > `"$Out\larp.log`" 2>&1`""
+    $psi = New-Object System.Diagnostics.ProcessStartInfo 'cmd.exe', "/d /c `"`"$bin\larp.exe`" run `"$GameExe`" --console series-x --execute > `"$Out\larp.log`" 2>&1`""
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.WorkingDirectory = $bin
     foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'LARP_*' -or $k -like 'VIMP_*') { $psi.EnvironmentVariables.Remove($k) } }
     foreach ($e in $envs.GetEnumerator()) { $psi.EnvironmentVariables[$e.Key] = "$($e.Value)" }
@@ -191,29 +201,33 @@ ensure vimp-trainer
         Front | Out-Null; [T]::Turn(2, 1); Start-Sleep 2
         Shot 'trainer-05-driving'
     }
-    # 3. Teleport > Places > Default spawn (the car comes along).
+    # 3. Teleport > Places > Jason's house (the car comes along).
     if (Open) {
         Menu @($DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 1
         Shot 'trainer-06-teleport'
-        Menu @($DOWN, $ENTER) | Out-Null; Start-Sleep 4
+        Menu @($DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 5
         Shot 'trainer-07-teleported'
         Menu @($ESC) | Out-Null; Start-Sleep 3
         Front | Out-Null; [T]::Turn(2, 1); Start-Sleep 2
         Shot 'trainer-08-after-teleport'
     }
-    # 4. World: Sunset (19:30), then Heavy rain, for the whole server.
+    # 4. World: Heavy rain in daylight, then Sunset (19:30), for the whole server.
     if (Open) {
         Menu @($DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 1
         Shot 'trainer-09-world'
+        Menu @($DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 3
+        Shot 'trainer-10-rain-set'
+        Menu @($ESC) | Out-Null; Start-Sleep 15
+        Front | Out-Null; Start-Sleep 2
+        Shot 'trainer-11-rain'
+        Start-Sleep 15
+        Shot 'trainer-12-rain-later'
+    }
+    if (Open) {
+        Menu @($DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 1
         Menu @($DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 3
-        Shot 'trainer-10-sunset'
-        Menu @($DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $DOWN, $ENTER) | Out-Null; Start-Sleep 3
-        Shot 'trainer-11-rain-set'
-        Menu @($ESC) | Out-Null; Start-Sleep 8
-        Front | Out-Null; [T]::Turn(2, 1); Start-Sleep 2
-        Shot 'trainer-12-rain'
-        Start-Sleep 10
-        Shot 'trainer-13-rain-later'
+        Shot 'trainer-13-sunset'
+        Menu @($ESC) | Out-Null; Start-Sleep 3
     }
     # 5. Player > Heal and God mode; then close with F1.
     if (Open) {

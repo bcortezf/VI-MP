@@ -11,6 +11,7 @@ VI:MP's own code is MIT (`LICENSE`). It includes or builds on the following.
 | GLM (OpenGL Mathematics), Copyright (c) 2005 G-Truc Creation, from https://github.com/citizenfx/glm | `third_party/cfxlua/libs/glm` | MIT or The Happy Bunny License (`third_party/cfxlua/libs/glm/copying.txt`) | Headers only, unchanged. |
 | mlua-sys 0.14.0, Aleksandr Orlenko, https://github.com/mlua-rs/mlua | `third_party/mlua-sys` | MIT | Changed: builds CfxLua instead of the Lua of `lua-src` (`build/find_vendored.rs`), and the Lua 5.4 type numbers are CfxLua's (`src/lua54/lua.rs`). |
 | Barlow and Barlow Condensed, Copyright 2017 The Barlow Project Authors, https://github.com/jpt/barlow | `assets/fonts`, and inside `vimp.asi` | SIL Open Font License 1.1 (`assets/fonts/OFL-Barlow.txt`, `OFL-BarlowCondensed.txt`) | Unchanged. |
+| Barlow and Barlow Condensed (as above), a copy for the trainer's page | `testdata/example/resources/vimp-trainer/html/fonts` | SIL Open Font License 1.1 (the `OFL-*.txt` files beside them) | Unchanged. |
 | Mr Dafoe, Copyright (c) 2011 Alejandro Paul (Sudtipos), Reserved Font Name "Mr Dafoe" | `assets/fonts` | SIL Open Font License 1.1 (`assets/fonts/OFL-MrDafoe.txt`) | Unchanged. |
 
 ## Used, not included
@@ -26,6 +27,10 @@ VI:MP's own code is MIT (`LICENSE`). It includes or builds on the following.
 | pma-voice (AvarianKnight), https://github.com/AvarianKnight/pma-voice | MIT | Not copied. `testdata/example/resources/pma-test` is our own test resource that calls its exports; get pma-voice from its repository. |
 
 ## Reference only, no code taken
+
+The weather names and weapon loadout names in `testdata/example/resources/vimp-trainer/config.lua` are the game's own
+identifiers, as ViceHook's ViceMenu (MIT) lists them. No code or data from other trainers (vMenu, Kerosene, Cookie
+Trainer) is used.
 
 FiveM / OneSync (citizenfx/fivem), alt:V, gta6-coop (MIT), and RAGEngineer's GTAVI-Native-Database (MIT) and
 GTAVI-Classes were read to learn how things are done. No code from them is in this repository.
