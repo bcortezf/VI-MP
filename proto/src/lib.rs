@@ -67,6 +67,8 @@ pub const VOICE_STATE: u8 = 8;
 pub const VOICE_FROM: u8 = 14;
 /// Server to client: what became of the voice frames we sent (at most four a second while talking).
 pub const VOICE_ACK: u8 = 15;
+/// Server to client: not let in yet, and the text for its screen (playerConnecting deferrals).
+pub const CONNECTING: u8 = 16;
 /// VOICE_ACK flag: a server script muted us, our frames go to no one.
 pub const VA_MUTED: u8 = 1;
 /// VOICE flag: also to every player within `range` metres of the speaker (the server's positions).
@@ -651,6 +653,31 @@ impl Msg {
         b.extend_from_slice(&(end as u16).to_le_bytes());
         b.extend_from_slice(&text.as_bytes()[..end]);
         b
+    }
+
+    /// CONNECTING: the server has not let this client in yet; `text` is for its screen. `session`:
+    /// the one of the HELLO it answers.
+    pub fn connecting(session: u64, text: &str) -> Vec<u8> {
+        let mut end = text.len().min(MAX_REFUSE_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut w = W::new(CONNECTING);
+        w.u64(session);
+        w.0.extend_from_slice(&(end as u16).to_le_bytes());
+        w.0.extend_from_slice(&text.as_bytes()[..end]);
+        w.0
+    }
+
+    /// A CONNECTING's session and text.
+    pub fn read_connecting(b: &[u8]) -> Option<(u64, String)> {
+        if b.len() < 13 || b[..2] != MAGIC || b[2] != CONNECTING {
+            return None;
+        }
+        let session = u64::from_le_bytes(b[3..11].try_into().ok()?);
+        let len = u16::from_le_bytes(b[11..13].try_into().ok()?) as usize;
+        let s = b.get(13..13 + len.min(MAX_REFUSE_TEXT))?;
+        Some((session, String::from_utf8(s.to_vec()).ok()?))
     }
 
     /// The whole reason of a REFUSE, if it carries one.

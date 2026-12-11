@@ -265,7 +265,13 @@ fn main() {
         for b in bots.iter_mut() {
             while let Ok((n, _)) = b.sock.recv_from(&mut buf) {
                 let had = b.cl.id;
+                let said = b.cl.connecting.clone();
                 b.cl.on_datagram(&buf[..n], now);
+                if b.cl.connecting != said {
+                    if let Some(t) = &b.cl.connecting {
+                        println!("{}: connecting: {}", b.cl.name, t.replace('\n', " | "));
+                    }
+                }
                 if had.is_none() {
                     if let Some(id) = b.cl.id {
                         println!("{}: welcome, id {id}", b.cl.name);

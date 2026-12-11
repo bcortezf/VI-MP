@@ -9,12 +9,12 @@ pub const COMMANDS: &[&str] = &["kick", "ban", "unban", "banlist"];
 /// Runs `words` (the command and its arguments) for `by`; the lines to answer with.
 pub fn run(core: &mut Core, words: &[String], by: &str) -> Vec<String> {
     let args = &words[1.min(words.len())..];
-    let player = |core: &Core, a: &String| a.parse::<u16>().ok().filter(|&id| core.player_name(id).is_some());
+    let player = |core: &Core, a: &String| a.parse::<u16>().ok().filter(|&id| core.known_name(id).is_some());
     match words.first().map(|w| w.to_ascii_lowercase()).as_deref() {
         Some("kick") => {
             let Some(first) = args.first() else { return vec!["usage: kick <id> [reason]".into()] };
             let Some(id) = player(core, first) else { return vec![format!("no player {first}")] };
-            let name = core.player_name(id).unwrap_or_default().to_string();
+            let name = core.known_name(id).unwrap_or_default().to_string();
             core.kick(id, &args[1..].join(" "));
             vec![format!("kicked {name} (id {id})")]
         }

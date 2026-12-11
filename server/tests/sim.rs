@@ -1486,3 +1486,114 @@ fn a_flood_of_events_is_thrown_away_and_then_the_client_is_put_out() {
     w.run(20_000, |_| {});
     assert_eq!(w.cl[b].refused.as_deref(), Some("Reliable network event size overflow: huge"));
 }
+
+/// What main.rs does between the core and the scripts, as far as joining goes.
+fn pump(w: &mut World, rt: &mut vimp_server::script::Runtime, log: &mut Vec<String>) {
+    use vimp_server::script::Out;
+    use vimp_server::ScriptIn;
+    rt.tick();
+    for i in w.core.take_script_in() {
+        match i {
+            ScriptIn::Connecting { id, name, endpoint, license } => rt.player_connecting(id, &name, &endpoint, license.as_deref()),
+            ScriptIn::ConnectingGone { id } => rt.connecting_gone(id),
+            ScriptIn::Joined { id, name, old } => rt.player_joined_from(old, id, &name, "127.0.0.1:1", None),
+            ScriptIn::Dropped { id, reason } => rt.player_dropped(id, &reason),
+            _ => {}
+        }
+    }
+    for o in rt.take_out() {
+        match o {
+            Out::Connect { id, verdict } => w.core.connecting(id, verdict),
+            Out::Print(s) => log.push(s),
+            _ => {}
+        }
+    }
+}
+
+/// playerConnecting with deferrals: an allow list lets one in and not another, the screen shows what
+/// it says meanwhile, a canceled event gives the kick reason, and one nobody decides about times out.
+#[test]
+fn deferrals_keep_players_waiting_until_the_scripts_decide() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::Runtime;
+    let dir = std::env::temp_dir().join(format!("vimp-sim-defer-{}", std::process::id())).join("allow");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\nserver_script 'server.lua'\n").unwrap();
+    std::fs::write(
+        dir.join("server.lua"),
+        r#"
+        AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+            local src = source
+            if name == 'Rude' then setKickReason('rude name') CancelEvent() return end
+            deferrals.defer()
+            Wait(0)
+            deferrals.update('Hello ' .. GetPlayerName(src) .. ', ' .. GetPlayerIdentifiers(src)[1] .. ', ' .. #GetPlayers() .. ' in')
+            Wait(60)
+            if name == 'Slow' or name == 'Held' or name == 'Banned' then return end
+            if name == 'Eve' then deferrals.done('You are not on the list.') return end
+            if name == 'Carla' then deferrals.presentCard({ type = 'AdaptiveCard', body = { { type = 'TextBlock', text = 'Rules' } } }) Wait(60) end
+            deferrals.done()
+        end)
+        AddEventHandler('playerJoining', function(old)
+            print(('joined %s from %s %s'):format(GetPlayerName(source), tostring(tonumber(old) >= 65000), GetPlayerName(old) == nil))
+        end)
+        "#,
+    )
+    .unwrap();
+    let mut w = World::new(Conditions::PERFECT, 11);
+    w.core.ask_before_joining(true);
+    w.core.deferral_timeout_ms = 3_000;
+    let mut rt = Runtime::new(Default::default());
+    rt.start(&Resource::load("allow", &dir).unwrap()).unwrap();
+    let mut log = Vec::new();
+    let run = |w: &mut World, rt: &mut Runtime, log: &mut Vec<String>, ms: u64| {
+        for _ in 0..ms / 10 {
+            // The scripts' Wait is by the real clock.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            w.frame();
+            pump(w, rt, log);
+        }
+    };
+    let knock = |w: &mut World, name: &str| {
+        w.cl.push(Client::new(name));
+        w.skew.push(1_000_000 * w.cl.len() as u64 + 37);
+        w.dead.push(false);
+        w.cl.len() - 1
+    };
+
+    let (ana, eve, rude, slow) = (knock(&mut w, "Ana"), knock(&mut w, "Eve"), knock(&mut w, "Rude"), knock(&mut w, "Slow"));
+    run(&mut w, &mut rt, &mut log, 200);
+    assert_eq!(w.cl[ana].connecting.as_deref(), Some("allow: Hello Ana, vimp:Ana, 0 in"));
+    assert!(w.cl[ana].id.is_none() && w.cl[ana].refused.is_none());
+    assert_eq!(w.cl[rude].refused.as_deref(), Some("rude name"));
+    assert!(w.core.player_names().is_empty());
+
+    run(&mut w, &mut rt, &mut log, 800);
+    assert!(w.cl[ana].id.is_some(), "allowed: welcomed");
+    assert_eq!(w.cl[eve].refused.as_deref(), Some("You are not on the list."));
+    assert!(w.cl[slow].id.is_none() && w.cl[slow].refused.is_none());
+    assert!(log.iter().any(|l| l.ends_with("joined Ana from true true")), "{log:?}");
+
+    run(&mut w, &mut rt, &mut log, 3_000);
+    assert_eq!(w.cl[slow].refused.as_deref(), Some("connection timed out"));
+
+    // A card shows its text; a ban made meanwhile, and a resource stopped meanwhile, keep out.
+    let (carla, banned, held) = (knock(&mut w, "Carla"), knock(&mut w, "Banned"), knock(&mut w, "Held"));
+    run(&mut w, &mut rt, &mut log, 700);
+    assert_eq!(w.cl[carla].connecting.as_deref(), Some("allow: Rules"));
+    assert!(log.iter().any(|l| l.contains("presentCard")), "{log:?}");
+    w.core.ban_identifier("vimp:Banned", Some(5), "griefing", "console").unwrap().1.unwrap();
+    run(&mut w, &mut rt, &mut log, 600);
+    assert!(w.cl[carla].id.is_some());
+    assert!(w.cl[banned].refused.as_deref().is_some_and(|r| r.ends_with("griefing")), "{:?}", w.cl[banned].refused);
+    assert!(rt.stop("allow"));
+    run(&mut w, &mut rt, &mut log, 200);
+    assert_eq!(w.cl[held].refused.as_deref(), Some("allow stopped while you were connecting: try again"));
+    assert_eq!(w.core.connecting_count(), 0);
+
+    // With no one handling playerConnecting a player joins at once.
+    let dan = knock(&mut w, "Dan");
+    run(&mut w, &mut rt, &mut log, 200);
+    assert!(w.cl[dan].id.is_some());
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

@@ -29,6 +29,8 @@ pub struct Client {
     pub session: u64,
     pub id: Option<u16>,
     pub refused: Option<String>,
+    /// What the server's scripts show while they decide whether to let us in (CONNECTING).
+    pub connecting: Option<String>,
     pub clock: ClockSync,
     tx: RelSend,
     rx: RelRecv,
@@ -80,6 +82,7 @@ impl Client {
             name: name.to_string(),
             id: None,
             refused: None,
+            connecting: None,
             clock: ClockSync::default(),
             tx: RelSend::default(),
             rx: RelRecv::default(),
@@ -108,6 +111,12 @@ impl Client {
     }
 
     pub fn on_datagram(&mut self, b: &[u8], now: u64) {
+        if let Some((session, text)) = Msg::read_connecting(b) {
+            if self.id.is_none() && session == self.session {
+                self.connecting = Some(text);
+            }
+            return;
+        }
         let Some(m) = Msg::decode(b) else { return };
         match m {
             // A WELCOME for another start of ours (it came late) is not ours.

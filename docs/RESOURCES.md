@@ -60,6 +60,7 @@ The command runs once the script that asked has returned, so a resource may rest
 | State bags: Player(id).state, GlobalState, Entity(id).state, AddStateBagChangeHandler | done; replicated to clients |
 | Players: GetPlayers, GetPlayerName, GetPlayerPed, GetEntityCoords, DropPlayer, `vimp:<name>` identifiers | done |
 | Events playerJoining, playerDropped, onResourceStart, onResourceStop | done |
+| `playerConnecting` with deferrals | done (`server/src/deferral.rs`, below) |
 | Latent events: TriggerLatentClientEvent(Internal), TriggerLatentServerEvent(Internal) | done (`proto/src/latent.rs`, `client/latent.h`) |
 | `restart`, `ensure`, `start`, `stop`, `refresh` while the server runs; `vimp_autoreload` | done (`server/src/manager.rs`) |
 | ACE permissions | done (`server/src/ace.rs`) |
@@ -69,6 +70,35 @@ The command runs once the script that asked has returned, so a resource may rest
 | JS scripts | no (skipped with a warning) |
 | Voice (Mumble* functions) | state only, no audio yet |
 | NUI (resource HTML pages) | done: a WebView2 window over the game (`docs/NUI.md`) |
+
+## playerConnecting
+
+As in FiveM: `name`, `setKickReason` and `deferrals`, with `source` the temporary id of the player.
+GetPlayerName, GetPlayerIdentifiers, GetPlayerEndpoint, IsPlayerAceAllowed, DropPlayer and TempBanPlayer take that
+id; GetPlayers does not list it. `playerJoining` then gets it as its argument.
+
+```lua
+AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+    local src = source
+    deferrals.defer()
+    Wait(0)
+    deferrals.update('Checking the list...')
+    if not IsPlayerAceAllowed(src, 'join') then
+        return deferrals.done('You are not on the list.')
+    end
+    deferrals.done()
+end)
+```
+
+- `defer`, `update(message)`, `done()`, `done(reason)` and `CancelEvent()` with `setKickReason` work as FiveM's.
+  A resource that stops while it defers a player refuses that player.
+- The player sees `update`'s text above the connection badge, and the reason when refused. A client of VI:MP 0.2
+  keeps showing "Connecting..." and reads only the first 32 bytes of a reason.
+- `presentCard`: VI:MP draws no Adaptive Cards. It shows the text of the card's TextBlocks as an update, says so
+  once in the console, and never calls the callback: a resource that waits for an answer to a card keeps the
+  player waiting until the time runs out.
+- `handover` does nothing (there is no loading screen that would read it).
+- `set vimp_deferral_timeout 300` in `server.cfg` gives a long queue more time (seconds; 120 by default).
 
 ## On the wire
 

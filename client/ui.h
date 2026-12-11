@@ -258,7 +258,7 @@ void badge(uint64_t now) {
     v.link = link;
     v.server = g_cfg.server;
     v.name = g_cfg.name;
-    v.reason = g_refused;
+    v.reason = link == 3 ? g_refused : (link == 0 ? g_connecting : std::string());
     v.ping = g_clock.rttMs;
     kit::badge(v);
 }

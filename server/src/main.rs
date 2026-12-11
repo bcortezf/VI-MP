@@ -212,6 +212,12 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
     for (name, value) in &loaded.convars {
         core.limits.set_convar(name, &value.0);
     }
+    // vimp_deferral_timeout: the seconds playerConnecting has to decide.
+    if let Some(s) = loaded.convars.get("vimp_deferral_timeout").and_then(|v| v.0.trim().parse::<u64>().ok()) {
+        core.deferral_timeout_ms = s.max(1).saturating_mul(1000);
+    }
+    // With scripts running, a new player waits for their playerConnecting.
+    core.ask_before_joining(true);
     let rt = Runtime::new(loaded.convars.clone());
     let mut started = Vec::new();
     let mut s = Scripts { rt, mgr: Manager::new(root.clone(), Vec::new()) };
@@ -245,6 +251,7 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
                 Out::LatentClientEvent { target, name, args, rate } => core.trigger_client_latent(target, &name, &args, rate),
                 Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
                 Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
+                Out::Connect { id, verdict } => core.connecting(id, verdict),
                 Out::RateLimit { name, value } => {
                     core.limits.set_convar(&name, &value);
                 }
@@ -307,10 +314,12 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
     for i in ins {
         let rt = &mut s.rt;
         match i {
-            ScriptIn::Joined { id, name } => {
+            ScriptIn::Connecting { id, name, endpoint, license } => rt.player_connecting(id, &name, &endpoint, license.as_deref()),
+            ScriptIn::ConnectingGone { id } => rt.connecting_gone(id),
+            ScriptIn::Joined { id, name, old } => {
                 let ep = core.player_addr(id).map(|a| a.to_string()).unwrap_or_default();
                 let lic = core.player_license(id).map(str::to_string);
-                rt.player_joined(id, &name, &ep, lic.as_deref());
+                rt.player_joined_from(old, id, &name, &ep, lic.as_deref());
             }
             ScriptIn::Dropped { id, reason } => rt.player_dropped(id, &reason),
             ScriptIn::ScriptsReady { id } => {

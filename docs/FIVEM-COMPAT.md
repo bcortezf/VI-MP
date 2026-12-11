@@ -14,7 +14,7 @@ from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` genera
 | Lua (server and client) | CfxLua, FiveM's own Lua: its syntax and native vectors. Runs pma-voice unchanged | Done. Matrices and the `glm` library are left out |
 | JavaScript | None | Possible, expensive. It blocks the most resources (oxmysql, txAdmin) |
 | C# | None | Possible in theory. Not for now |
-| Events | The basics | Fully possible. Missing: `playerConnecting` with deferrals, resource and game events |
+| Events | The basics, `playerConnecting` with deferrals | Fully possible. Missing: resource and game events |
 | Exports | Done between Lua resources | Fully possible, including the `__cfx_export_` scheme bridges use |
 | Game natives | 1501 by name | Partial forever: GTA VI shares only 26 % of GTA V's names |
 | FiveM's own functions | 122 of 388 | Those that do not depend on the game are possible. Entity ones depend on sync |
@@ -148,7 +148,7 @@ pieces at a rate, `docs/PROTOCOL.md`), the limits on events from clients (`netEv
 
 | Missing | Note |
 |---|---|
-| `playerConnecting(name, setKickReason, deferrals)` | With `deferrals.defer/update/done/presentCard/handover`. This is where servers do whitelists and bans. It needs a connection step before entering the game. `presentCard` (adaptive cards) depends on the launcher UI |
+| `presentCard` in `playerConnecting` | VI:MP shows a card's text and never calls its callback. Drawing Adaptive Cards depends on the launcher UI |
 | `onResourceStarting`, `onResourceListRefresh` | `onResourceStop`, `onServerResourceStop`, `onClientResourceStart` and `onClientResourceStop` run |
 | `playerEnteredScope`, `playerLeftScope` | The server already filters by distance (300 m): it only has to emit the event |
 | `rconCommand`, `__cfx_internal:commandFallback` | The second is what the `chat` resource uses for unknown commands |
@@ -496,7 +496,7 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 ## Proposed order
 
 1. Manifest as real Lua, `@resource/file` (hot stop of resources: done).
-2. `playerConnecting` with deferrals (the `license:` identifier is done).
+2. `playerConnecting` with deferrals: done (`docs/RESOURCES.md`).
 3. The server's entity registry, network identifiers and routing buckets.
 4. CfxLua with native vectors: done.
 5. Native `oxmysql` and `PerformHttpRequest`.

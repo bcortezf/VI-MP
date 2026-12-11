@@ -225,6 +225,53 @@ function TriggerEvent(name, ...)
 	host.trigger_local(name, msgpack.pack_args(...))
 end
 
+-- ---- playerConnecting (server) -------------------------------------------------------------------
+-- FiveM's deferrals. The host keeps them (one per resource and connection) and decides; here they are
+-- only said. `id` is the temporary source of the player who is connecting.
+if IS_SERVER then
+	-- The text of an Adaptive Card's TextBlocks, in order: all of a card VI:MP shows.
+	local function cardText(node, out, depth)
+		if type(node) ~= 'table' or depth > 16 then return out end
+		if node.type == 'TextBlock' and type(node.text) == 'string' then out[#out + 1] = node.text end
+		for _, key in ipairs({ 'body', 'items', 'columns' }) do
+			if type(node[key]) == 'table' then
+				for _, child in ipairs(node[key]) do cardText(child, out, depth + 1) end
+			end
+		end
+		return out
+	end
+
+	function __vimp_connecting(playerName, id)
+		local list = handlers['playerConnecting']
+		if not list or #list == 0 then return end
+		local function say(op, text) host.deferral(id, op, text == nil and '' or tostring(text)) end
+		local function setKickReason(reason) say('reason', reason) end
+		local deferrals = {
+			defer = function() say('defer') end,
+			update = function(message) say('update', message) end,
+			presentCard = function(card)
+				if type(card) == 'string' then
+					local ok, v = pcall(json.decode, card)
+					card = ok and v or nil
+				end
+				say('card', table.concat(cardText(card, {}, 0), ' '))
+			end,
+			done = function(reason)
+				if reason == nil then
+					say('done')
+				else
+					say('reject', type(reason) == 'string' and reason or 'Unknown error')
+				end
+			end,
+			-- Data for the client's loading screen: VI:MP has none.
+			handover = function() end,
+		}
+		for _, h in ipairs({ table.unpack(list) }) do
+			spawn(function() h.fn(playerName, setKickReason, deferrals) end, id)
+		end
+	end
+end
+
 function GetInvokingResource()
 	if invoking == RES then return nil end
 	return invoking

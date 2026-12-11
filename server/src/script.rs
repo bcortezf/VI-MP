@@ -14,6 +14,7 @@ use mlua::{Function, Lua, MultiValue, Value};
 
 use crate::ace::{self, Acl};
 use crate::admin;
+use crate::deferral::{Connect, Deferrals};
 use crate::luaval;
 use crate::resources::{Manifest, Resource, Val};
 
@@ -38,6 +39,8 @@ pub enum Out {
     Drop { id: u16, reason: String },
     /// kick, ban, unban or banlist (`admin`), by the console (src 0), a player or a resource.
     Admin { words: Vec<String>, by: String, src: u16, allowed: bool },
+    /// What playerConnecting's handlers say of connecting player `id`.
+    Connect { id: u16, verdict: Connect },
     /// SetConvar of a `rateLimiter_...` one.
     RateLimit { name: String, value: String },
     /// TempBanPlayer.
@@ -59,6 +62,64 @@ pub struct PlayerInfo {
     pub pos: Option<[f32; 3]>,
     pub endpoint: String,
     pub license: Option<String>,
+}
+
+struct Connecting {
+    info: PlayerInfo,
+    deferrals: Deferrals,
+    /// playerConnecting has run: from here each change is acted on at once.
+    ran: bool,
+}
+
+impl Host {
+    /// A player, joined or still connecting.
+    fn who(&self, id: u16) -> Option<&PlayerInfo> {
+        self.players.get(&id).or_else(|| self.connecting.get(&id).map(|c| &c.info))
+    }
+
+    /// Passes on where a connection stands; one that is decided is closed.
+    fn decide(&mut self, id: u16, verdict: Connect) {
+        if !matches!(verdict, Connect::Wait(_)) {
+            self.connecting.remove(&id);
+        }
+        self.out.push(Out::Connect { id, verdict });
+    }
+
+    /// A call on `deferrals` (or setKickReason) from `resource`. One for a connection that is
+    /// already decided does nothing, as in FiveM.
+    fn deferral(&mut self, resource: &str, id: u16, op: &str, text: &str) {
+        let Some(c) = self.connecting.get_mut(&id) else { return };
+        match op {
+            "defer" => c.deferrals.defer(resource),
+            "update" => c.deferrals.update(resource, text),
+            "done" => c.deferrals.done(resource),
+            "reject" => c.deferrals.reject(resource, text),
+            "reason" => return c.deferrals.set_kick_reason(text),
+            "card" => {
+                if !text.is_empty() {
+                    c.deferrals.update(resource, text);
+                }
+                if !self.card_warned {
+                    self.card_warned = true;
+                    self.out.push(Out::Print(format!("[{resource}] presentCard: VI:MP shows no cards, only their text, and never calls the callback")));
+                }
+                if text.is_empty() {
+                    return;
+                }
+                let Some(c) = self.connecting.get(&id) else { return };
+                if c.ran {
+                    let v = c.deferrals.state();
+                    self.decide(id, v);
+                }
+                return;
+            }
+            _ => return,
+        }
+        if c.ran {
+            let v = c.deferrals.state();
+            self.decide(id, v);
+        }
+    }
 }
 
 struct Vm {
@@ -89,6 +150,11 @@ struct Host {
     /// name -> (value, replicated)
     convars: HashMap<String, (String, bool)>,
     players: BTreeMap<u16, PlayerInfo>,
+    /// Players still connecting, by their temporary id: GetPlayerName and the identifiers answer
+    /// for them, GetPlayers does not list them.
+    connecting: HashMap<u16, Connecting>,
+    /// presentCard was told of once.
+    card_warned: bool,
     /// bag -> key -> (packed value, replicated)
     states: HashMap<String, HashMap<String, (Vec<u8>, bool)>>,
     /// command -> (resource, restricted)
@@ -418,7 +484,7 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "player_name",
-            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.name.clone())))?,
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().who(id).map(|p| p.name.clone())))?,
         )?;
         let h = host.clone();
         t.set(
@@ -428,7 +494,7 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "player_endpoint",
-            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.endpoint.clone())))?,
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().who(id).map(|p| p.endpoint.clone())))?,
         )?;
         let h = host.clone();
         t.set(
@@ -441,13 +507,21 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "player_license",
-            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).and_then(|p| p.license.clone())))?,
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().who(id).and_then(|p| p.license.clone())))?,
         )?;
         let h = host.clone();
         t.set(
             "drop_player",
             lua.create_function(move |_, (id, reason): (u16, String)| {
                 h.lock().unwrap().out.push(Out::Drop { id, reason });
+                Ok(())
+            })?,
+        )?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "deferral",
+            lua.create_function(move |_, (id, op, text): (u16, String, String)| {
+                h.lock().unwrap().deferral(&r, id, &op, &text);
                 Ok(())
             })?,
         )?;
@@ -579,6 +653,14 @@ impl Runtime {
                 h.acl.remove_ace(&p, &o, true);
             }
         }
+        // A connection it was still deferring cannot be decided any more.
+        {
+            let mut h = self.host.lock().unwrap();
+            let held: Vec<u16> = h.connecting.iter().filter(|(_, c)| c.deferrals.waits_for(name)).map(|(&id, _)| id).collect();
+            for id in held {
+                h.decide(id, Connect::Deny(format!("{name} stopped while you were connecting: try again")));
+            }
+        }
         // The last handle: the state closes here (a script that is running holds its own until it returns).
         drop(vm);
         true
@@ -597,7 +679,7 @@ impl Runtime {
     /// What a player is for the access lists: `player.<id>` and `identifier.<each identifier>`.
     fn principals(h: &Host, id: u16) -> Vec<String> {
         let mut v = vec![format!("player.{id}")];
-        if let Some(p) = h.players.get(&id) {
+        if let Some(p) = h.who(id) {
             v.push(format!("identifier.vimp:{}", p.name));
             if let Ok(a) = p.endpoint.parse::<std::net::SocketAddr>() {
                 v.push(format!("identifier.ip:{}", a.ip()));
@@ -684,14 +766,44 @@ impl Runtime {
         Self::run_command(&self.host, &self.vms, line, src, None)
     }
 
+    /// A player said HELLO (FiveM: playerConnecting, source its temporary id): runs the handlers
+    /// and says what they decided, or that they are still at it (Out::Connect).
+    pub fn player_connecting(&mut self, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
+        {
+            let mut h = self.host.lock().unwrap();
+            let info = PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string(), license: license.map(str::to_string) };
+            h.connecting.insert(id, Connecting { info, deferrals: Deferrals::default(), ran: false });
+            h.cancel.push(false);
+        }
+        Self::broadcast(&self.host, &self.vms, "__vimp_connecting", |lua| {
+            Ok(MultiValue::from_iter([Value::String(lua.create_string(name)?), Value::Integer(id.into())]))
+        });
+        let mut h = self.host.lock().unwrap();
+        let canceled = h.cancel.pop().unwrap_or(false);
+        let Some(c) = h.connecting.get_mut(&id) else { return };
+        c.ran = true;
+        let verdict = c.deferrals.after_event(canceled);
+        h.decide(id, verdict);
+    }
+
+    /// A connecting player will not join.
+    pub fn connecting_gone(&mut self, id: u16) {
+        self.host.lock().unwrap().connecting.remove(&id);
+    }
+
     pub fn player_joined(&mut self, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
+        self.player_joined_from(None, id, name, endpoint, license)
+    }
+
+    /// `old`: the temporary id it was connecting with.
+    pub fn player_joined_from(&mut self, old: Option<u16>, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
         self.host
             .lock()
             .unwrap()
             .players
             .insert(id, PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string(), license: license.map(str::to_string) });
         // FiveM: playerJoining, source the new id, argument the old (temporary) one.
-        Self::dispatch(&self.host, &self.vms, "playerJoining", &luaval_args(&id.to_string()), Some(id), false, None);
+        Self::dispatch(&self.host, &self.vms, "playerJoining", &luaval_args(&old.unwrap_or(id).to_string()), Some(id), false, None);
     }
 
     pub fn player_dropped(&mut self, id: u16, reason: &str) {

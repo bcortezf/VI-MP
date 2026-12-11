@@ -651,6 +651,7 @@ int g_myId = -1;
 uint64_t g_lastFromServer = 0;
 std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
+std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
 std::map<uint16_t, Remote> g_remotes;
 uint64_t g_lastHello = 0, g_lastPose = 0, g_lastPong = 0;
 // This start's session number, in HELLO and repeated in WELCOME: a new one each time we start over (our reliable
@@ -1445,6 +1446,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             }
         }
         g_lastFromServer = now;
+        g_connecting.clear();
         if (g_myId != id) {
             g_myId = id;
             // A new session: the server sends the resources again once we say we run scripts.
@@ -1491,6 +1493,16 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         }
         if (r.ok && g_refused != why) logf("refused: %s", why.c_str());
         g_refused = why;
+        g_connecting.clear();
+        break;
+    }
+    case CONNECTING: {  // not let in yet (playerConnecting): the session of our HELLO, then a text
+        const uint64_t session = r.get<uint64_t>();
+        const size_t len = r.get<uint16_t>();
+        if (!r.ok || session != g_session || g_myId >= 0 || !g_refused.empty() || len > r.n || len > 512) break;
+        std::string text(reinterpret_cast<const char*>(r.p), len);
+        if (g_connecting != text) logf("connecting: %s", text.c_str());
+        g_connecting = std::move(text);
         break;
     }
     case PONG: {

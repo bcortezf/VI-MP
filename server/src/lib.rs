@@ -9,6 +9,7 @@
 pub mod ace;
 pub mod admin;
 pub mod bans;
+pub mod deferral;
 pub mod http;
 pub mod ident;
 pub mod luaval;
@@ -174,8 +175,12 @@ struct Player {
 /// What happened, for the script runtime to take (`Core::take_script_in`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptIn {
-    /// A player joined (FiveM: playerJoining).
-    Joined { id: u16, name: String },
+    /// A player said HELLO and waits to be let in (FiveM: playerConnecting). `id` is temporary.
+    Connecting { id: u16, name: String, endpoint: String, license: Option<String> },
+    /// A connecting player will not join: it was refused, left or took too long.
+    ConnectingGone { id: u16 },
+    /// A player joined (FiveM: playerJoining). `old`: the id it was connecting with.
+    Joined { id: u16, name: String, old: Option<u16> },
     /// A player left (FiveM: playerDropped).
     Dropped { id: u16, reason: String },
     /// A player's vimp.asi runs scripts: send it the replicated convars and state, then
@@ -283,6 +288,12 @@ pub struct Core {
     /// How many events each client may send.
     pub limits: ratelimit::EventLimits,
     kicked: HashMap<SocketAddr, Kicked>,
+    /// New players are asked about before they join (see `deferral`).
+    ask: bool,
+    pending: BTreeMap<u16, deferral::Pending>,
+    next_temp: u16,
+    /// How long the scripts have to decide about a connecting player.
+    pub deferral_timeout_ms: u64,
 }
 
 impl Core {
@@ -303,6 +314,10 @@ impl Core {
             bans: bans::Bans::default(),
             limits: ratelimit::EventLimits::default(),
             kicked: HashMap::new(),
+            ask: false,
+            pending: BTreeMap::new(),
+            next_temp: deferral::TEMP_IDS,
+            deferral_timeout_ms: deferral::DEFERRAL_TIMEOUT_MS,
         }
     }
 
@@ -335,6 +350,9 @@ impl Core {
 
     /// REFUSE to a player and drop it; `why` is for the log and playerDropped.
     pub fn put_out(&mut self, id: u16, short: &str, full: &str, why: &str) -> bool {
+        if id >= deferral::TEMP_IDS {
+            return self.refuse_connecting(id, full);
+        }
         let Some(p) = self.players.get(&id) else { return false };
         let (to, session) = (p.addr, p.session);
         let refuse = Msg::refuse_with_text(short, full);
@@ -353,17 +371,33 @@ impl Core {
         (short, format!("Banned ({}): {}", ban.until(), ban.reason))
     }
 
+    /// The name, license and address of a player, joined or still connecting.
+    fn known(&self, id: u16) -> Option<(&str, Option<&str>, SocketAddr)> {
+        match self.players.get(&id) {
+            Some(p) => Some((&p.name, p.license.as_deref(), p.addr)),
+            None => self.pending.get(&id).map(|p| (p.name.as_str(), p.license.as_deref(), p.addr)),
+        }
+    }
+
+    /// The name of a player, joined or still connecting (what `kick` and `ban` take an id of).
+    pub fn known_name(&self, id: u16) -> Option<&str> {
+        self.known(id).map(|k| k.0)
+    }
+
     /// Everyone in whom a ban just made, put out.
     fn put_out_banned(&mut self, ban: &bans::Ban) {
         let now = self.unix_time();
         let hit: Vec<u16> = self
             .players
-            .iter()
-            .filter(|(_, p)| {
-                let ids = identifiers_of(p.addr, &p.name, p.license.as_deref());
-                ban.active(now) && ids.iter().filter_map(|i| bans::clean_identifier(i)).any(|i| ban.identifiers.contains(&i))
+            .keys()
+            .chain(self.pending.keys())
+            .copied()
+            .filter(|&id| {
+                self.known(id).is_some_and(|(name, license, addr)| {
+                    let ids = identifiers_of(addr, name, license);
+                    ban.active(now) && ids.iter().filter_map(|i| bans::clean_identifier(i)).any(|i| ban.identifiers.contains(&i))
+                })
             })
-            .map(|(&id, _)| id)
             .collect();
         let (short, full) = Self::banned_refusal(ban);
         for id in hit {
@@ -374,12 +408,12 @@ impl Core {
     /// Bans player `id` for `minutes` (None or 0: permanently) by its license and address, and puts
     /// it out. None: no such player. The Result says whether the list could be saved.
     pub fn ban_player(&mut self, id: u16, minutes: Option<u64>, reason: &str, by: &str) -> Option<(bans::Ban, Result<(), String>)> {
-        let p = self.players.get(&id)?;
-        let name = p.name.clone();
-        let mut ids: Vec<String> = p.license.iter().map(|l| format!("license:{l}")).collect();
+        let (name, license, addr) = self.known(id)?;
+        let name = name.to_string();
+        let mut ids: Vec<String> = license.iter().map(|l| format!("license:{l}")).collect();
         // Not this computer's own address: that would lock the host out of their own server.
-        if !p.addr.ip().is_loopback() {
-            ids.push(format!("ip:{}", p.addr.ip()));
+        if !addr.ip().is_loopback() {
+            ids.push(format!("ip:{}", addr.ip()));
         }
         if ids.is_empty() {
             ids.push(format!("vimp:{name}"));
@@ -551,7 +585,7 @@ impl Core {
     /// Network ids are shared by players and entities: a player's entity has its id.
     fn free_id(&mut self) -> u16 {
         loop {
-            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.next_id = if self.next_id >= deferral::TEMP_IDS - 1 { 1 } else { self.next_id + 1 };
             if !self.entities.contains_key(&self.next_id) && !self.players.contains_key(&self.next_id) {
                 return self.next_id;
             }
@@ -606,6 +640,15 @@ impl Core {
                 }
             }
         }
+        // Another HELLO of one still connecting, or its goodbye.
+        let mut replaced = Vec::new();
+        if let (None, Some(waiting)) = (id, self.pending_at(from)) {
+            match m {
+                Msg::Hello { .. } if self.hello_while_connecting(waiting, Msg::hello_session(b), &mut replaced, now) => return,
+                Msg::Bye => return self.cancel_connecting(waiting, "left"),
+                _ => {}
+            }
+        }
         match (m, id) {
             (Msg::Hello { name, .. }, None) => {
                 // An empty one is none: a client that sends its session number sends a password field always.
@@ -616,7 +659,7 @@ impl Core {
                     self.send(from, &Msg::Refuse { reason: why.into() });
                     return;
                 }
-                self.join(from, name, key, Msg::hello_session(b), now)
+                self.join(from, name, key, Msg::hello_session(b), replaced, now)
             }
             // A late HELLO of an earlier start (one this session replaced): not ours to answer.
             (Msg::Hello { .. }, Some(id))
@@ -635,10 +678,7 @@ impl Core {
                     replaced.drain(..replaced.len() - REPLACED_KEPT);
                 }
                 self.drop_player(id, RECONNECTED);
-                self.join(from, name, key, Msg::hello_session(b), now);
-                if let Some(p) = self.by_addr.get(&from).and_then(|nid| self.players.get_mut(nid)) {
-                    p.replaced = replaced;
-                }
+                self.join(from, name, key, Msg::hello_session(b), replaced, now);
             }
             // Our WELCOME was lost, or a repeated HELLO of this start came late: say it again.
             (Msg::Hello { .. }, Some(id)) => self.welcome(from, id, now),
@@ -765,30 +805,46 @@ impl Core {
         }
     }
 
-    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, session: Option<u64>, now: u64) {
+    /// True, and the client told, if a ban keeps it out.
+    fn refuse_banned(&mut self, from: SocketAddr, name: &str, license: Option<&str>) -> bool {
+        let Some(ban) = self.bans.find(&identifiers_of(from, name, license), self.unix_time()) else { return false };
+        let (short, full) = Self::banned_refusal(ban);
+        self.log.push(format!("refused {from} ({name}): banned (#{})", ban.id));
+        self.out.push((from, Msg::refuse_with_text(&short, &full)));
+        true
+    }
+
+    /// A new client's HELLO, past the password: refused, kept connecting, or in.
+    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, session: Option<u64>, replaced: Vec<u64>, now: u64) {
         let license = key.map(|k| ident::license(&k));
+        let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
+        if self.refuse_banned(from, &name, license.as_deref()) {
+            return;
+        }
+        // Not "server full" yet: a resource may keep a queue with deferrals.
+        if self.ask {
+            return self.hold(from, name, license, session, replaced, now);
+        }
+        self.enter(from, name, license, session, replaced, None, now);
+    }
+
+    /// The player is in (WELCOME), unless the server is full.
+    #[allow(clippy::too_many_arguments)]
+    fn enter(&mut self, from: SocketAddr, name: String, license: Option<String>, session: Option<u64>, replaced: Vec<u64>, old: Option<u16>, now: u64) {
         // Coming back after a crash or a lost connection: the old session would linger until it times
         // out (TIMEOUT_MS), as a frozen copy that also takes a slot. FiveM drops it at once
         // ("Reconnecting"); so do we. Same install key AND same name, so two games on one PC (one
         // install, two names) do not throw each other out.
         if let Some(lic) = license.as_deref() {
-            let trimmed = name.trim();
-            let old: Vec<u16> = self
+            let ghosts: Vec<u16> = self
                 .players
                 .iter()
-                .filter(|(_, p)| p.addr != from && p.license.as_deref() == Some(lic) && p.name.eq_ignore_ascii_case(trimmed))
+                .filter(|(_, p)| p.addr != from && p.license.as_deref() == Some(lic) && p.name.eq_ignore_ascii_case(&name))
                 .map(|(&id, _)| id)
                 .collect();
-            for id in old {
+            for id in ghosts {
                 self.drop_player(id, RECONNECTED);
             }
-        }
-        let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
-        if let Some(ban) = self.bans.find(&identifiers_of(from, &name, license.as_deref()), self.unix_time()) {
-            let (short, full) = Self::banned_refusal(ban);
-            self.log.push(format!("refused {from} ({name}): banned (#{})", ban.id));
-            self.out.push((from, Msg::refuse_with_text(&short, &full)));
-            return;
         }
         if self.players.len() >= self.cfg.max {
             self.send(from, &Msg::Refuse { reason: "server full".into() });
@@ -824,11 +880,11 @@ impl Core {
                 license,
                 vehicles: false,
                 session,
-                replaced: Vec::new(),
+                replaced,
             },
         );
         self.say(&format!("{name} joined"));
-        self.script_in.push(ScriptIn::Joined { id, name });
+        self.script_in.push(ScriptIn::Joined { id, name, old });
         self.by_addr.insert(from, id);
         self.welcome(from, id, now);
     }
@@ -1318,6 +1374,7 @@ impl Core {
             self.drop_player(id, "timed out");
         }
         self.kicked.retain(|_, k| now < k.until);
+        self.connecting_step(now);
         self.vehicles_step(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);

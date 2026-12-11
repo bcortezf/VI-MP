@@ -31,6 +31,7 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 | Type | Name | Body | Direction, when |
 |---|---|---|---|
 | 1 | HELLO | u16 version (2), string name; then (each optional, in this order) u8 + install key, u8 + password, u64 session number | client: every 1 s until WELCOME or REFUSE |
+| 16 | CONNECTING | u64 the HELLO's session number (0: it had none), u16 + text (UTF-8, at most 512 bytes) | server: not let in yet (below); an older client ignores it |
 | 2 | MOVE | u16 net, u32 seq, u32 t, pose | client: 20 Hz, for each entity it owns; the server drops a seq not newer than the last |
 | 3 | BYE | (none) | client, on leaving |
 | 4 | PING | u64 client time (ms) | client: every 1 s (from its own thread: also keeps it alive) |
@@ -151,6 +152,16 @@ past it the event is ignored and takes one of `netEventFlood` (75, 300), past wh
 (128 KB a second, burst 384 KB): past it, "Reliable network event size overflow: <name>". A latent event counts
 only once it is whole, against `netEvent` and `netEventFlood` ("Unreliable network event overflow.", FiveM's
 words). Convars `rateLimiter_<name>_rate` and `_burst` set them.
+
+## Waiting to be let in
+
+A server with resources asks them about every new player (`playerConnecting`, `server/src/deferral.rs`) before it
+answers WELCOME. Meanwhile the player is *connecting*: no entity, no slot, a temporary id from 65000. While the
+resources defer, the server sends CONNECTING (a line `resource: message` for each one still at work), at once and
+again for each repeated HELLO. It ends with WELCOME or with REFUSE and the reason. A connecting player is given
+up after 20 s without a HELLO, and refused ("connection timed out") after `vimp_deferral_timeout` seconds (120).
+At most 32 connect at once, 4 from one address; past that a HELLO is not answered yet. "server full" is said
+only once the resources have let the player in, so that they can keep a queue.
 
 ## Putting players out
 
