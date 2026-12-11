@@ -52,8 +52,8 @@ copied.
 
 **Exists.** CfxLua (FiveM's Lua 5.4) on the server (mlua) and in `vimp.asi`, one state per resource, with the same prelude
 (`server/src/prelude.lua`). Threads (`CreateThread`, `Wait`, `SetTimeout`), basic promises, `Citizen.Await`,
-`Citizen.InvokeNative` with its result markers, `msgpack`, `json`, vectors as tables, `` `hash` `` literals and
-`debug`.
+`Citizen.InvokeNative` with its result markers and pointer values, `msgpack`, `json`, vectors as tables,
+`` `hash` `` literals and `debug.traceback`.
 
 **Possible and clear.**
 
@@ -79,6 +79,39 @@ use that syntax. Decided 2026-12-10; this is how it was done:
 extensions 20 to 23), `json.encode` writes them as an `{x, y, z}` object, and the client's natives take and return
 them. mlua does not know the type, so the server asks the prelude for the numbers (`__vimp_vecparts`). Matrices and
 the `glm` library are left out.
+
+### What client scripts can reach
+
+Client scripts come from the server a player joins, so `vimp.asi` treats them, and everything the server sends
+for them, as untrusted.
+
+- **Libraries** (`client/script_sandbox.cpp`): base, `coroutine`, `table`, `string`, `math`, `utf8`; `os` with
+  only `clock`, `date`, `time` and `difftime`; `debug` with only `traceback`. No `io`, `package`, `require`,
+  `dofile`, `loadfile`, `string.dump` or FFI. `load` reads text only: a binary chunk is refused whatever mode is
+  asked for.
+- **Names and paths** (`client/script_guard.h`): a resource name is 1 to 64 of `A-Z a-z 0-9 _ -` and not a
+  Windows device name (`CON`, `NUL`, `COM1`...); a blob with any other name is dropped (and said once in
+  `vimp.log`). The path of a file in a resource is relative, `/`-separated, with no empty, `.` or `..` part, no
+  `\`, `:`, control characters or device names; such a file is left out, and so is a `ui_page` that is not such a
+  path. The one file the client writes for scripts, `vimp-kvp-<resource>.txt` (`SetResourceKvp`), is checked
+  again after its path is resolved: it must stay in the data folder. `vimp nui` checks names and paths again.
+- **`scripts=0`** in `vimp.ini`: the client does not ask for scripts, and any script blob the server sends anyway
+  (files, start, stop, events, state, convars) is ignored, both in `vimp.cpp` and in the script host.
+- **Natives.** `Citizen.InvokeNative` calls only natives in the client's table (`natives_fivem.inc`), with the
+  table's argument types; an unknown id is an error. The table types an argument as int, hash, float, bool,
+  entity, vector3 or *any*, and *any* may be a value, a string or a pointer: the table cannot say which. So for
+  *any*, a pointer is only one the client made itself: a string (copied into a buffer of its own first, with spare
+  room) or `Citizen.PointerValueInt()`, `PointerValueIntInitialized(v)`, `PointerValueFloat()`,
+  `PointerValueFloatInitialized(v)` or `PointerValueVector()`, whose values after the call come back as extra
+  results, as in FiveM. A plain integer is a value, cut to its low 32 bits, as the game's script values are. A
+  string result (`Citizen.ResultAsString()` on an *any* result) is read only from committed, readable memory, at
+  most 4 KB.
+
+  **Limits.** Cutting integers to 32 bits keeps a script from naming addresses above 4 GB (where the game's image is
+  loaded), but an address below 4 GB can still be passed to a native that takes a pointer typed
+  *any*, and a native's *any* result is still given to the script as a number (which can be an address). A
+  native that writes through a pointer more than a string's spare room (64 bytes) can still write past it. Which
+  natives take pointers is not in the table; typing them there would close this.
 
 ### JavaScript
 
