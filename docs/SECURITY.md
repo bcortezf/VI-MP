@@ -58,6 +58,29 @@ Every program VI:MP starts is one of these, started with ordinary user rights.
   release's files from `https://github.com/bcortezf/VI-MP/releases/download/...` (GitHub redirects to its own
   download host). The request says `VI-MP-updater/<version>` as its user agent.
 
+#### Public server list (masterlist)
+
+This part applies only to versions that include the public server list (the Servers > Public tab and `sv_master`
+in `server.cfg`); versions without it never contact the masterlist.
+
+- **The launcher window** downloads the list with an HTTPS `GET https://masterlist.vimp.app/servers`, through
+  Windows' own `curl.exe`, with `VI-MP-launcher/<version>` as its user agent and nothing else in the request
+  (`cli/src/masterlist.rs`). It does so whenever the window is open, whichever tab is shown: once when it opens,
+  then again when the last try is a minute old, and on Refresh (at most every 5 seconds) (`fetch_public` in
+  `cli/src/window.rs`). Like any web server, the masterlist sees the IP address the request comes from.
+- It then asks every listed server (up to 500, IPv4 only) itself for its ping and player count, with the same small
+  UDP "info" requests as for your saved servers, every few seconds while the window is open (the same loop that
+  refreshes the whole list). Those servers, run by other people, see your IP address too.
+- `masterlist` in `config.ini` changes the address: another `https://` list, or a `file://` one, which keeps the
+  window off the Internet for this.
+- **A server you host** contacts the masterlist only with `sv_master 1` in `server.cfg`, which is off by default
+  (`server/src/master.rs`). It then posts, at start and about once a minute (sooner, but no more than every
+  15 seconds, if the masterlist asks for it), `https://masterlist.vimp.app/heartbeat` with exactly six fields:
+  `name`, `port`, `players`, `max_players`, `version` and `locked` (whether it asks for a password), with
+  `VI-MP-server/<version>` as its user agent. No user name, path or e-mail. The masterlist sees the server's public
+  IP address and lists it, with those fields, for anyone to see. `sv_masterUrl` in `server.cfg` sends it to another
+  `http(s)://` address instead.
+
 Nothing else is contacted: no analytics, no telemetry, no crash reporting, no accounts.
 
 ### Mod loading into the game
@@ -104,8 +127,9 @@ It never runs anything from the download other than the new `vimp.exe` it just i
 - **No drivers, no services, no scheduled tasks, no start-up entries.**
 - **No registry writes, no changes to `PATH`, no firewall rules.**
 - **No writes to `Program Files` or Windows' folders** (unless your game layer itself is installed there).
-- **No telemetry**: the only Internet address it contacts by itself is GitHub, for updates (turn them off with
-  `auto_update off`).
+- **No telemetry**: the only Internet addresses it contacts by itself are GitHub, for updates (turn them off with
+  `auto_update off`), and, in versions with the public server list, `masterlist.vimp.app` and the servers it lists
+  (see [Public server list](#public-server-list-masterlist)).
 - **No packers.** The programs are plain Rust and C++ builds (no UPX or other compression or obfuscation), with a
   version resource you can see in Properties > Details.
 
