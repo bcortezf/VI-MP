@@ -36,6 +36,7 @@
 #include "native_prompts.h"
 #include "scripts.h"
 #include "voice.h"
+#include "pending.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -136,6 +137,8 @@ struct Settings {
     bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
+    // Ported from other projects (pendingguard.h).
+    int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -175,6 +178,11 @@ int keyByName(std::string k) {
 namespace phone { bool command(const std::string& line); }
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
+namespace newcars {  // pendingguard.h
+bool room(const char* what);
+void made(Vehicle v);
+void beforeDelete(Vehicle v);
+}
 
 FILE* g_log = nullptr;
 const char* g_step = "";   // what tick() is doing now, for the "pause:" line
@@ -420,6 +428,10 @@ void loadSettings() {
         g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
     }
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
+    {
+        std::string pg = iniString("pending_guard", "1");
+        g_cfg.pendingGuard = pg == "0" ? 0 : pg == "watch" ? 2 : 1;
+    }
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -454,6 +466,7 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
+    logf("port options: pending_guard %s", g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0");
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -1781,7 +1794,10 @@ void deletePed(Remote& rm) {
     if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(rm.ped, TRUE, TRUE);
         Entity ref = rm.ped;  // the DELETE_* natives take the address of a reference and clear it
-        if (rm.kind == ENTITY_VEHICLE) vh::invoke<void>(0x73B58F071DF56F62ull, reinterpret_cast<Any>(&ref));  // DELETE_VEHICLE
+        if (rm.kind == ENTITY_VEHICLE) {
+            newcars::beforeDelete(rm.ped);
+            vh::invoke<void>(0x73B58F071DF56F62ull, reinterpret_cast<Any>(&ref));  // DELETE_VEHICLE
+        }
         else PED::DELETE_PED(reinterpret_cast<Any>(&ref));
         if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
             ref = rm.ped;
@@ -2037,6 +2053,10 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
                        : rm.model != 0xC90B5928E300DA7Full ? 0xC90B5928E300DA7Full : 0xAB8A9425D879B1C4ull;
         bool fallback = rm.spawnFails % 3 == 2;
         uint64_t model = fallback ? other : rm.model;
+        if (!newcars::room("a player's car copy")) {
+            rm.nextSpawnTry = now + 500;
+            return false;
+        }
         if (rm.spawnFails == 0) clearForCopy(id, p.pos);
         ++rm.spawnTries;
         char st[48];
@@ -2073,6 +2093,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     rm.carPlaced = false;  // put at its pose at once on the first frame (driveVehicle)
     rm.carPrevT = 0;
     rm.spawnFails = 0;
+    newcars::made(v);
     setState(id, rm, "made", after);
     if (fallback) logf("vehicle %u: its model 0x%016llX would not load; made 0x%016llX instead", id, (unsigned long long)rm.model,
                        (unsigned long long)model);
@@ -2643,6 +2664,8 @@ void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now);
 #include "animsync.h"
 namespace {
 
+#include "pendingguard.h"
+
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
         carControlsRemote(id, rm, now);
@@ -3188,7 +3211,7 @@ uint64_t pickCarModel() {
 Ped g_carMe;
 
 void carStep(Ped me) {
-    if (!g_carAsk) return;
+    if (!g_carAsk || !newcars::room("/car")) return;
     uint64_t model = g_carAsk == g_carAuto ? pickCarModel() : g_carAsk;
     g_carAsk = 0;
     if (!vh::invoke<BOOL>(0xD21824F5CAB09D98ull, model)) {  // IS_MODEL_A_VEHICLE
@@ -3218,6 +3241,7 @@ void carStep(Ped me) {
         ui::notice("/car", "the game would not make it", kit::kDanger);
         return;
     }
+    newcars::made(v);
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
     openDoors(v, "car command");
     vh::invoke<void>(0x61E3F9C208A4F29Dull, me, v, -1);  // SET_PED_INTO_VEHICLE, driver
@@ -3267,7 +3291,7 @@ int scriptCarResult(int ticket, Entity* out) {
 }
 
 void scriptCarStep() {
-    if (g_scriptCars.empty()) return;
+    if (g_scriptCars.empty() || !newcars::room("a resource's car")) return;
     ScriptCar c = g_scriptCars.front();
     g_scriptCars.pop_front();
     g_scriptCarMaking = c.ticket;
@@ -3276,6 +3300,7 @@ void scriptCarStep() {
         logf("script car %d: 0x%016llX is no vehicle model", c.ticket, (unsigned long long)c.model);
         c.state = -1;
     } else if (spawnVehicle(c.model, c.pos, c.heading, &c.out) && c.out.valid()) {
+        newcars::made(c.out);
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(c.out, TRUE, TRUE);
         c.state = 1;
         logf("script car %d: 0x%016llX made in %llu ms", c.ticket, (unsigned long long)c.model, (unsigned long long)(nowMs() - t0));
@@ -4758,6 +4783,8 @@ void tickBody() {
             drive(id, rm, nowMs());
         }
     }
+
+    newcars::step(now);
 
     // Diagnostics (hito 1): every 5 s, what the game says about us, the camera and each remote ped.
     static uint64_t lastDiag = 0;

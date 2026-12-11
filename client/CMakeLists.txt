@@ -115,6 +115,10 @@ target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(anim_test anim_test.cpp)
 target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)
 
+# pending_test: the game's pending vehicle table and reference pool as pending.h reads them, no game.
+add_executable(pending_test pending_test.cpp)
+target_compile_options(pending_test PRIVATE /W4 /EHsc /utf-8)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)

@@ -114,6 +114,11 @@ car_controls=0
 ; [jack guard:]
 jack_guard=1
 
+; pending_guard=1: the game lists each new car in a table of 100 until it has finished making it, and the 101st
+; hangs it. No car is asked for while 60 are listed, and a car of ours still listed 3 s after it appeared, or about
+; to be deleted, is taken off with the game's own function. watch: look and log only. 0: off. [pending guard:] [ref pool:]
+pending_guard=1
+
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
 ; than voice_vad (0..1). voice_range: metres you are heard at, until a resource (pma-voice) says.
