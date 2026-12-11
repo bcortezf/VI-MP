@@ -80,6 +80,33 @@ disable_phone=1
 phone_key=T
 phone_action=INPUT_PHONE
 
+; ---- Animation sync (vimp.log lines start with the name in brackets) ----
+; ped_guard=1: before any order to a remote player's ped, the game's own lookup says whether the ped has the parts
+; that order reads (a far ped is simplified and lacks them; the order would close the game). [ped guard:]
+ped_guard=1
+; enter_anim=1: a remote player getting into a car near you walks in with the animation (TASK_ENTER_VEHICLE),
+; and gets out with it (TASK_LEAVE_VEHICLE with leave_flags, 1 or 0); 0: put in and out at once. [enter anim:] [leave anim:]
+enter_anim=1
+leave_flags=1
+; Jumps: rising faster than jump_vz m/s on foot counts as a jump too (IS_PED_JUMPING misses some; 0: only it).
+; jump_mode=15: a remote jumps with TASK_JUMP and is left alone jump_hold_ms. [jump:] [jump test:]
+jump_vz=2.5
+jump_hold_ms=800
+; Stances of remote players, off by default: stance_sync=1 turns on all three, or each on its own:
+; down_sync (ragdoll or a fall over 1 s: knocked out until it gets up), duck_sync (ducking while still),
+; climb_sync (TASK_CLIMB when it climbs). [stance:]
+stance_sync=0
+; melee_sync=1: a remote player punching a player is played with the game's own fighting (TASK_COMBAT_PED, real AI:
+; it may hurt). Your punches are always sent. [melee:]
+melee_sync=0
+; car_controls=1: the driver's steering, throttle, brake and handbrake go with their car and are written into its
+; copy (the game's own controls store, under its script lock; each function is checked against the dump first).
+; car_controls=bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: off. [car controls:]
+car_controls=0
+; jack_guard=1: getting into a seat another player sits in, you go for a free seat instead of pulling them out.
+; [jack guard:]
+jack_guard=1
+
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
 ; than voice_vad (0..1). voice_range: metres you are heard at, until a resource (pma-voice) says.
@@ -115,6 +142,7 @@ dev=0
 ;record=1
 ; autotest=1 (with autotest_car, autotest_weapon, autotest_tp, autotest_bump, autotest_sweep, autotest_at):
 ; walks you through a fixed route and measures the mirror. observe=1: goes beside a remote player and measures it.
-; vista=1 and top_cam=<m>: a camera from above for the tests. jump_mode=test: each jump way in turn.
+; vista=1 and top_cam=<m>: a camera from above for the tests. jump_mode=test: each jump way in turn
+; (6, 7, 8, 9, 5 and 15).
 ;autotest=1
 ;observe=1

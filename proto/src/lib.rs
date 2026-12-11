@@ -96,12 +96,35 @@ pub const NODE_WEAPON: u8 = 3;
 pub const NODE_VEHICLE: u8 = 4;
 /// i16 health, u8 dead.
 pub const NODE_HEALTH: u8 = 5;
+/// u8 motion (MOTION_*), u8 bits (MB_*), u16 the vehicle being got into, i8 its seat (client/anim.h).
+pub const NODE_MOTION: u8 = 6;
+/// On a vehicle: i8 steering, u8 throttle, u8 brake, u8 handbrake (its driver's controls).
+pub const NODE_CONTROLS: u8 = 7;
 
 // Event kinds (things that happen at a moment).
 pub const EVENT_JUMP: u8 = 1;
 pub const EVENT_ENTER_VEHICLE: u8 = 2;
 pub const EVENT_LEAVE_VEHICLE: u8 = 3;
 pub const EVENT_SHOOT: u8 = 4;
+/// u8 phase (1 fights, 0 stops), u16 target net id (0: no one), u64 weapon, f32 x y z.
+pub const EVENT_MELEE: u8 = 5;
+
+// MOTION node: one exclusive state (the pose flags stay as they were).
+pub const MOTION_IDLE: u8 = 0;
+pub const MOTION_WALK: u8 = 1;
+pub const MOTION_RUN: u8 = 2;
+pub const MOTION_SPRINT: u8 = 3;
+pub const MOTION_JUMP: u8 = 4;
+pub const MOTION_FALL: u8 = 5;
+pub const MOTION_SWIM: u8 = 6;
+pub const MOTION_CLIMB: u8 = 7;
+pub const MOTION_RAGDOLL: u8 = 8;
+pub const MOTION_COVER: u8 = 9;
+pub const MOTION_VEHICLE: u8 = 10;
+pub const MOTION_DEAD: u8 = 11;
+/// MOTION bits: ducking; getting into the vehicle the node names.
+pub const MB_DUCK: u8 = 1;
+pub const MB_ENTERING: u8 = 2;
 
 // Pose flags: bits 0-1 the gait (0 still, 1 walk, 2 run, 3 sprint), then states.
 pub const GAIT_MASK: u8 = 3;
@@ -744,6 +767,48 @@ pub fn read_vehicle(d: &[u8]) -> Option<(u16, i8)> {
     Some((u16::from_le_bytes(d.get(0..2)?.try_into().ok()?), *d.get(2)? as i8))
 }
 
+/// MOTION node: the state, its bits, and the vehicle (net, seat) being got into (0: none).
+pub fn motion(state: u8, bits: u8, enter_net: u16, enter_seat: i8) -> Vec<u8> {
+    let mut v = vec![state, bits];
+    v.extend_from_slice(&enter_net.to_le_bytes());
+    v.push(enter_seat as u8);
+    v
+}
+
+pub fn read_motion(d: &[u8]) -> Option<(u8, u8, u16, i8)> {
+    let (state, bits) = (*d.first()?, *d.get(1)?);
+    let net = d.get(2..4).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    Some((state, bits, net, d.get(4).map_or(0, |b| *b as i8)))
+}
+
+/// CONTROLS node: steering -1..1 (left negative, as the game reads it), throttle, brake, handbrake 0..1.
+pub fn controls(steer: f32, throttle: f32, brake: f32, handbrake: f32) -> Vec<u8> {
+    let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    vec![(steer.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8, u(throttle), u(brake), u(handbrake)]
+}
+
+pub fn read_controls(d: &[u8]) -> Option<[f32; 4]> {
+    let b = d.get(0..4)?;
+    Some([b[0] as i8 as f32 / 127.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, b[3] as f32 / 255.0])
+}
+
+/// MELEE event data: phase (1 fights, 0 stops), the target's net id (0: no one), weapon, where the fighter is.
+pub fn melee(phase: u8, target: u16, weapon: u64, at: [f32; 3]) -> Vec<u8> {
+    let mut v = vec![phase];
+    v.extend_from_slice(&target.to_le_bytes());
+    v.extend_from_slice(&weapon.to_le_bytes());
+    v.extend(at.iter().flat_map(|f| f.to_le_bytes()));
+    v
+}
+
+pub fn read_melee(d: &[u8]) -> Option<(u8, u16, u64, [f32; 3])> {
+    let phase = *d.first()?;
+    let target = u16::from_le_bytes(d.get(1..3)?.try_into().ok()?);
+    let weapon = d.get(3..11).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    let f = |i: usize| d.get(11 + i * 4..15 + i * 4).map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
+    Some((phase, target, weapon, [f(0), f(1), f(2)]))
+}
+
 // ---- the reliable channel -------------------------------------------------------------------------
 
 /// The sending half of a reliable channel: items numbered from 1, sent again every `resend_ms`
@@ -1052,5 +1117,25 @@ mod tests {
         assert_eq!(c.rtt_ms, Some(10));
         assert_eq!(c.offset, Some(49_000));
         assert_eq!(c.server_now(3000), Some(52_000));
+    }
+
+    /// The animation sync's data, byte for byte as client/anim.h writes it (anim_test checks the same bytes).
+    #[test]
+    fn motion_controls_and_melee_data() {
+        let m = motion(MOTION_SPRINT, MB_DUCK | MB_ENTERING, 0x1234, -1);
+        assert_eq!(m, vec![3, 3, 0x34, 0x12, 0xFF]);
+        assert_eq!(read_motion(&m), Some((MOTION_SPRINT, 3, 0x1234, -1)));
+        assert_eq!(read_motion(&[MOTION_JUMP, 0]), Some((MOTION_JUMP, 0, 0, 0)));
+        assert_eq!(read_motion(&[1]), None);
+        let c = controls(-1.0, 0.5, 1.0, 0.0);
+        assert_eq!(c, vec![0x81, 128, 255, 0]);
+        let r = read_controls(&c).unwrap();
+        assert!((r[0] + 1.0).abs() < 0.01 && (r[1] - 0.5).abs() < 0.01 && r[2] == 1.0 && r[3] == 0.0);
+        assert_eq!(controls(3.0, 2.0, -1.0, 0.0)[0], 127);
+        let e = melee(1, 3, 0xA271_9263, [1.5, 0.0, -2.0]);
+        assert_eq!(e.len(), 23);
+        assert_eq!(read_melee(&e), Some((1, 3, 0xA271_9263, [1.5, 0.0, -2.0])));
+        assert_eq!(read_melee(&[0, 0, 0]), Some((0, 0, 0, [0.0; 3])));
+        assert_eq!(read_melee(&[1]), None);
     }
 }

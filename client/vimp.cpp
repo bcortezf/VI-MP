@@ -29,6 +29,7 @@
 #include "natives.h"
 #include "wire.h"
 #include "follow.h"
+#include "anim.h"
 #include "ui_kit.h"
 #include "scripts.h"
 #include "voice.h"
@@ -120,6 +121,16 @@ struct Settings {
     bool dev = false;                        // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
     bool debug = false;                      // debug=1: the panel and world marks
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
+    // Animation sync (animsync.h, anim.h).
+    bool pedGuard = true;                    // ped_guard=0: orders to remote peds without checking they can take them
+    bool enterAnim = true;                   // enter_anim=0: remote players are put in and out of vehicles at once
+    int leaveFlags = 1;                      // leave_flags: TASK_LEAVE_VEHICLE's flags for a remote getting out (1 or 0)
+    float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
+    int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
+    bool downSync = false, duckSync = false, climbSync = false;  // stance_sync=1 (all) or down_sync, duck_sync, climb_sync
+    bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
+    int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
+    bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -281,7 +292,7 @@ void loadSettings() {
                 &g_cfg.mirrorVehOffset[1]);
     g_cfg.record = iniString("record", "0") == "1";
     std::string jm = iniString("jump_mode", "5");
-    g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 15);  // 0-12, see kJumpWayCount
+    g_cfg.jumpMode = jm == "test" ? -1 : (jm == "off" ? -2 : std::atoi(jm.c_str()) % 16);  // 0-15, see kJumpWayCount
     g_cfg.debug = iniString("debug", "0") == "1";
     {
         // car_rot: how a remote car's copy is turned. rad (default): SET_ENTITY_ROTATION gets the pose's pitch, roll
@@ -383,6 +394,23 @@ void loadSettings() {
         std::string m = iniString("move", "lead");
         g_cfg.move = m == "set" ? follow::SET : (m == "task" ? follow::TASK : (m == "lead" ? follow::LEAD : follow::BLEND));
     }
+    g_cfg.pedGuard = iniString("ped_guard", "1") != "0";
+    g_cfg.enterAnim = iniString("enter_anim", "1") != "0";
+    g_cfg.leaveFlags = std::atoi(iniString("leave_flags", "1").c_str());
+    g_cfg.jumpVz = static_cast<float>(std::atof(iniString("jump_vz", "2.5").c_str()));
+    g_cfg.jumpHoldMs = std::max(100, std::atoi(iniString("jump_hold_ms", "800").c_str()));
+    {
+        bool all = iniString("stance_sync", "0") == "1";
+        g_cfg.downSync = iniString("down_sync", all ? "1" : "0") == "1";
+        g_cfg.duckSync = iniString("duck_sync", all ? "1" : "0") == "1";
+        g_cfg.climbSync = iniString("climb_sync", all ? "1" : "0") == "1";
+    }
+    g_cfg.meleeSync = iniString("melee_sync", "0") == "1";
+    {
+        std::string cc = iniString("car_controls", "0");
+        g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
+    }
+    g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -412,6 +440,11 @@ void loadSettings() {
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
          (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
          g_cfg.carPull, g_cfg.aheadMs, g_cfg.leadMs, (int)g_cfg.voice, (int)g_cfg.debug, (int)g_cfg.dev);
+    logf("anim options: ped_guard %d, enter_anim %d, leave_flags %d, jump_mode %d, jump_vz %.1f, jump_hold_ms %d, "
+         "down_sync %d, duck_sync %d, climb_sync %d, melee_sync %d, car_controls %s, jack_guard %d",
+         (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
+         (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
+         g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -531,6 +564,21 @@ struct Remote {
     uint64_t carSince = 0, carPrevT = 0;
     float carPrevZ = 0;
     bool carPlaced = false;
+    // Animation sync (animsync.h).
+    anim::MotionNode motion;           // its NODE_MOTION (an older client sends none)
+    bool haveMotion = false;
+    uint64_t motionAt = 0;
+    anim::BoardState board;            // getting in and out with the animation
+    bool guardBlocked = false;         // ped guard: it cannot take orders now
+    int guardBlocks = 0;
+    uint8_t stance = 0;                // 0 none, 1 down (knocked out), 2 ducking, 3 climbing
+    uint64_t stanceAt = 0, fallSince = 0, duckRenew = 0;
+    uint8_t prevMotion = 0;
+    anim::Melee melee;                 // its last EVENT_MELEE
+    bool meleeOn = false;
+    uint64_t meleeAt = 0, meleeTasked = 0;
+    anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
+    uint64_t controlsAt = 0;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -651,6 +699,24 @@ bool applyNode(Remote& rm, uint8_t node, const std::vector<uint8_t>& d) {
             std::memcpy(rm.aimAt, d.data() + 9, 12);
             rm.aimAtWhen = nowMs();
         }
+        return true;
+    }
+    if (node == anim::NODE_MOTION) {
+        anim::MotionNode m;
+        if (anim::readMotion(d, m)) {
+            bool special = m.motion >= anim::M_JUMP || (rm.haveMotion && rm.motion.motion >= anim::M_JUMP);
+            if (!rm.haveMotion || m.bits != rm.motion.bits || m.enterNet != rm.motion.enterNet || (special && m.motion != rm.motion.motion))
+                logf("%s: motion %s%s%s", rm.name.c_str(), anim::motionName(m.motion), (m.bits & anim::MB_DUCK) ? " ducking" : "",
+                     (m.bits & anim::MB_ENTERING) ? (" getting into vehicle " + std::to_string(m.enterNet) + " seat " +
+                                                     std::to_string(m.enterSeat)).c_str() : "");
+            rm.motion = m;
+            rm.haveMotion = true;
+            rm.motionAt = nowMs();
+        }
+        return true;
+    }
+    if (node == anim::NODE_CONTROLS) {
+        if (anim::readControls(d, rm.controls)) rm.controlsAt = nowMs();
         return true;
     }
     if (node == NODE_HEALTH && d.size() >= 3) {
@@ -2208,12 +2274,13 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
 // The jump test: ways of making a ped jump, tried in turn (this build's TASK_JUMP has no documented
 // arguments; in GTA V it was ped, usePlayerLaunchForce, doSuperJump, useFullSuperJumpForce).
 // Ways 0-3 (TASK_JUMP) did nothing in the first test (0 of 6); 4 and 5 are tried now.
-constexpr int kJumpWayCount = 15;
+constexpr int kJumpWayCount = 16;
 const char* kJumpWays[kJumpWayCount] = {"TASK_JUMP(ped,0)", "TASK_JUMP(ped,1)", "clear tasks + TASK_JUMP(ped,0)",
                                         "clear tasks + TASK_JUMP(ped,1,0,0)", "push up (SET_ENTITY_VELOCITY z 5.5)",
                                         "follow the sender's height (coords each frame)", "TASK_CLIMB(ped,0)",
                                         "_TASK_JUMP_2(ped, point ahead)", "_TASK_JUMP_2 + follow the height",
-                                        "TASK_CLIMB + follow the height"};
+                                        "TASK_CLIMB + follow the height", "10", "11", "12", "13", "14",
+                                        "move rate 1 + TASK_JUMP(ped,0), no clearing, hold jump_hold_ms"};
 struct JumpStats { int tried = 0, jumped = 0, anim = 0; } g_jumps[kJumpWayCount];
 uint32_t g_jumpTurn = 0;
 
@@ -2331,8 +2398,16 @@ void mirrorReport(uint64_t now) {
     m.since = now;
 }
 
+uint64_t currentWeapon(Ped me);
+void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
+void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now);
+}  // namespace
+#include "animsync.h"
+namespace {
+
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
+        carControlsRemote(id, rm, now);
         driveVehicle(id, rm, now);
         return;
     }
@@ -2345,7 +2420,17 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     }
     Pose p;
     if (!poseAt(rm, renderTime(rm, now), p)) return;
+    if (!remoteOrdersOk(id, rm, now)) {
+        // ped_guard: it would close the game with an order. Only put at its pose when far off (no part is read).
+        Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        if (std::hypot(p.pos[0] - c.x, p.pos[1] - c.y) > g_cfg.teleportM && !PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE)) {
+            bb(id, "guard-place", p.pos);
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, -1.0f);
+        }
+        return;
+    }
     applyWeapon(id, rm);
+    if (boardRemote(id, rm, now)) return;  // getting in or out with the animation: left alone
     if (seatPed(id, rm, now)) return;  // in a vehicle: the vehicle carries it
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     if (now - rm.lastReport >= 5000) {
@@ -2424,6 +2509,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         if (tdiff(rt, ev.t) > 2000) continue;
         ++rm.eventsPlayed;
         if (ev.kind == EVENT_JUMP) jumpNow = true;
+        if (ev.kind == anim::EVENT_MELEE) meleeEvent(id, rm, ev.data, now);
         if (ev.kind == EVENT_SHOOT) {
             rm.lastShot = now;
             if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) ++g_mtotal.shotsIn;
@@ -2438,10 +2524,12 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     }
     if (jumpNow && g_cfg.jumpMode == -2) jumpNow = false;  // jump_mode=off: remote jumps are not played at all
     if (jumpNow && now - rm.lastJump > 500 && !(p.flags & F_VEHICLE)) {
-        static const int kTry[] = {6, 7, 8, 9, 5};  // jump_mode=test: the candidates in turn
-        int way = g_cfg.jumpMode >= 0 ? g_cfg.jumpMode : kTry[g_jumpTurn++ % 5];
+        static const int kTry[] = {6, 7, 8, 9, 5, 15};  // jump_mode=test: the candidates in turn
+        int way = g_cfg.jumpMode >= 0 ? g_cfg.jumpMode : kTry[g_jumpTurn++ % 6];
         bb(id, "jump", p.pos, static_cast<float>(way));
-        if (way >= 13) {
+        if (way == 15) {
+            jumpWay15(id, rm);
+        } else if (way >= 13) {
             // 13-14: no clearing (the copy keeps its run: 11 and 12 jumped with the animation only while running,
             // 23:52/23:56); 13 _TASK_JUMP_2 to 1 s ahead now, 14 TASK_JUMP(ped, TRUE) now.
             rm.delayedJumpAt = now;
@@ -2477,7 +2565,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             TASK::_TASK_JUMP_2(rm.ped, to, Entity{});
         }
     }
-    if (now - rm.lastJump < 1200) {  // let the jump play: no walk order or stand-still over it
+    if (now - rm.lastJump < (rm.jumpWay == 15 ? static_cast<uint64_t>(g_cfg.jumpHoldMs) : 1200ull)) {  // let the jump play
         if (rm.jumpWay == 5 || rm.jumpWay == 8 || rm.jumpWay == 9) {
             // jump_place=coords: SET_ENTITY_COORDS every frame (with it the game crashed ~60 % of the runs; with
             // the copy not jumping, 0 of 3); nooffset: SET_ENTITY_COORDS_NO_OFFSET.
@@ -2489,6 +2577,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         }
         return;
     }
+
+    // Stances (down, ducking, climbing) and punches: while one plays, no walk order and no placing.
+    if (stanceRemote(id, rm, p, now)) return;
+    if (meleeRemote(id, rm, now)) return;
 
     // Where it is and how fast it falls (for blend: the vertical speed stays the game's).
     float zVel = 0;
@@ -4316,7 +4408,9 @@ void tickBody() {
         std::memcpy(g_prevPos, p.pos, sizeof g_prevPos);
         g_prevPosT = now;
         p.flags = stateFlags(me);
-        bool jumped = (p.flags & F_JUMP) && !(g_lastLocalFlags & F_JUMP);
+        // The jump: IS_PED_JUMPING or rising fast on foot (jump_vz); the motion node goes from here too.
+        bool jumped = false;
+        p.flags = ourMotion(me, p.flags, p.vel[2], now, jumped);
         g_lastLocalFlags = p.flags;
         if (g_myId >= 0) {
             Writer w(MOVE);
@@ -4359,7 +4453,12 @@ void tickBody() {
         recordPose(now, p, myModel);
         feedMirror(now, p, myModel);
     }
-    if (me.valid()) probe(me, now);
+    if (me.valid()) {
+        probe(me, now);
+        pedGuardInit(me);
+        meleeOurs(me, now);
+        carControlsOurs(me, now);
+    }
     // The reliable lane: items due (new, or not acked in 200 ms), and our ack of what came in.
     if (g_myId >= 0) g_relSend.due(now, 32, [](const Writer& w) { sendMsg(w); });
     if (g_relRecv.ackDue) {
@@ -4426,7 +4525,7 @@ void tickBody() {
         drawDebug(me, now);
     }
     entsStep(me, now);
-    seatStep(me, now);
+    if (!jackGuard(me, now)) seatStep(me, now);
     markStep(me);
     diagFrame(me, now);
 
