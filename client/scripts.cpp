@@ -1107,10 +1107,10 @@ int h_player_ped(lua_State* L) {
 }
 
 // ---- the game's prompts (native_prompts.h) --------------------------------------------------------------
-// UiPromptRegisterEnd also puts the prompt in VI:MP's prompt group, so the game draws it; UiPromptDelete
-// takes it out; a stopping resource's prompts are deleted. RDR2's Prompt* names work for every UiPrompt* one.
-constexpr uint64_t kPromptSetText = 0x62CFE87AB90C8339ull;  // (prompt, label hash): unnamed in the NativeDB
-constexpr uint64_t kPromptDelete = 0xB2EC30A6FF121772ull;   // _UI_PROMPT_DELETE
+// The UiPrompt* natives are the game's, by their GTA VI names. What the engine needs on top, VI:MP does
+// underneath: UiPromptRegisterEnd also puts the prompt in VI:MP's prompt group (so the game draws it),
+// UiPromptDelete takes it out, and a stopping resource's prompts are deleted.
+constexpr uint64_t kPromptDelete = 0xB2EC30A6FF121772ull;  // UI_PROMPT_DELETE
 
 const NativeDef* upNative(lua_State* L) { return static_cast<const NativeDef*>(lua_touserdata(L, lua_upvalueindex(1))); }
 Vm* upVm(lua_State* L) { return static_cast<Vm*>(lua_touserdata(L, lua_upvalueindex(2))); }
@@ -1127,31 +1127,14 @@ int l_prompt_delete(lua_State* L) {
     return callTyped(L, upNative(L), 1);
 }
 
-// PromptSetText(prompt, text): a game label's hash (a number), or a text of our own (a string; also what
-// CreateVarString gives).
+// UiPromptSetText(prompt, label): the native takes a game label's hash. VI:MP's extension: a string is the
+// text itself (the game has no native to add a label of our own). A string is never hashed here.
 int l_prompt_set_text(lua_State* L) {
     if (lua_type(L, 2) == LUA_TSTRING) {
-        lua_pushboolean(L, native_prompts::setText(static_cast<int>(argInt(L, 1)), lua_tostring(L, 2)));
-        return 1;
+        native_prompts::setText(static_cast<int>(argInt(L, 1)), lua_tostring(L, 2));
+        return 0;
     }
-    nativeInit(kPromptSetText);
-    push32(argInt(L, 1));
-    push32(argInt(L, 2));
-    nativeCall();
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-// CreateVarString(flags, "LITERAL_STRING", text) as RDR2 scripts write it: the text itself.
-int l_create_var_string(lua_State* L) {
-    int n = lua_gettop(L);
-    for (int i = n; i >= 1; --i)
-        if (lua_type(L, i) == LUA_TSTRING) {
-            lua_pushvalue(L, i);
-            return 1;
-        }
-    lua_pushstring(L, "");
-    return 1;
+    return callTyped(L, upNative(L), 1);
 }
 
 void deletePrompts(const std::string& owner) {
@@ -1164,22 +1147,16 @@ void deletePrompts(const std::string& owner) {
 
 int h_native(lua_State* L) {
     std::string name = luaL_checkstring(L, 1);
-    // RDR2's names: PromptX is UiPromptX.
-    if (name.rfind("Prompt", 0) == 0) name = "Ui" + name;
-    if (name == "UiPromptSetText") {
-        lua_pushcfunction(L, l_prompt_set_text);
-        return 1;
-    }
-    if (name == "CreateVarString") {
-        lua_pushcfunction(L, l_create_var_string);
-        return 1;
-    }
     const NativeDef* d = findNative(name.c_str());
     if (!d) { lua_pushnil(L); return 1; }
-    if (name == "UiPromptRegisterEnd" || name == "UiPromptDelete") {
+    lua_CFunction wrap = name == "UiPromptRegisterEnd" ? l_prompt_register_end
+                         : name == "UiPromptDelete"    ? l_prompt_delete
+                         : name == "UiPromptSetText"   ? l_prompt_set_text
+                                                       : nullptr;
+    if (wrap) {
         lua_pushlightuserdata(L, const_cast<NativeDef*>(d));
         lua_pushlightuserdata(L, vmOf(L));
-        lua_pushcclosure(L, name == "UiPromptDelete" ? l_prompt_delete : l_prompt_register_end, 2);
+        lua_pushcclosure(L, wrap, 2);
         return 1;
     }
     lua_pushlightuserdata(L, const_cast<NativeDef*>(d));

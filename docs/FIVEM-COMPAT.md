@@ -154,6 +154,43 @@ arguments between resources, and exports that wait (`Wait` inside).
 (`GET_ENTITY_COORDS` as `GetEntityCoords`), with types, vectors and handle translation. `Citizen.InvokeNative`
 accepts the GTA VI identifier.
 
+**As in the game.** The game's natives are exposed as GTA VI has them, nothing converted: GTA VI's names in
+FiveM's CamelCase (`UI_PROMPT_SET_VISIBLE` is `UiPromptSetVisible`), GTA VI's arguments, GTA VI's results. There
+are no aliases with GTA V's or RedM's names (no `PromptSetText`, no `CreateVarString`). What the community
+documents about GTA VI's natives works in VI:MP as written, and nobody takes a GTA V native for one that behaves
+the same. Natives the NativeDB leaves unnamed are `N_0x<hash>`, as in FiveM; when VI:MP works one out from the
+game's code, it gets its name in `tools/natives_vimp_names.json` (with how it was found) and
+`tools/gen_fivem_natives.py` puts it in the table. What is not a native stays FiveM's: events, exports, state bags,
+`fxmanifest.lua`. That is the framework, not a conversion.
+
+When the engine needs more than the natives to make something work, `vimp.asi` does it underneath, and the script
+calls the natives as one of the game's scripts would. The case so far is the game's prompts, below.
+
+**The game's prompts (`UiPrompt*`).** A script makes one as the game's scripts do:
+
+```lua
+local p = UiPromptRegisterBegin()
+UiPromptSetControlAction(p, GetHashKey('INPUT_ENTER'))  -- 0-3: the control's slot; 4: refused
+UiPromptSetText(p, 0x6C6FF39C)                          -- a game label's hash ("Omitir")
+UiPromptSetStandardMode(p, 1)
+UiPromptRegisterEnd(p)
+-- every frame: UiPromptIsJustPressed(p), UiPromptIsPressed(p), UiPromptHasHoldModeCompleted(p)...
+```
+
+- In GTA VI a prompt is drawn only if its group was added to the prompt manager that frame, and no native adds a
+  group: only the game's own systems do. So `vimp.asi` puts every prompt a script registered
+  (`UiPromptRegisterEnd`) into VI:MP's group and adds that group, every frame. `UiPromptDelete` takes it out, and a
+  resource that stops has its prompts deleted. This is checked against the game's bytes when `vimp.asi` starts; on
+  another game build, or if a check fails, it stays off and says so in `vimp.log` (the prompts are made, not shown).
+- `UiPromptSetText` is `0x62CFE87AB90C8339`, unnamed in the NativeDB; VI:MP named it from the game's code (see
+  `tools/natives_vimp_names.json`). The native takes a game label's hash. **VI:MP extension:** a string instead
+  of the hash is the text itself (`UiPromptSetText(p, 'Open the shop')`), since the game has no native to add a
+  label of its own.
+- `prompt_debug=1` in `vimp.ini` writes to `vimp.log` the state of the scripts' prompts (`ui=0` is drawn, any other
+  number is why not) and the label (hash and text) of every game prompt you come near, to find label hashes.
+- The game draws its prompts in the bottom right corner; VI:MP's voice chip sits above them.
+- Test resource: `vimp-server --cfg testdata\prompts\server.cfg` (resource `native-prompt`).
+
 **The real state.** Of 273 natives heavily used by resources, 169 exist (158 under the same name and 11 provided by
 VI:MP) and 104 do not exist under that name. The full list is in FIVEM-NATIVES.md. By group:
 
@@ -446,3 +483,9 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
    plus `MySQL.*`). Not built yet. Technical debt noted: full Node, for txAdmin and server resources in JavaScript.
 5. **`GetGameName()` answers `fivem`.** Done, with `IsVimp()`.
 6. **Lua: CfxLua.** Done, with native vectors; see section 1.
+
+2026-12-11:
+
+7. **The game's natives as they are.** GTA VI's names in CamelCase and GTA VI's arguments, with no GTA V or RedM
+   aliases, at least for now; see "As in the game" in section 4. What the engine needs on top is done by
+   `vimp.asi` underneath. The GTA V-named functions proposed above (`CreatePed`, `AddBlipForCoord`...) wait.
