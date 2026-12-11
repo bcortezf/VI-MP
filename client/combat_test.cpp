@@ -108,6 +108,45 @@ void reportedAndFollowed() {
     check(t.update(g, off, b, 160, false, 1100 + combat::kHitSumMs).damage == 0, "with damage_sync off nothing is sent");
 }
 
+void deaths() {
+    Stub g;
+    combat::Blame b;
+    combat::Config cfg;
+    cfg.death = true;
+    combat::HealthTrack t;
+    t.update(g, cfg, b, 200, false, 0);
+    combat::Outcome o = t.update(g, cfg, b, 0, true, 100);
+    check(o.killed && g.hp <= 0, "its player dies: the copy is killed here");
+    check(!t.update(g, cfg, b, 0, true, 5000).respawn && !t.update(g, cfg, b, 0, true, 5000).killed, "and stays down while its player is dead");
+    check(!t.update(g, cfg, b, 200, false, 6000).respawn, "its player alive again: not at once");
+    check(t.update(g, cfg, b, 200, false, 6000 + cfg.respawnMs).respawn, "but after a while: made again");
+    // Dead here from something else (a car, an explosion) while its player lives: made again too.
+    Stub h;
+    combat::HealthTrack th;
+    th.update(h, cfg, b, 200, false, 0);
+    h.hurt(500);
+    th.update(h, cfg, b, 200, false, 100);
+    check(h.hp <= 0, "a copy dead here is not brought back by setting its health");
+    check(th.update(h, cfg, b, 200, false, 100 + cfg.respawnMs).respawn, "it is made again once its player is still alive");
+    // A dead player's copy that the game will not kill (no health part): tried again each frame, never made again.
+    Stub k;
+    k.refuseSet = true;
+    combat::HealthTrack tk;
+    int tries = 0;
+    bool remade = false;
+    for (uint64_t ms = 0; ms < 3000; ms += 100) {
+        combat::Outcome ok = tk.update(k, cfg, b, 0, true, ms);
+        tries += ok.killed;
+        remade = remade || ok.respawn;
+    }
+    check(tries == 30 && k.hp == 200 && !remade, "a kill that does not take is tried again; a dead player's copy is not made again");
+    combat::Config off;
+    combat::HealthTrack to;
+    Stub d;
+    to.update(d, off, b, 0, true, 0);
+    check(d.hp == 200, "with death_sync off the copy is left alone");
+}
+
 void shotsBlame() {
     Stub g;
     combat::Blame b;
@@ -241,6 +280,7 @@ int main() {
     geometry();
     reportedAndFollowed();
     shotsBlame();
+    deaths();
     unheldOnce();
     ramsAndPunches();
     hurts();

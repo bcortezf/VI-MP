@@ -196,8 +196,9 @@ blobs: shots stay shown, nothing is hurt. Health and damage are in the game's ow
   resources running, the scripts' `weaponDamageEvent` (source the attacker; arguments the sender and a table with
   `hitGlobalId`, `hitGlobalIds`, `weaponType`, `weaponDamage`, `damageType` 3 and `willKill` false) can cancel
   it with CancelEvent. What is left goes to the victim alone as HURT, and its game takes the health off its player.
-- The victim's HEALTH node then tells everyone; a copy whose player is dead falls and stays down until its player
-  is alive again.
+- The victim's HEALTH node then tells everyone; a copy whose player is dead is killed and stays down until its
+  player is alive again, and is then made again where they are (`death_sync`). A copy that died here of something
+  else while its player lives is made again too.
 - SHOOT events of a player's own ped are relayed only within 20 a second (burst 30), with a finite target no
   farther than 1500 m from the shooter.
 

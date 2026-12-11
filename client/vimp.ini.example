@@ -171,6 +171,10 @@ hurt_apply=1
 ; shot_sync=1: another player's shot fires a bullet of 0 damage from their copy's gun hand to where theirs went (flash,
 ; sound, tracer, impacts here; the copy turns to it). It hurts nobody: their hits come as damage_sync. 0: only logged.
 shot_sync=1
+; death_sync=1: when a player dies, their copy here is killed and lies where it fell (no orders, not moved); when they
+; are alive again, or their copy died here of something else (a car, an explosion) while they live, it is made again
+; 1.5 s later where they are. 0: copies are left to the game.
+death_sync=1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder

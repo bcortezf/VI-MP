@@ -46,19 +46,22 @@ uintptr_t g_base = 0;
 struct Track {
     Ped ped;             // the copy these are about (made again: all starts over)
     combat::HealthTrack health;
-    int tamed = -1;      // -1 not yet, 0 invincible, 1 can be hurt
+    int tamed = -1;      // -1 not yet, 0 invincible, 1 can be hurt, 2 made mortal to die with its player
     uint64_t lastShot = 0;
+    Ped killedPed;       // the copy last killed for its player's death (logged once)
 };
 std::map<uint16_t, Track> g_tracks;
 
 Track& track(uint16_t id, Ped ped) {
     Track& t = g_tracks[id];
-    if (t.ped != ped) t = Track{ped, {}, -1, 0};
+    if (t.ped != ped) t = Track{ped, {}, -1, 0, {}};
     return t;
 }
 combat::Blame g_blame;
 combat::HurtCheck g_hurt;
-struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0; } g_n;
+struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0; } g_n;
+constexpr uint64_t kRespawnMs = 1500;  // a copy dead here while its player lives is made again after this (gecko-vimp)
+bool g_deathSaid = false;
 
 bool pvpOn() { return g_srv && g_rule != PVP_OFF; }
 
@@ -251,14 +254,39 @@ void step(Ped me, uint64_t now) {
             if (often(++g_n.hurtSet)) logf("combat: the game did not take a hurt: our health set to %d (%u so far)", want, g_n.hurtSet);
         }
     }
-    if (!g_cfg.damageSync || !pvpOn() || !g_myId) return;
-    noteMe(me, now);
-    uint64_t weapon = wsync::sendable(me, currentWeapon(me));
-    Vehicle car = PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) ? vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE) /* GET_VEHICLE_PED_IS_USING */ : Vehicle{};
+    bool report = g_cfg.damageSync && pvpOn();
+    if ((!report && !g_cfg.deathSync) || !g_myId) return;
+    if (g_cfg.deathSync && !g_deathSaid) {
+        g_deathSaid = true;
+        logf("death: on (death_sync=1): a dead player's copy falls and stays down; a copy dead here while its player lives "
+             "is made again after %u ms", kRespawnMs);
+    }
+    uint64_t weapon = 0;
+    Vehicle car{};
+    if (report) {
+        noteMe(me, now);
+        weapon = wsync::sendable(me, currentWeapon(me));
+        if (PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) car = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
+    }
     combat::Config cfg;
+    cfg.report = cfg.mirror = report;
+    cfg.death = g_cfg.deathSync;
+    cfg.respawnMs = kRespawnMs;
     for (auto& [id, rm] : g_remotes) {
         if (id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
         Track& t = track(id, rm.ped);
+        bool ownerDead = rm.haveHealth && rm.dead;
+        // About to be killed for its player's death: no longer invincible (it is made again, and tamed, when its player
+        // lives again).
+        if (ownerDead && g_cfg.deathSync && !ENTITY::IS_ENTITY_DEAD(rm.ped) && t.tamed != 1) {
+            ENTITY::SET_ENTITY_INVINCIBLE(rm.ped, FALSE);
+            t.tamed = 2;
+        }
+        if (!ownerDead && t.tamed == 2) {  // its player lives and it did not die: as it was
+            t.tamed = -1;
+            if (g_cfg.copyTarget) tame(id, rm);
+            else ENTITY::SET_ENTITY_INVINCIBLE(rm.ped, TRUE);
+        }
         GameCopy g;
         g.ped = rm.ped;
         g.me = me;
@@ -266,7 +294,19 @@ void step(Ped me, uint64_t now) {
         g.dmg = hasDamage(rm.ped);
         g.hp = hasHealth(rm.ped);
         int owner = rm.haveHealth ? rm.health : 0;
-        combat::Outcome o = t.health.update(g, cfg, g_blame, owner, rm.haveHealth && rm.dead, now);
+        combat::Outcome o = t.health.update(g, cfg, g_blame, owner, ownerDead, now);
+        if (o.killed && t.killedPed != rm.ped) {
+            t.killedPed = rm.ped;
+            if (often(++g_n.killed)) logf("death: player %u (%s) is dead: its copy falls and stays down (%u so far)", id, rm.name.c_str(), g_n.killed);
+        }
+        if (o.respawn) {
+            if (often(++g_n.respawned))
+                logf("death: player %u (%s) is alive but its copy is dead here: made again (%u so far)", id, rm.name.c_str(), g_n.respawned);
+            deletePed(rm);
+            rm.nextSpawnTry = now;
+            g_tracks.erase(id);
+            continue;
+        }
         if (o.unheld && often(++g_n.unheld))
             logf("combat: player %u (%s): its health %d did not hold on the copy (%u so far)", id, rm.name.c_str(), owner, g_n.unheld);
         if (o.damage > 0) {
@@ -320,6 +360,14 @@ void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
     if (often(++g_shots.played))
         logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0], at[1],
              at[2], w ? w : kDefaultGun, g_shots.played);
+}
+
+// ---- D4: a dead player's copy stays down --------------------------------------------------------------------------
+// death_sync=1. drive() asks first: the copy of a dead player that is dead here gets no orders and is not put at its
+// player's poses (it lies where it fell); the game's own death is left as it is.
+bool holdDead(uint16_t id, Remote& rm) {
+    return g_cfg.deathSync && id != kMirrorId && rm.kind == ENTITY_PLAYER && rm.spawned && rm.haveHealth && rm.dead &&
+           ENTITY::IS_ENTITY_DEAD(rm.ped);
 }
 
 }  // namespace csync

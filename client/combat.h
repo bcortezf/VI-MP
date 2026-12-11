@@ -184,6 +184,9 @@ struct CopyView {
 
 struct Config {
     bool report = true;   // damage we do to a copy is sent (damage_sync and the server takes hits)
+    bool mirror = true;   // a copy's health follows its player's
+    bool death = false;   // death_sync: dead there, killed here; dead here while its player lives, remade
+    uint64_t respawnMs = 1500;
 };
 
 // What became of a copy this frame.
@@ -192,6 +195,8 @@ struct Outcome {
     bool byCar = false;      // a car did most of it (sent with no weapon)
     bool recorded = false;   // the game's damage record named us for some of it
     bool unheld = false;     // its player's health was set on it and did not hold
+    bool killed = false;     // its player is dead: health 0 was set on it this frame
+    bool respawn = false;    // dead here kRespawnMs while its player lives: make it again
 };
 
 // A copy's health as we last left it, and its player's.
@@ -204,6 +209,8 @@ struct HealthTrack {
     uint32_t owed = 0, owedByCar = 0;
     bool owedRecorded = false, owing = false;
     uint64_t owedSince = 0;
+    bool dying = false;     // dead here while its player lives, since deadSince
+    uint64_t deadSince = 0;
 
     // One frame: damage we did (see Blame) noted and put back; its player's health (`ownerHealth`, 0 unknown) and
     // death (`ownerDead`) followed.
@@ -244,7 +251,7 @@ struct HealthTrack {
             owedRecorded = owing = false;
         }
         // Its player's health (alive only), set when it changes and again while this one differs.
-        if (ownerHealth > 0 && !ownerDead && haveHere && here != ownerHealth &&
+        if (cfg.mirror && ownerHealth > 0 && !ownerDead && haveHere && here != ownerHealth &&
             (!haveApplied || applied != ownerHealth || now >= retryAt) && !g.dead()) {
             haveApplied = true;
             applied = ownerHealth;
@@ -258,6 +265,32 @@ struct HealthTrack {
         }
         haveExpected = haveHere;
         expected = here;
+        // Death follows its player: dead there, killed here (it falls and stays down); dead here (a car, an
+        // explosion, a hit of ours its player lived through) while its player lives: made again after a while.
+        if (!cfg.death) return out;
+        bool deadHere = g.dead();
+        if (ownerDead) {
+            dying = false;
+            if (!deadHere) {
+                g.setHealth(0);
+                out.killed = true;
+                int back = 0;
+                haveExpected = g.health(back);
+                expected = back;
+            }
+            haveApplied = false;
+        } else if (deadHere) {
+            if (!dying) {
+                dying = true;
+                deadSince = now;
+            }
+            if (now - deadSince >= cfg.respawnMs) {
+                out.respawn = true;
+                *this = HealthTrack{};
+            }
+        } else {
+            dying = false;
+        }
         return out;
     }
 };
