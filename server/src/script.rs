@@ -320,10 +320,18 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "trigger_client",
-            lua.create_function(move |_, (name, target, args): (String, String, mlua::LuaString)| {
+            lua.create_function(move |lua, (name, target, args): (String, String, mlua::LuaString)| {
                 let target: i32 = target.trim().parse().unwrap_or(0);
                 if target != 0 {
-                    h.lock().unwrap().out.push(Out::ClientEvent { target, name, args: args.as_bytes().to_vec() });
+                    // The chat is VI:MP's own, not a resource: what a script says to it with
+                    // FiveM's chat:addMessage is shown there. The event is sent too.
+                    let said = match name.as_str() {
+                        "chat:addMessage" => chat_lines(lua, &args.as_bytes()),
+                        _ => Vec::new(),
+                    };
+                    let mut h = h.lock().unwrap();
+                    h.out.extend(said.into_iter().map(|line| Out::Chat { target, line }));
+                    h.out.push(Out::ClientEvent { target, name, args: args.as_bytes().to_vec() });
                 }
                 Ok(())
             })?,
@@ -883,6 +891,28 @@ impl Runtime {
     }
 }
 
+/// The lines of a `chat:addMessage` argument list: a string, or a table with `args` (the author
+/// first, when there is more than one). Colours and templates are left out.
+fn chat_lines(lua: &Lua, packed: &[u8]) -> Vec<String> {
+    let Ok(args) = luaval::unpack_args(lua, packed) else { return Vec::new() };
+    let text = |v: Value| lua.coerce_string(v).ok().flatten().map(|s| s.to_string_lossy().to_string());
+    let line = match args.into_iter().next() {
+        Some(Value::Table(t)) => {
+            let Ok(list) = t.get::<mlua::Table>("args") else { return Vec::new() };
+            let mut words: Vec<String> = list.sequence_values::<Value>().filter_map(|v| v.ok().and_then(text)).collect();
+            if words.len() > 1 {
+                let author = words.remove(0);
+                format!("{author}: {}", words.join(" "))
+            } else {
+                words.join(" ")
+            }
+        }
+        Some(v) => text(v).unwrap_or_default(),
+        None => return Vec::new(),
+    };
+    line.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
+}
+
 /// One string argument, packed as an argument list.
 /// msgpack of [sender, {damageType = 3, hitGlobalId = target, hitGlobalIds = {target}, weaponDamage = damage,
 /// weaponType = weapon, willKill = false}]: FiveM's weaponDamageEvent arguments, with the fields VI:MP has.
@@ -964,6 +994,37 @@ mod tests {
         let d = std::env::temp_dir().join(format!("vimp-script-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn chat_add_message_from_a_script_reaches_the_chat() {
+        let root = tmp("chat");
+        let r = res(
+            &root,
+            "talk",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 'server.lua'\n"),
+                (
+                    "server.lua",
+                    r#"
+                    TriggerClientEvent('chat:addMessage', -1, { color = { 1, 2, 3 }, args = { 'server', 'hi', 5 } })
+                    TriggerClientEvent('chat:addMessage', 7, 'just text')
+                    TriggerClientEvent('chat:addMessage', 7, { args = { "one\ntwo" } })
+                    TriggerClientEvent('chat:addMessage', 7, { color = { 1, 2, 3 } })
+                    "#,
+                ),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&r).unwrap();
+        rt.tick();
+        let said: Vec<(i32, String)> = rt
+            .take_out()
+            .into_iter()
+            .filter_map(|o| if let Out::Chat { target, line } = o { Some((target, line)) } else { None })
+            .collect();
+        let want = [(-1, "server: hi 5"), (7, "just text"), (7, "one"), (7, "two")];
+        assert_eq!(said, want.map(|(t, l)| (t, l.to_string())));
     }
 
     #[test]

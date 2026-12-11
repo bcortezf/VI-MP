@@ -71,6 +71,17 @@ The command runs once the script that asked has returned, so a resource may rest
 | Voice (Mumble* functions) | state only, no audio yet |
 | NUI (resource HTML pages) | done: a WebView2 window over the game (`docs/NUI.md`) |
 
+## The chat
+
+VI:MP's chat is part of VI:MP, not a resource. What a server script says to it with FiveM's
+`TriggerClientEvent('chat:addMessage', target, message)` is shown there: a string, or a table with `args` (the
+author first, when there is more than one). Colours and templates are not drawn, and a line is cut at 150
+characters. A client script's own `TriggerEvent('chat:addMessage', ...)` shows nothing yet.
+
+A line typed with a slash runs the command of that name that a **server** script registered
+(`RegisterCommand`); it needs ACE `command.<name>` when the command is restricted. Commands registered by client
+scripts do not run from the chat yet (key mappings and `ExecuteCommand` do run them).
+
 ## playerConnecting
 
 As in FiveM: `name`, `setKickReason` and `deferrals`, with `source` the temporary id of the player.
