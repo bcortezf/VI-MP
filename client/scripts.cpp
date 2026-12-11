@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 
+#include "nui.h"
 #include "scripts.h"
 #include "voice.h"
 
@@ -36,7 +37,9 @@ namespace {
 
 // proto/src/blob.rs
 enum : uint8_t { KIND_HELLO_SCRIPTS = 1, KIND_EVENT = 2, KIND_FILE = 3, KIND_START = 4, KIND_STOP = 5, KIND_STATE = 6, KIND_CONVAR = 7 };
-constexpr int kFromServer = 65535;  // `source` of an event from the server, as in FiveM
+constexpr int kFromServer = 65535;
+// The file that holds a resource's ui_page path (server/src/manager.rs, UI_PAGE_FILE).
+const char* const kUiPageFile = "__vimp_ui_page";  // `source` of an event from the server, as in FiveM
 
 struct NativeDef {
     const char* name;
@@ -1214,6 +1217,85 @@ int h_voice_talking(lua_State* L) {
     return 1;
 }
 
+// ---- NUI (nui.h) -------------------------------------------------------------------------------------
+int h_nui_message(lua_State* L) {
+    nui::message(vmOf(L)->name, luaL_checkstring(L, 1));
+    return 0;
+}
+int h_nui_focus(lua_State* L) {
+    nui::focus(vmOf(L)->name, lua_toboolean(L, 1) != 0, lua_toboolean(L, 2) != 0);
+    return 0;
+}
+int h_nui_reply(lua_State* L) {
+    size_t n = 0;
+    const char* s = luaL_checklstring(L, 2, &n);
+    nui::reply(static_cast<uint32_t>(luaL_checkinteger(L, 1)), std::string(s, n));
+    return 0;
+}
+int h_nui_has_page(lua_State* L) {
+    lua_pushboolean(L, nui::hasPage(vmOf(L)->name));
+    return 1;
+}
+
+// ---- entities the game makes over a few frames (CreateVehicle), and what takes pointers ---------------
+int h_spawn_vehicle(lua_State* L) {
+    if (!g_env.askVehicle) { lua_pushnil(L); return 1; }
+    int t = g_env.askVehicle(static_cast<uint64_t>(luaL_checkinteger(L, 1)), static_cast<float>(luaL_checknumber(L, 2)),
+                             static_cast<float>(luaL_checknumber(L, 3)), static_cast<float>(luaL_checknumber(L, 4)),
+                             static_cast<float>(luaL_optnumber(L, 5, 0.0)));
+    if (t <= 0) lua_pushnil(L);
+    else lua_pushinteger(L, t);
+    return 1;
+}
+// nil while it is being made, false if the game would not make it, else its handle.
+int h_spawn_result(lua_State* L) {
+    Entity e{};
+    int r = g_env.vehicleResult ? g_env.vehicleResult(static_cast<int>(luaL_checkinteger(L, 1)), &e) : -1;
+    if (r == 0) lua_pushnil(L);
+    else if (r < 0 || !e.valid()) lua_pushboolean(L, 0);
+    else lua_pushinteger(L, handleOf(e));
+    return 1;
+}
+// DELETE_ENTITY takes the reference by pointer (FiveM's Lua hides that).
+int h_delete_entity(lua_State* L) {
+    Entity e = entityOf(luaL_checkinteger(L, 1));
+    if (!e.valid()) return 0;
+    nativeInit(0xF7D1A79123E63D77ull);  // SET_ENTITY_AS_MISSION_ENTITY: the game deletes only its script's
+    nativePush64(e.a);
+    nativePush64(e.b);
+    nativePush64(1);
+    nativePush64(1);
+    nativeCall();
+    nativeInit(0x42E65B68B32C7387ull);  // DELETE_ENTITY
+    nativePush64(reinterpret_cast<uint64_t>(&e));
+    nativeCall();
+    return 0;
+}
+// GET_ENTITY_MODEL with the whole 64-bit key (the 'h' result keeps only 32 bits, as GTA V's hashes had).
+int h_entity_model(lua_State* L) {
+    Entity e = entityOf(luaL_checkinteger(L, 1));
+    if (!e.valid()) { lua_pushinteger(L, 0); return 1; }
+    nativeInit(0x6DEF2C9A2589560Cull);
+    nativePush64(e.a);
+    nativePush64(e.b);
+    const uint64_t* r = nativeCall();
+    lua_pushinteger(L, r ? static_cast<lua_Integer>(r[0]) : 0);
+    return 1;
+}
+// GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD from (x, y, z): the ground's height under it, or nil.
+int h_ground_z(lua_State* L) {
+    float z = 0;
+    Vector3 normal{};
+    nativeInit(0x9CE61954D5D63565ull);
+    pushVec(static_cast<float>(luaL_checknumber(L, 1)), static_cast<float>(luaL_checknumber(L, 2)), static_cast<float>(luaL_checknumber(L, 3)));
+    nativePush64(reinterpret_cast<uint64_t>(&z));
+    nativePush64(reinterpret_cast<uint64_t>(&normal));
+    const uint64_t* r = nativeCall();
+    if (r && (r[0] & 0xFF)) lua_pushnumber(L, z);
+    else lua_pushnil(L);
+    return 1;
+}
+
 int h_key_mapping(lua_State* L) {
     std::string cmd = luaL_checkstring(L, 1), mapper = luaL_checkstring(L, 2), key = luaL_checkstring(L, 3);
     std::transform(mapper.begin(), mapper.end(), mapper.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
@@ -1298,6 +1380,12 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
     // first, with its threads, handlers, commands and key mappings, and the new files run.
     if (findVm(name)) stopResource(name);
     logLine("scripts: starting " + name);
+    // Its page first (the prelude asks whether there is one), so that what its scripts send it waits in line.
+    {
+        auto& files = g_files[name];
+        auto pg = files.find(kUiPageFile);
+        if (pg != files.end()) nui::page(name, pg->second, files);
+    }
     auto vm = std::make_unique<Vm>();
     vm->name = name;
     lua_State* L = luaL_newstate();
@@ -1327,6 +1415,9 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         {"resources", h_resources}, {"joaat", h_joaat}, {"my_server_id", h_my_server_id},
         {"voice", h_voice}, {"voice_ptt", h_voice_ptt}, {"voice_talking", h_voice_talking},
         {"key_mapping", h_key_mapping}, {"raw_keymap", h_raw_keymap}, {"kvp_get", h_kvp_get}, {"kvp_set", h_kvp_set},
+        {"nui_message", h_nui_message}, {"nui_focus", h_nui_focus}, {"nui_reply", h_nui_reply},
+        {"nui_has_page", h_nui_has_page}, {"spawn_vehicle", h_spawn_vehicle}, {"spawn_result", h_spawn_result},
+        {"delete_entity", h_delete_entity}, {"ground_z", h_ground_z}, {"entity_model", h_entity_model},
     };
     lua_newtable(L);
     for (auto& f : fns) {
@@ -1407,6 +1498,7 @@ void stopResource(const std::string& name) {
     it = std::find_if(g_vms.begin(), g_vms.end(), [&](auto& v) { return v->name == name; });
     if (it == g_vms.end()) return;
     if ((*it)->kvpDirty) kvpSave(it->get());
+    nui::drop(name);
     lua_close((*it)->L);
     g_vms.erase(it);
     for (auto c = g_commands.begin(); c != g_commands.end();) c = c->second == name ? g_commands.erase(c) : std::next(c);
@@ -1425,6 +1517,7 @@ bool gameFocused() {
 void init(const Env& env, const std::string& dataDir) {
     g_env = env;
     g_dataDir = dataDir;
+    nui::init(env.nuiHost, env.log);
 }
 
 void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
@@ -1471,6 +1564,16 @@ void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
 }
 
 void tick() {
+    nui::poll([](const std::string& res, const std::string& name, const std::string& body, uint32_t id) {
+        Vm* vm = findVm(res);
+        if (!vm) return nui::reply(id, "");
+        callIn(vm, "__vimp_nui_call", [&](lua_State* L) {
+            lua_pushstring(L, name.c_str());
+            lua_pushlstring(L, body.data(), body.size());
+            lua_pushinteger(L, id);
+            return 3;
+        });
+    });
     if (g_vms.empty()) return;
     bool focused = gameFocused();
     for (size_t i = 0; i < g_keys.size(); ++i) {
@@ -1504,6 +1607,7 @@ void tick() {
 
 void reset() {
     while (!g_vms.empty()) stopResource(g_vms.back()->name);
+    nui::reset();
     g_files.clear();
     g_convars.clear();
     g_states.clear();

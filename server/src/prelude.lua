@@ -556,20 +556,85 @@ if not IS_SERVER then
 	function SetAudioSubmixEffectParamFloat() end
 	function SetAudioSubmixOutputVolumes() end
 
-	-- NUI (resource web pages): no browser in the game yet.
-	function SendNUIMessage() end
+	-- NUI: the resource's `ui_page` in a browser over the game (vimp.exe's WebView2, client/nui.cpp).
+	-- SendNUIMessage reaches the page as a `message` event; the page's fetch('https://<resource>/<name>', body)
+	-- calls the RegisterNUICallback of that name, with the body decoded as JSON and a function that answers it.
+	local nuiCallbacks = {}
+	local hasPage = host.nui_has_page and host.nui_has_page() or false
+	function SendNUIMessage(msg)
+		if not host.nui_message then return end
+		host.nui_message(type(msg) == 'string' and msg or json.encode(msg))
+	end
 	SendNuiMessage = SendNUIMessage
-	-- A resource's page would call back once loaded (pma-voice waits for 'uiReady'): with no page,
-	-- callbacks whose name says "ready" or "loaded" are called once, a second after they are set.
 	function RegisterNUICallback(name, cb)
+		nuiCallbacks[tostring(name)] = cb
+		-- With no page, a callback whose name says "ready" or "loaded" is called once, a second after it is set
+		-- (pma-voice waits for 'uiReady' from a page it would have had).
 		local n = tostring(name):lower()
-		if n:find('ready') or n:find('loaded') then
+		if not hasPage and (n:find('ready') or n:find('loaded')) then
 			SetTimeout(1000, function() cb({}, function() end) end)
 		end
 	end
-	RegisterNuiCallbackType = function() end
-	function SetNuiFocus() end
+	function RegisterNuiCallbackType() end
+	function __vimp_nui_call(name, body, id)
+		local cb = nuiCallbacks[name]
+		local answered = false
+		local function answer(r)
+			if answered then return end
+			answered = true
+			if r == nil then r = {} end
+			host.nui_reply(id, type(r) == 'string' and r or json.encode(r))
+		end
+		if not cb then return answer('') end
+		local data = {}
+		if body and body ~= '' then
+			local ok, v = pcall(json.decode, body)
+			data = ok and v or body
+		end
+		spawn(function() cb(data, answer) end, nil)
+	end
+	local nuiFocus, nuiCursor = false, false
+	function SetNuiFocus(focus, cursor)
+		nuiFocus, nuiCursor = focus and true or false, cursor and true or false
+		if host.nui_focus then host.nui_focus(nuiFocus, nuiCursor) end
+	end
 	function SetNuiFocusKeepInput() end
+	function IsNuiFocused() return nuiFocus or nuiCursor end
+	function IsNuiFocusKeepingInput() return false end
+
+	-- Entities FiveM makes in one call; GTA VI makes them over a few frames, so these wait (call them from a thread).
+	-- The model is the game's 64-bit key (GET_ENTITY_MODEL of a car shows one), not a GTA V name hash.
+	function CreateVehicle(model, x, y, z, heading)
+		if type(x) == 'table' or type(x) == 'vector3' then x, y, z, heading = x.x, x.y, x.z, y end
+		local ticket = host.spawn_vehicle(tonumber(model) or 0, x + 0.0, y + 0.0, z + 0.0, (heading or 0.0) + 0.0)
+		if not ticket then return 0 end
+		while true do
+			local r = host.spawn_result(ticket)
+			if r ~= nil then return r or 0 end
+			Wait(0)
+		end
+	end
+	function DeleteEntity(e) host.delete_entity(e) end
+	DeleteVehicle = DeleteEntity
+	DeletePed = DeleteEntity
+	DeleteObject = DeleteEntity
+	-- FiveM gives the ground's height as a second result.
+	function GetGroundZFor_3dCoord(x, y, z)
+		if type(x) == 'table' or type(x) == 'vector3' then x, y, z = x.x, x.y, x.z end
+		local g = host.ground_z(x + 0.0, y + 0.0, (z or 1000.0) + 0.0)
+		return g ~= nil, g or 0.0
+	end
+	GetGroundZFor3dCoord = GetGroundZFor_3dCoord
+	-- A model is a 64-bit key in GTA VI; the plain native keeps 32 bits of it.
+	function GetEntityModel(e) return host.entity_model(e) end
+	function GetVehiclePedIsIn(ped, last)
+		if last then
+			local f = nat('GetPlayersLastVehicle')
+			return f and f() or 0
+		end
+		if not IsPedInAnyVehicle(ped, false, false, false) then return 0 end
+		return GetVehiclePedIsUsing(ped, false)
+	end
 
 	-- Keys: RegisterKeyMapping('+cmd', desc, 'keyboard', 'LMENU') runs +cmd on press and -cmd on release.
 	function RegisterKeyMapping(cmd, desc, mapper, key) host.key_mapping(cmd, tostring(mapper or 'keyboard'), tostring(key or '')) end

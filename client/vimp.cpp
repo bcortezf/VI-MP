@@ -2893,10 +2893,75 @@ void carStep(Ped me) {
     logf("car command: 0x%016llX made in %llu ms, we drive it", (unsigned long long)model, (unsigned long long)(nowMs() - t0));
 }
 
-// The script fiber that waits frames for the game: /car's car and the remotes' copies (spawnJobStep).
+// CreateVehicle from resources (scripts.h askVehicle): made on spawnWorker's fiber too, in the order asked; the
+// script's thread waits for the result (vehicleResult). Made as mission entities, as /car's: once the player
+// sits in one, it is ours and goes to the others as any car of ours does (sendStage2).
+struct ScriptCar {
+    int ticket = 0;
+    uint64_t model = 0;
+    Vector3 pos{};
+    float heading = 0;
+    int state = 0;  // 0 asked, 1 made, -1 refused
+    Vehicle out{};
+};
+std::deque<ScriptCar> g_scriptCars;
+std::map<int, ScriptCar> g_scriptCarsDone;
+int g_scriptCarTicket = 0;
+
+int askScriptCar(uint64_t model, float x, float y, float z, float heading) {
+    if (g_scriptCars.size() > 8) return 0;
+    ScriptCar c;
+    c.ticket = ++g_scriptCarTicket;
+    c.model = model;
+    c.pos = vec(x, y, z);
+    c.heading = heading;
+    g_scriptCars.push_back(c);
+    return c.ticket;
+}
+
+int g_scriptCarMaking = 0;  // the ticket spawnVehicle is on: it left the queue but is not done
+
+int scriptCarResult(int ticket, Entity* out) {
+    auto f = g_scriptCarsDone.find(ticket);
+    if (f == g_scriptCarsDone.end()) {
+        if (ticket == g_scriptCarMaking) return 0;
+        for (auto& c : g_scriptCars)
+            if (c.ticket == ticket) return 0;
+        return -1;
+    }
+    *out = f->second.out;
+    int st = f->second.state;
+    g_scriptCarsDone.erase(f);
+    return st;
+}
+
+void scriptCarStep() {
+    if (g_scriptCars.empty()) return;
+    ScriptCar c = g_scriptCars.front();
+    g_scriptCars.pop_front();
+    g_scriptCarMaking = c.ticket;
+    uint64_t t0 = nowMs();
+    if (!vh::invoke<BOOL>(0xD21824F5CAB09D98ull, c.model)) {  // IS_MODEL_A_VEHICLE
+        logf("script car %d: 0x%016llX is no vehicle model", c.ticket, (unsigned long long)c.model);
+        c.state = -1;
+    } else if (spawnVehicle(c.model, c.pos, c.heading, &c.out) && c.out.valid()) {
+        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(c.out, TRUE, TRUE);
+        c.state = 1;
+        logf("script car %d: 0x%016llX made in %llu ms", c.ticket, (unsigned long long)c.model, (unsigned long long)(nowMs() - t0));
+    } else {
+        logf("script car %d: spawnVehicle 0x%016llX refused", c.ticket, (unsigned long long)c.model);
+        c.state = -1;
+    }
+    g_scriptCarsDone[c.ticket] = c;
+    g_scriptCarMaking = 0;
+    while (g_scriptCarsDone.size() > 32) g_scriptCarsDone.erase(g_scriptCarsDone.begin());  // never asked for
+}
+
+// The script fiber that waits frames for the game: /car's car, the scripts' cars and the remotes' copies (spawnJobStep).
 void spawnWorker() {
     while (true) {
         if (g_carAsk && g_carMe.valid()) carStep(g_carMe);
+        scriptCarStep();
         spawnJobStep();
         WAIT(0);
     }
@@ -4388,6 +4453,10 @@ void scriptMain() {
                     v.push_back({net, rm.name, rm.spawned ? rm.ped : Ped{}});
             return v;
         };
+        env.askVehicle = askScriptCar;
+        env.vehicleResult = scriptCarResult;
+        // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
+        env.nuiHost = iniString("nui_host", "");
         scripts::init(env, g_dir);
     }
     voiceStart();

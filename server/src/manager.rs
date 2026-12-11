@@ -40,6 +40,9 @@ struct Watch {
     seen: HashMap<String, (u64, Option<Instant>)>,
 }
 
+/// The name of the file that says a resource's `ui_page` to the client (client/nui.cpp).
+pub const UI_PAGE_FILE: &str = "__vimp_ui_page";
+
 /// The client side of a resource, read from disk: its files, and which of them are Lua scripts.
 /// Files that cannot be read go to `log` and are left out.
 pub fn client_resource(r: &Resource, log: &mut Vec<String>) -> ClientResource {
@@ -49,6 +52,11 @@ pub fn client_resource(r: &Resource, log: &mut Vec<String>) -> ClientResource {
             Ok(b) => files.push((r.name.clone(), f, b)),
             Err(e) => log.push(format!("resource {}: {f}: {e}", r.name)),
         }
+    }
+    // The client does not get the manifest: its `ui_page` (the resource's NUI page) goes as a file of its own,
+    // UI_PAGE_FILE, holding the page's path. An older client keeps it as a file no script asks for.
+    if let Some(page) = r.manifest.first("ui_page") {
+        files.push((r.name.clone(), UI_PAGE_FILE.to_string(), page.into_bytes()));
     }
     let scripts = r.client_scripts().into_iter().filter(|s| s.ends_with(".lua")).collect();
     ClientResource { name: r.name.clone(), files, scripts }
@@ -328,6 +336,23 @@ mod tests {
         let f = root.join(p);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(f, s).unwrap();
+    }
+
+    #[test]
+    fn ui_page_goes_to_the_client_as_a_file() {
+        let d = tmp("uipage");
+        write(&d, "menu/fxmanifest.lua", "fx_version 'cerulean'\nclient_script 'cl.lua'\nui_page 'html/index.html'\nfiles { 'html/index.html' }\n");
+        write(&d, "menu/cl.lua", "print('hi')");
+        write(&d, "menu/html/index.html", "<p>menu</p>");
+        let r = crate::resources::Resource::load("menu", &d.join("menu")).unwrap();
+        let mut log = Vec::new();
+        let cr = client_resource(&r, &mut log);
+        assert!(log.is_empty(), "{log:?}");
+        let page = cr.files.iter().find(|(_, p, _)| p == UI_PAGE_FILE).expect("the ui_page file");
+        assert_eq!(page.2, b"html/index.html");
+        assert!(cr.files.iter().any(|(_, p, _)| p == "html/index.html"));
+        assert_eq!(cr.scripts, vec!["cl.lua"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn prints(rt: &mut Runtime) -> Vec<String> {

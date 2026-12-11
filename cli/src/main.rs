@@ -20,6 +20,8 @@ mod ini;
 mod runtime;
 mod update;
 #[cfg(windows)]
+mod nui;
+#[cfg(windows)]
 mod window;
 
 use std::collections::BTreeMap;
@@ -846,6 +848,10 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         env.insert("VIMP_NAME".into(), n.clone());
     }
     env.insert("VIMP_FREEROAM".into(), if freeroam { "1" } else { "0" }.into());
+    // vimp.asi starts this vimp.exe (`vimp nui`) to show resource pages.
+    if let Ok(me) = std::env::current_exe() {
+        env.insert("VIMP_NUI_HOST".into(), me.display().to_string());
+    }
     for (k, v) in vimp {
         env.insert(k, v);
     }
@@ -1320,6 +1326,12 @@ fn main() -> ExitCode {
         "bots" => run_beside("vimp-bot.exe", &a.0.clone()),
         "config" => cmd_config(&mut ctx, &mut a),
         "update" | "upgrade" => cmd_update(&ctx, &mut a),
+        // Started by vimp.asi for resource pages (cli/src/nui.rs); not for people.
+        #[cfg(windows)]
+        "nui" => match nui::run(&a.0) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
         "window" | "ui" => {
             a.done();
             open_window(false)

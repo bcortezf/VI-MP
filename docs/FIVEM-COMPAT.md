@@ -20,7 +20,7 @@ from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` genera
 | FiveM's own functions | 122 of 388 | Those that do not depend on the game are possible. Entity ones depend on sync |
 | State bags | Player, global, entity | Fully possible |
 | Resources | `fxmanifest`, `server.cfg`, hot `restart`/`ensure`/`start`/`stop`/`refresh` | Possible. Missing: manifest as real Lua, cached download |
-| NUI | Empty functions | Possible with an embedded browser. One has to be chosen |
+| NUI | WebView2 window over the game: `ui_page`, messages, callbacks, focus | Done for menus and HUDs. No DUI, no exclusive fullscreen |
 | Voice | Functions that only keep state | Possible with our own voice. It will not be real Mumble |
 | Entities and OneSync | Players synced by hand | Partial. There is no game netcode: each thing is synced separately |
 | ACE permissions | Done | Complete |
@@ -276,8 +276,11 @@ unchanged. `IsVimp()` answers `true` for those who want to tell the difference.
 
 ## 7. NUI
 
-**Exists.** Nothing real. `SendNUIMessage`, `SetNuiFocus` and `RegisterNUICallback` do nothing, except calling once
-the callbacks that look like "ready".
+**Exists** (option 1 below, `docs/NUI.md`). A resource's `ui_page` shows in a transparent WebView2 window that
+`vimp.exe nui` keeps over the game's window. `SendNUIMessage` (a `message` event in the page), `RegisterNUICallback`
+(the page's `fetch` or `XMLHttpRequest` to `https://<resource>/<name>`), `SetNuiFocus`, `IsNuiFocused` and
+`GetParentResourceName()` in the page work. Missing: DUI, `nui://` URLs, `SendLoadingScreenMessage`, and
+`SetNuiFocusKeepInput` (accepted, ignored). With no page, callbacks that look like "ready" are still called once.
 
 **How it is in FiveM.** A Chromium (CEF) inside the game draws the pages of every resource over the picture.
 `ui_page` declares the page, `SendNUIMessage` sends it a message, the page answers with
@@ -427,7 +430,7 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 3. The server's entity registry, network identifiers and routing buckets.
 4. CfxLua with native vectors: done.
 5. Native `oxmysql` and `PerformHttpRequest`.
-6. NUI with WebView2.
+6. NUI with WebView2: done (`docs/NUI.md`).
 7. Emulated natives in batches: entity creation, blips, text and markers, controls.
 8. JavaScript with Node. Then, txAdmin.
 
