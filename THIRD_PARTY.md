@@ -1,6 +1,7 @@
 # Third-party notices
 
-VI:MP's own code is MIT (`LICENSE`). It includes or builds on the following.
+VI:MP's own code is under the GNU General Public License, version 3 or later (`LICENSE`). It includes or builds on
+the following.
 
 ## Included in this repository
 

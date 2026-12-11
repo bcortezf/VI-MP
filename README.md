@@ -107,7 +107,14 @@ The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their fire
 
 ## License
 
-MIT for this code (`LICENSE`). What it builds on (full notices in `THIRD_PARTY.md`):
+Copyright (C) 2026 VI:MP contributors.
+
+VI:MP is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It
+comes with no warranty; see `LICENSE` for the full text. Releases published before this change were under the MIT
+license and stay under it.
+
+What it builds on (full notices in `THIRD_PARTY.md`):
 
 - ViceHook, MIT (Ethan Aldrich; `larp-support` branch by ACDevkit). Not included: build it yourself.
 - CfxLua (Lua 5.4 with FiveM's syntax, from citizenfx/lua) and GLM, MIT, in `third_party/cfxlua`.

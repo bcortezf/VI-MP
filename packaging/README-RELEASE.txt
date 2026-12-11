@@ -93,5 +93,6 @@ The server uses port 7788: UDP for the game (and voice), TCP on the same number 
 Allow vimp-server.exe in the Windows firewall (Windows asks once). Players outside your network need
 UDP 7788 and TCP 7788 forwarded on your router, or a VPN such as Tailscale/ZeroTier/Radmin VPN with its IP.
 
-More: https://github.com/bcortezf/VI-MP
+VI:MP is free software under the GNU General Public License, version 3 or later (see LICENSE).
+Source code and more: https://github.com/bcortezf/VI-MP
 Not affiliated with Rockstar Games or Take-Two Interactive.

@@ -2,7 +2,7 @@
 name = "vimp-bot"
 version = "0.2.5-beta.3"
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 vimp-proto = { path = "../proto" }
