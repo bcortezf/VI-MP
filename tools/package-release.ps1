@@ -64,7 +64,7 @@ foreach ($f in 'OFL-Barlow.txt', 'OFL-BarlowCondensed.txt', 'OFL-MrDafoe.txt') {
 $cfg = [IO.File]::ReadAllText("$root\testdata\example\server.cfg") -replace "`r`n", "`n"
 $cfg = $cfg -replace '(?m)^# Example: .*$', '# Example: vimp-server --cfg server\server.cfg --bind 0.0.0.0:7788'
 [IO.File]::WriteAllText("$dir\server\server.cfg", ($cfg -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
-foreach ($resource in 'hello', 'sessionmanager', 'hardcap', 'playerblips') {
+foreach ($resource in 'hello', 'sessionmanager', 'spawnmanager', 'hardcap', 'playerblips') {
   $from = "$root\testdata\example\resources\$resource"
   Get-ChildItem $from -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($from.Length + 1)
