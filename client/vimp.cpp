@@ -87,6 +87,8 @@ struct Settings {
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
+    float carLift = 2.0f;                    // car_lift: the same up and down, for a copy on its wheels (1/s; 0: off)
+    bool autotestEnter = false;              // autotest_enter=1: makes a car and gets into it again and again (F, a task)
     // players_only=1 (default): no people or traffic of the game's own, so what moves is players (population.h).
     bool playersOnly = true;
     // Voice chat (docs/VOICE.md).
@@ -405,7 +407,9 @@ void loadSettings() {
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
     g_cfg.playersOnly = iniString("players_only", "1") != "0";
     g_cfg.autotestBump = iniString("autotest_bump", "0") == "1";
+    g_cfg.carLift = std::clamp(static_cast<float>(std::atof(iniString("car_lift", "2").c_str())), 0.0f, 10.0f);
     g_cfg.autotestCar = iniString("autotest_car", "0") == "1";
+    g_cfg.autotestEnter = iniString("autotest_enter", "0") == "1";
     g_cfg.carTry = iniString("car_try", "last");
     g_cfg.carRayFlags = std::atoi(iniString("car_ray_flags", "2").c_str());
     g_cfg.autotestWeapon = iniString("autotest_weapon", "0") == "1";
@@ -1150,6 +1154,10 @@ bool guardedDoorOpen(Vehicle v, int door, bool& open) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+namespace freeroam {
+std::string intruderText(uint64_t now);
+void setKillMs(int ms);
+}
 uint16_t netOfLocal(Vehicle v) {
     for (auto& [n, rm] : g_remotes)
         if (rm.kind == ENTITY_VEHICLE && rm.spawned && rm.ped == v && n < 0xFF00) return n;
@@ -1165,6 +1173,8 @@ void enterWatch(Ped me, uint64_t now, Vehicle v, int seat, bool inCar) {
         int seat = -3, lock = -1;
         uint64_t since = 0;
         bool locked = false, ragdoll = false, jumping = false, climbing = false;
+        bool enterKey = false, moveKey = false;  // F or E, W A S D: seen down while getting in
+        uint64_t enterKeyUp = 0;                 // when F and E were both up again
     } w;
     static struct {
         bool on = false;
@@ -1188,6 +1198,12 @@ void enterWatch(Ped me, uint64_t now, Vehicle v, int seat, bool inCar) {
             flagsBroken = true;
             logf("seat: reading the ped's flags failed (guarded); the enter lines go without them");
         }
+        // The keys (larp's controls.ini: enter_vehicle = F, E; W A S D move), as Windows has them.
+        bool ek = (GetAsyncKeyState('F') & 0x8000) || (GetAsyncKeyState('E') & 0x8000);
+        if (ek) w.enterKey = true, w.enterKeyUp = 0;
+        else if (w.enterKey && !w.enterKeyUp) w.enterKeyUp = now;
+        for (int k : {'W', 'A', 'S', 'D'})
+            if (GetAsyncKeyState(k) & 0x8000) w.moveKey = true;
         w.locked |= l;
         w.ragdoll |= r;
         w.jumping |= j;
@@ -1205,10 +1221,14 @@ void enterWatch(Ped me, uint64_t now, Vehicle v, int seat, bool inCar) {
             std::string ours = g_enterStopBy && g_enterStopAt >= w.since ? g_enterStopBy : "nothing";
             int lock = -1;
             if (ENTITY::DOES_ENTITY_EXIST(w.veh)) guardedLockStatus(w.veh, lock);
+            char keys[96];
+            if (!w.enterKey) snprintf(keys, sizeof keys, "F/E not seen down, W A S D %d", w.moveKey);
+            else if (w.enterKeyUp) snprintf(keys, sizeof keys, "F/E up after %llu ms, W A S D %d", (unsigned long long)(w.enterKeyUp - w.since), w.moveKey);
+            else snprintf(keys, sizeof keys, "F/E still down, W A S D %d", w.moveKey);
             logf("seat: enter cancelled after %llu ms: vehicle %u seat %d | server: %s | our code: %s | game: doors lock "
-                 "status %d (then %d), trying a locked car %d, ragdoll %d, jumping %d, climbing %d",
+                 "status %d (then %d), trying a locked car %d, ragdoll %d, jumping %d, climbing %d | keys: %s | story script: %s",
                  (unsigned long long)took, w.net, w.seat, server.c_str(), ours.c_str(), w.lock, lock, w.locked, w.ragdoll,
-                 w.jumping, w.climbing);
+                 w.jumping, w.climbing, keys, freeroam::intruderText(now).c_str());
         }
         w.on = false;
     }
@@ -2267,6 +2287,9 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         // Its own fall or climb, from its height last frame (this build has no GET_ENTITY_VELOCITY in our table).
         float own = rm.carPrevT && now > rm.carPrevT ? (cur.z - rm.carPrevZ) * 1000.f / static_cast<float>(now - rm.carPrevT) : 0.f;
         vz = std::fabs(dz) > 1.0f ? p.vel[2] + dz * pull : wheels ? own : own - 9.8f * 0.033f;  // near: its wheels, else gravity
+        // Beta 4c: moving, the copy rode about 8 cm lower than its driver's car (a wheel sunk in the road): on its
+        // wheels nothing took it to its pose's height. Now a gentle pull there, 2/s and 1 m/s at most, past 5 cm.
+        if (std::fabs(dz) <= 1.0f && wheels && std::fabs(dz) > 0.05f) vz += std::clamp(dz * g_cfg.carLift, -1.0f, 1.0f);
     }
     if (!still) vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
     rm.carPrevZ = cur.z;
@@ -4193,6 +4216,127 @@ void sweepStep(Ped me, uint64_t now) {
     if (g_sw.phase == 3) return sweepDone("found a car model");
 }
 
+// autotest_enter=1: /car's first model is made (we sit in it), we get out, and then get in again and again, each way
+// a few times: by a task (no key) and with F (larp: enter_vehicle = F, E), the game's phone blocked or not, the
+// story's script looked for once a second (as before 0.2.7) or every frame. "entertest: ..." says how each try ended;
+// "seat: enter cancelled ..." has the rest. The game's window must be in front for the keys.
+struct EnterWay {
+    const char* name;
+    int tries;
+    bool key, phoneOff;
+    int killMs;
+    int holdMs;
+};
+const EnterWay kEnterWays[] = {
+    {"task, story script every 1000 ms", 4, false, true, 1000, 0},
+    {"F 120 ms, phone blocked, story script every 1000 ms", 6, true, true, 1000, 120},
+    {"F 120 ms, phone free, story script every 1000 ms", 6, true, false, 1000, 120},
+    {"F 120 ms, phone blocked, story script every frame", 6, true, true, 0, 120},
+    {"task, story script every frame", 4, false, true, 0, 0},
+    {"F 120 ms, phone free, story script every frame", 4, true, false, 0, 120},
+    {"F held 1500 ms, phone blocked, story script every frame", 4, true, true, 0, 1500},
+};
+constexpr int kEnterWayCount = sizeof kEnterWays / sizeof kEnterWays[0];
+struct EnterTest {
+    int phase = 0, way = 0, tryN = 0;
+    uint64_t until = 0, since = 0, tryAt = 0;
+    int ok[kEnterWayCount] = {}, n[kEnterWayCount] = {};
+    bool phoneWas = true;
+} g_et;
+
+void enterTestStep(Ped me, uint64_t now) {
+    if (!g_et.since) {
+        g_et.since = now;
+        g_et.phoneWas = g_phoneOff;
+    }
+    if (now < g_et.until) return;
+    bool inCar = PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
+    switch (g_et.phase) {
+    case 0:  // once the world has loaded: /car
+        if (now - g_et.since < 25000) return;
+        logf("entertest: starting (game window in front: %d): making a car", gameInFront() ? 1 : 0);
+        g_carAsk = kCarModels[0];
+        g_et.phase = 1;
+        g_et.until = now + 1000;
+        g_et.tryAt = now;
+        return;
+    case 1:  // in it (carStep puts us there): out
+        if (!inCar) {
+            if (now - g_et.tryAt > 90000) {
+                logf("entertest: no car in 90 s; stopped");
+                logf("autotest: done | whole run: mirror off avg 0.00 m, max 0.00 m, along the motion +0.00 m, placed 0 | jumps:");
+                g_at.done = true;
+            }
+            return;
+        }
+        g_at.car = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
+        logf("entertest: in the car; getting out in 3 s");
+        g_et.phase = 2;
+        g_et.until = now + 3000;
+        return;
+    case 2:  // get out, then stand beside it
+        if (inCar) {
+            TASK::TASK_LEAVE_ANY_VEHICLE(me, 0, 0);
+            g_et.until = now + 4000;
+            return;
+        }
+        g_et.phase = 3;
+        g_et.until = now + 4000;  // past seatStep's 1.5 s after getting out, and standing
+        return;
+    case 3: {  // the next try
+        while (g_et.way < kEnterWayCount && g_et.tryN >= kEnterWays[g_et.way].tries) {
+            logf("entertest: way '%s': got in %d of %d", kEnterWays[g_et.way].name, g_et.ok[g_et.way], g_et.n[g_et.way]);
+            ++g_et.way;
+            g_et.tryN = 0;
+        }
+        if (g_et.way >= kEnterWayCount) {
+            g_phoneOff = g_et.phoneWas;
+            std::string all;
+            for (int k = 0; k < kEnterWayCount; ++k) all += " | " + std::string(kEnterWays[k].name) + ": " + std::to_string(g_et.ok[k]) + "/" + std::to_string(g_et.n[k]);
+            logf("entertest: done%s", all.c_str());
+            logf("autotest: done | whole run: mirror off avg 0.00 m, max 0.00 m, along the motion +0.00 m, placed 0 | jumps:");
+            g_at.done = true;
+            return;
+        }
+        if (!g_at.car.valid() || !ENTITY::DOES_ENTITY_EXIST(g_at.car)) {
+            logf("entertest: the car is gone; stopped");
+            g_at.done = true;
+            return;
+        }
+        const EnterWay& w = kEnterWays[g_et.way];
+        g_phoneOff = w.phoneOff;
+        freeroam::setKillMs(w.killMs);
+        Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE), c = ENTITY::GET_ENTITY_COORDS(g_at.car, FALSE);
+        ++g_et.tryN;
+        ++g_et.n[g_et.way];
+        g_et.tryAt = now;
+        logf("entertest: way '%s' try %d: %.1f m from the car, window in front %d", w.name, g_et.tryN,
+             std::hypot(at.x - c.x, at.y - c.y), gameInFront() ? 1 : 0);
+        if (!w.key) {
+            TASK::TASK_ENTER_VEHICLE(me, g_at.car, 12000, -1, 1.0f, 1);
+        } else if (gameInFront()) {
+            atKey(true, 'F');
+            g_at.keyVk = 'F';
+            g_at.keyDown = true;
+            g_at.keyUpAt = now + w.holdMs;
+        }
+        g_et.phase = 4;
+        return;
+    }
+    case 4: {  // in, or 8 s gone
+        uint64_t took = now - g_et.tryAt;
+        if (!inCar && took < 8000) return;
+        if (inCar) ++g_et.ok[g_et.way];
+        logf("entertest: way '%s' try %d: %s after %llu ms", kEnterWays[g_et.way].name, g_et.tryN, inCar ? "IN" : "NOT in",
+             (unsigned long long)took);
+        if (!inCar && !kEnterWays[g_et.way].key) TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+        g_et.phase = 2;
+        g_et.until = now + (inCar ? 2500 : 1000);
+        return;
+    }
+    }
+}
+
 // top_cam=<height m>: a script camera straight above us and the copy (their midpoint), looking down, so the
 // screenshots show both moving (tests only; 0 off). The camera follows each frame; its height grows with
 // their distance so both stay in view.
@@ -4325,6 +4469,7 @@ void autotestStep(Ped me, uint64_t now) {
         atKey(false, g_at.keyVk);
         g_at.keyDown = false;
     }
+    if (g_cfg.autotestEnter) return enterTestStep(me, now);
     if (g_cfg.autotestSweep) {
         static uint64_t since = 0;
         if (!since) since = now;

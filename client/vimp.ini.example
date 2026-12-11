@@ -51,6 +51,9 @@ freeroam_spawn=
 ; freeroam_kill=hash,hash: script threads (hex, as vimp.log lists them) to end whenever they run.
 ; F024C932 is the prologue, which a new game (vimp play with no save) starts.
 freeroam_kill=F024C932
+; freeroam_kill_ms: how often those are looked for. 0: every frame, so the story's script never gets to run
+; (it took the player's tasks away: getting into a car was cancelled); 1000: once a second, as before 0.2.7.
+freeroam_kill_ms=0
 ; freeroam_wanted=1 keeps the police; freeroam_peds / freeroam_cars (0..1) thin out people and traffic
 freeroam_wanted=0
 freeroam_peds=
@@ -76,6 +79,8 @@ clear_world_every=0
 ; same as degrees, if the log's "car N: rot sent ... vs shown ..." says SET_ENTITY_ROTATION wants them) or flat
 ; (heading only, its wheels on our ground do the rest).
 car_rot=rad
+; car_lift: how hard a copy on its wheels is pulled to its driver's height (1/s, 1 m/s at most; 0: off).
+car_lift=2
 ; Text chat (1/0) and the key that opens it: Enter (default), a letter, a digit or F1-F24.
 chat=1
 chat_key=Enter
@@ -209,7 +214,7 @@ dev=0
 ;mirror_vehicle_offset=5,0
 ; record=1: your pose and flags at 20 Hz into vimp-rec-<name>.csv (vimp-bot --replay plays it back).
 ;record=1
-; autotest=1 (with autotest_car, autotest_weapon, autotest_tp, autotest_bump, autotest_sweep, autotest_at):
+; autotest=1 (with autotest_car, autotest_enter, autotest_weapon, autotest_tp, autotest_bump, autotest_sweep, autotest_at):
 ; walks you through a fixed route and measures the mirror. observe=1: goes beside a remote player and measures it.
 ; vista=1 and top_cam=<m>: a camera from above for the tests. jump_mode=test: each jump way in turn
 ; (6, 7, 8, 9, 5 and 15).
