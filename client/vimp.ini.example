@@ -106,10 +106,13 @@ stance_sync=0
 ; melee_sync=1: a remote player punching a player is played with the game's own fighting (TASK_COMBAT_PED, real AI:
 ; it may hurt). Your punches are always sent. [melee:]
 melee_sync=0
-; car_controls=1: the driver's steering, throttle, brake and handbrake go with their car and are written into its
-; copy (the game's own controls store, under its script lock; each function is checked against the dump first).
-; car_controls=bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: off. [car controls:]
+; car_controls: what is done here with the steering and pedals of the other players' cars. 1: all of them are
+; written into the car's copy (the game's own controls store, under its script lock; each function is checked
+; against the dump first). bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: nothing. [car controls:]
 car_controls=0
+; car_controls_send=1: your own are read while you drive and sent with your car, for the others to use as their
+; car_controls says. 0: not read, not sent.
+car_controls_send=1
 ; jack_guard=1: getting into a seat another player sits in, you go for a free seat instead of pulling them out.
 ; [jack guard:]
 jack_guard=1

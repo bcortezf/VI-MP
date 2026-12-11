@@ -69,7 +69,7 @@ Nodes:
 | 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
 | 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
-| 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second; `car_controls`) |
+| 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second) and once a second besides; versioned per vehicle (`car_controls_send`; what a receiver does with them: `car_controls`) |
 | 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (bit 0 burnout), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;

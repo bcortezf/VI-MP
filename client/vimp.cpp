@@ -137,6 +137,7 @@ struct Settings {
     bool downSync = false, duckSync = false, climbSync = false;  // stance_sync=1 (all) or down_sync, duck_sync, climb_sync
     bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
+    bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
@@ -438,6 +439,7 @@ void loadSettings() {
         std::string cc = iniString("car_controls", "0");
         g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
     }
+    g_cfg.carControlsSend = iniString("car_controls_send", "1") != "0";
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
     {
         std::string pg = iniString("pending_guard", "1");
@@ -481,9 +483,9 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
-    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d",
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, car_controls_send %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout);
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.carControlsSend);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -702,6 +704,9 @@ RelRecv g_relRecv;
 ClockSync g_clock;
 uint64_t g_sentModel = 0;   // the model our appearance node last said (0: say it again)
 uint16_t g_nodeVersion = 0;
+// A vehicle's CONTROLS node is versioned per vehicle: after a hand-over the new driver's has to be newer than the
+// last driver's, and g_nodeVersion counts only our own.
+std::map<uint16_t, uint16_t> g_controlsVersion;
 int32_t g_sentVeh = -1;            // the VEHICLE node last sent: net << 8 | seat (-1: send again)
 uint64_t g_sentWeapon = ~0ull;     // weapon | aiming << 63
 int32_t g_sentHealth = INT32_MIN;  // health | dead << 16
@@ -1255,6 +1260,7 @@ void onItem(const Item& it, uint64_t now) {
     switch (it.kind) {
     case ITEM_ENTITY: {
         vsync::forget(it.net);
+        g_controlsVersion.erase(it.net);  // its nodes follow
         if (it.owner == g_myId && it.local) {
             auto mv = g_myVehicles.find(it.local);
             if (mv != g_myVehicles.end()) {
@@ -1290,6 +1296,7 @@ void onItem(const Item& it, uint64_t now) {
             vsync::onNode(it.net, it.version, it.data);
             break;
         }
+        if (it.node == anim::NODE_CONTROLS) g_controlsVersion[it.net] = it.version;
         auto f = g_remotes.find(it.net);
         if (f == g_remotes.end()) break;
         Remote& rm = f->second;
@@ -2681,6 +2688,7 @@ void mirrorReport(uint64_t now) {
 
 uint64_t currentWeapon(Ped me);
 void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
+void pushControls(uint16_t net, const std::vector<uint8_t>& data);
 void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now);
 }  // namespace
 #include "animsync.h"
@@ -3573,6 +3581,16 @@ void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data) {
     it.net = net;
     it.node = node;
     it.version = ++g_nodeVersion;
+    it.data = data;
+    g_relSend.push(it);
+}
+
+void pushControls(uint16_t net, const std::vector<uint8_t>& data) {
+    Item it;
+    it.kind = ITEM_NODE;
+    it.net = net;
+    it.node = anim::NODE_CONTROLS;
+    it.version = ++g_controlsVersion[net];
     it.data = data;
     g_relSend.push(it);
 }
@@ -4691,6 +4709,7 @@ void tickBody() {
         g_relSend = RelSend{};
         g_relRecv = RelRecv{};
         vsync::reset();
+        g_controlsVersion.clear();
     }
     if (g_myId < 0 && g_refused.empty() && now - g_lastHello >= 1000) {
         Writer w(HELLO);
