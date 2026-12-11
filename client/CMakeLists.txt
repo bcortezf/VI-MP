@@ -21,6 +21,20 @@ if(VIMP_DIRTY)
 endif()
 add_compile_definitions(VIMP_COMMIT="${VIMP_COMMIT}")
 
+# vimp.asi's version resource (version.rc.in), from cli/Cargo.toml's version: the one the release is tagged with.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../cli/Cargo.toml" VIMP_VERSION_LINE REGEX "^version *= *\"[^\"]+\"" LIMIT_COUNT 1)
+string(REGEX REPLACE "^version *= *\"([^\"]+)\".*" "\\1" VIMP_VERSION "${VIMP_VERSION_LINE}")
+if(NOT VIMP_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+  message(FATAL_ERROR "no version in cli/Cargo.toml")
+endif()
+set(VIMP_VERSION_COMMA "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
+if(VIMP_VERSION MATCHES "-")
+  set(VIMP_VERSION_FLAGS "0x2L")  # VS_FF_PRERELEASE
+else()
+  set(VIMP_VERSION_FLAGS "0x0L")
+endif()
+configure_file(version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/gen/version.rc" @ONLY)
+
 set(VICEHOOK_DIR "" CACHE PATH "ViceHook source folder (with sdk/inc and build/Release/ViceHook.lib)")
 if(NOT EXISTS "${VICEHOOK_DIR}/sdk/inc/main.h")
   message(FATAL_ERROR "set -DVICEHOOK_DIR to the ViceHook source folder")
@@ -81,7 +95,8 @@ set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 add_subdirectory("${OPUS_DIR}" opus EXCLUDE_FROM_ALL)
 
-add_library(vimp SHARED vimp.cpp scripts.cpp nui.cpp native_prompts.cpp voice.cpp ui_fonts.rc)
+add_library(vimp SHARED vimp.cpp scripts.cpp nui.cpp native_prompts.cpp voice.cpp ui_fonts.rc
+            "${CMAKE_CURRENT_BINARY_DIR}/gen/version.rc")
 target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54 opus winmm)
 target_compile_options(vimp PRIVATE /W4 /EHsc /utf-8)
