@@ -6,7 +6,8 @@ server=127.0.0.1:7788
 name=
 ; The ped the others see you as: auto (your own ped's model, Jason or Lucia included) or a 64-bit key (hex).
 model=auto
-; What to show a player whose model can't be created here (Jason and Lucia can't, for now).
+; What to show a player whose model can't be created here (logged "can't be made here"). Jason and Lucia can: their
+; copies are made with their own model.
 fallback_model=32EDCFD0174003E8
 ; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
 move=lead
@@ -144,8 +145,8 @@ weapon_give=1
 
 ; outfit_sync=1: what you wear is read once a second and sent when it changes; another player's copy here is dressed
 ; in theirs (the game's own outfit commands, checked against the dump first), one copy at a time, read back and dressed
-; again while items are missing. A copy made as fallback_model (Jason and Lucia, for now) is not dressed. 0: nothing
-; read, sent or put on. [outfit:]
+; again while items are missing. A copy made as fallback_model (its player's model could not be made here) is not
+; dressed. 0: nothing read, sent or put on. [outfit:]
 outfit_sync=1
 ; outfit_body=1: a copy's own body goes into the outfit first (the game's _0xC4A66B60B1AB2291) and only the items the
 ; game gives a slot are put in, as the game's own scripts dress a ped. 2: also only the items the game says fit that

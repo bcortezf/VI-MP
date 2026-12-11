@@ -58,7 +58,10 @@ take FiveM's *architecture* and drive it with what we can reach: natives through
 
 - **Clothes.** There is no ped-component native in the known list. Jason and Lucia are
   "perschars": the probe calls `_GET_PERSCHAR_INDEX_FROM_PED_INDEX` and `_GET_PERSCHAR_OUTFIT` on
-  us, guarded, to find whether the outfit is an id we can send and apply.
+  us, guarded, to find whether the outfit is an id we can send and apply. Answered: the index reads,
+  the outfit and character hash read 0. Copies of Jason and Lucia are made with their own model
+  (the logs show it, never "can't be made here"); what a player wears goes as the OUTFIT nodes
+  (PROTOCOL.md).
 - **Jump.** Which TASK_JUMP form works on a non-player ped (jump test).
 - **Vehicles.** Creating one is `spawnVehicle`. Putting a ped in a seat is `SET_PED_INTO_VEHICLE`.
   The driving itself is the movement node of the vehicle entity.
