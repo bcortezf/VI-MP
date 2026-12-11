@@ -18,7 +18,8 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 - **Shared clock**: the server's milliseconds since it started (u32 on the wire, wrapping). Each client
   estimates it from PING/PONG. Of the last 8 answers it keeps the one with the quickest round trip,
   and assumes the way there took half of it. Every pose and event carries the moment it happened on
-  this clock. A receiver plays them all on one timeline, `delay_ms` (120) behind.
+  this clock. A receiver plays them all on one timeline, `delay_ms` (120) behind; the game client goes further
+  behind for a sender whose poses come later than that (`adaptive_delay`, below).
 - **Pose**: 37 bytes. Position x, y, z (f32, game metres); heading (f32, degrees); velocity x, y, z
   (f32, m/s); flags (u8); pitch and roll (f32, degrees: a vehicle on a slope, 0 for a ped). Flags bits 0-1 are the gait: 0 still, 1 walk, 2 run, 3 sprint. The other
   bits: 2 jumping, 3 falling or ragdoll, 4 ducking, 5 in a vehicle, 6 swimming, 7 climbing.
@@ -37,7 +38,7 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 | 5 | PONG | u64 the PING's time, u64 server ms | server, answer to PING |
 | 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms; u64 session number, when the HELLO had one | server, answer to HELLO (again if HELLO repeats) |
 | 11 | REFUSE | string reason | server: wrong version, server full |
-| 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram |
+| 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram. An entity may come more than once: the poses that arrived since the last tick (at most 3), oldest first, then its newest |
 | 6 | INFO | u64 asker's time | anyone, no HELLO needed: the server list (`vimp servers`) and freeroam |
 | 13 | INFO_REPLY | u64 the INFO's time, u16 version, string server name, u8 players, u8 max, u8 has spawn, then if 1: f32 x, y, z, heading | server, answer to INFO |
 | 7 | VOICE | u16 seq, u8 flags (1: proximity), f32 range m, u8 n + n i32 channels, u8 m + m u16 players, data (one 20 ms Opus frame) | client, unreliable: see [VOICE.md](VOICE.md) |
@@ -150,6 +151,15 @@ say <text> typed into the server's console sends one.
   before; an older server reads the key and the password where they always were and nothing after them (a
   client with no password then hears "wrong password" from an older locked server, not "needs a password").
   A HELLO with the same install key and name from another address drops the old session too.
+- Playback (the game client, `client/jitter.h`): it stamps and draws with a millisecond clock from the performance
+  counter (GetTickCount64 moves in 15.6 ms steps), and with the shared clock's offset reached a little at a time
+  (0.05 ms a ms; past 250 ms off at once), so a new PING/PONG estimate does not make every remote jump. Each sender's
+  newest poses are measured as they come (the shared clock then minus their time); a remote is drawn behind by the
+  90th percentile of the last 60 of them plus one pose interval (50 ms) and 10 ms, never under `delay_ms` nor over
+  `delay_max_ms` (400), moving toward it at 0.15 ms a ms up and 0.03 down. A vehicle goes with its owner's.
+- A remote with no pose for 5 s (the network stopped, then came back before the client joined again) loses its copy
+  but not its record: the server still counts it in range and sends no ENTITY again, so its next pose makes it again.
+  It is forgotten after 60 s without news, or at its GONE.
 - The server never simulates anything. It keeps the latest pose and the newest nodes of each entity,
   and forwards events.
 
