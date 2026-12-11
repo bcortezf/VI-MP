@@ -74,7 +74,7 @@ Nodes:
 | 9, 10, 11 | OUTFIT | u8 format (1), u8 parts (1 to 3), u8 items in all (at most 64), u8 0, u32 fold of the whole list; then up to 24 items of u32 hash, u32 variant: node 9 has items 0-23, 10 items 24-47, 11 items 48-63 | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
-SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit); MELEE u8 phase (1 fights or changes
+SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
 target, 0 stops), u16 the target's net id (0: no one), u64 weapon, f32 x, y, z (where the fighter is).
 
 MOTION (animation sync, client/anim.h) is one state, beside the pose flags (which stay as they were): 0 idle,
@@ -162,6 +162,9 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 13 | SEAT | u16 vehicle, i8 seat, u16 player, u8 result | server |
 | 14 | HELLO_LATENT | (none) | both ways: I put latent events back together (below) |
 | 15 | LATENT | u32 transfer number, u32 total, u32 offset, bytes | both ways: a piece of a latent event |
+| 16 | HELLO_COMBAT | client: (none). Server: u8 PvP rule (0 off, 1 opt-in, 2 on, 3 teams) | both ways: I report hits and take hurts (PvP, below) |
+| 17 | HIT | u16 player hit, u16 damage, u64 weapon | client: our shot or blow took that much health from their copy here |
+| 18 | HURT | u16 player who did it, u16 damage, u64 weapon | server: take that much health off your own player |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
@@ -177,6 +180,32 @@ an EVENT. No piece is queued while 128 reliable items wait to be acked, so later
 back. A sender works on 8 transfers at once (8 MB between them) and keeps at most 32 MB waiting per peer; one
 event is at most 4 MB. A piece that does not follow the one before drops its transfer. A peer that never said
 HELLO_LATENT (0.2.x) gets the event as an ordinary EVENT at once, as it did before.
+
+## PvP
+
+Damage between players is decided by the shooter (ReVIved-MP's model; `server/src/combat.rs`, `server/src/pvp.rs`,
+`client/combat.h`, `client/combatsync.h`). A client sends HELLO_COMBAT after WELCOME; the server answers with its
+rule, and from then on takes this client's HITs and sends it HURTs. An older client or server ignores the three
+blobs: shots stay shown, nothing is hurt. Health and damage are in the game's own points (a player has about 200).
+
+- The shooter's game sees its bullet or blow take health from another player's copy, puts the copy's health back
+  (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it).
+- The server drops a HIT on oneself, on a player that did not say HELLO_COMBAT, with damage 0, between players
+  more than 1000 m apart, or past 20 a second (burst 30); damage over 250 is cut to 250. Then the PvP rule: with
+  `vimp_pvp off` no hit goes; a passive player can't hurt or be hurt; on a `teams` server teammates can't. With
+  resources running, the scripts' `weaponDamageEvent` (source the attacker; arguments the sender and a table with
+  `hitGlobalId`, `hitGlobalIds`, `weaponType`, `weaponDamage`, `damageType` 3 and `willKill` false) can cancel
+  it with CancelEvent. What is left goes to the victim alone as HURT, and its game takes the health off its player.
+- The victim's HEALTH node then tells everyone; a copy whose player is dead falls and stays down until its player
+  is alive again.
+- SHOOT events of a player's own ped are relayed only within 20 a second (burst 30), with a finite target no
+  farther than 1500 m from the shooter.
+
+The rule is the convar `vimp_pvp` in server.cfg: `on` (the default: everyone can hurt everyone), `opt-in` (players
+start passive), `teams` (as on, and `/team N`, 1 to 8, 0 for none, protects teammates) or `off`. Chat commands
+(answered by the server, not relayed): `/passive` (refused for 2 minutes after hurting a player), `/pvp` (back to
+PvP after 30 s, passive until then), `/pvp status`, `/team N`. A player's state is kept by its license (its name
+when it has none), so leaving and coming back does not clear the 2 minutes.
 
 ## Limits on a client's events
 

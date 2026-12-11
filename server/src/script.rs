@@ -824,6 +824,15 @@ impl Runtime {
         Self::dispatch(&self.host, &self.vms, name, args, Some(from), true, None);
     }
 
+    /// A player's hit on another (FiveM: weaponDamageEvent, source the attacker, arguments the sender and a table
+    /// of what we know of it: hitGlobalId(s), weaponType, weaponDamage, willKill false). True: a handler called
+    /// CancelEvent, and the hit is not delivered.
+    pub fn weapon_damage_event(&mut self, from: u16, target: u16, damage: u16, weapon: u64) -> bool {
+        let args = weapon_damage_args(from, target, damage, weapon);
+        Self::dispatch(&self.host, &self.vms, "weaponDamageEvent", &args, Some(from), false, None);
+        self.host.lock().unwrap().was_canceled
+    }
+
     /// A player set a key of its own state bag (LocalPlayer.state:set(k, v, true)). Only its own bag.
     pub fn client_state(&mut self, from: u16, bag: &str, key: &str, value: Vec<u8>) {
         if bag == format!("player:{from}") {
@@ -864,6 +873,46 @@ impl Runtime {
 }
 
 /// One string argument, packed as an argument list.
+/// msgpack of [sender, {damageType = 3, hitGlobalId = target, hitGlobalIds = {target}, weaponDamage = damage,
+/// weaponType = weapon, willKill = false}]: FiveM's weaponDamageEvent arguments, with the fields VI:MP has.
+fn weapon_damage_args(from: u16, target: u16, damage: u16, weapon: u64) -> Vec<u8> {
+    fn uint(v: u64, out: &mut Vec<u8>) {
+        if v < 128 {
+            out.push(v as u8);
+        } else if v <= u16::MAX as u64 {
+            out.push(0xcd);
+            out.extend_from_slice(&(v as u16).to_be_bytes());
+        } else if v <= u32::MAX as u64 {
+            out.push(0xce);
+            out.extend_from_slice(&(v as u32).to_be_bytes());
+        } else {
+            out.push(0xcf);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn key(k: &str, out: &mut Vec<u8>) {
+        out.push(0xa0 | k.len() as u8);
+        out.extend_from_slice(k.as_bytes());
+    }
+    let mut v = vec![0x92];
+    uint(from as u64, &mut v);
+    v.push(0x86);
+    key("damageType", &mut v);
+    uint(3, &mut v);
+    key("hitGlobalId", &mut v);
+    uint(target as u64, &mut v);
+    key("hitGlobalIds", &mut v);
+    v.push(0x91);
+    uint(target as u64, &mut v);
+    key("weaponDamage", &mut v);
+    uint(damage as u64, &mut v);
+    key("weaponType", &mut v);
+    uint(weapon, &mut v);
+    key("willKill", &mut v);
+    v.push(0xc2);
+    v
+}
+
 fn luaval_args(s: &str) -> Vec<u8> {
     let mut v = vec![0x91];
     let b = s.as_bytes();
@@ -904,6 +953,38 @@ mod tests {
         let d = std::env::temp_dir().join(format!("vimp-script-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn weapon_damage_event_sees_the_hit_and_can_cancel_it() {
+        let root = tmp("wd");
+        let r = res(
+            &root,
+            "guard",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 's.lua'\n"),
+                (
+                    "s.lua",
+                    r#"
+                    AddEventHandler('weaponDamageEvent', function(sender, data)
+                        print(('hit by %s (source %s) on %s for %s with %s, kill %s, ids %s'):format(sender, source, data.hitGlobalId,
+                            data.weaponDamage, data.weaponType, tostring(data.willKill), #data.hitGlobalIds))
+                        if data.weaponDamage > 100 then CancelEvent() end
+                    end)
+                    "#,
+                ),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&r).unwrap();
+        prints(&mut rt);
+        assert!(!rt.weapon_damage_event(3, 5, 40, 0x1B06_D571), "a handler that does not cancel");
+        let p = prints(&mut rt);
+        assert!(p.iter().any(|l| l.contains("hit by 3 (source 3) on 5 for 40 with 453432689, kill false, ids 1")), "{p:#?}");
+        assert!(rt.weapon_damage_event(3, 5, 120, 0), "cancelled by the handler");
+        assert!(!rt.weapon_damage_event(3, 5, 10, 0xFFFF_FFFF_0000_0001), "the next one is not");
+        let p = prints(&mut rt);
+        assert!(p.iter().any(|l| l.contains("for 10 with")), "{p:#?}");
     }
 
     #[test]

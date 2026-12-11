@@ -36,7 +36,7 @@ fn usage() -> ! {
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
-         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn and vimp_resources); resources come from
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
          Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
          (sv_masterUrl changes where to).
@@ -101,6 +101,12 @@ fn config() -> (String, Config, Opts) {
                 }
                 if let Some(pw) = cfg.var("sv_password").filter(|p| !p.is_empty()) {
                     c.password = Some(pw.to_string());
+                }
+                if let Some(r) = cfg.var("vimp_pvp").filter(|s| !s.trim().is_empty()) {
+                    match vimp_server::pvp::Rule::parse(r) {
+                        Some(rule) => c.pvp = rule,
+                        None => log(&format!("server.cfg: vimp_pvp {r} is not off, opt-in, on or teams: keeping {}", c.pvp.name())),
+                    }
                 }
                 if let Some(s) = cfg.var("vimp_spawn").filter(|s| !s.trim().is_empty()) {
                     match parse_spawn(s) {
@@ -216,8 +222,9 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
     if let Some(s) = loaded.convars.get("vimp_deferral_timeout").and_then(|v| v.0.trim().parse::<u64>().ok()) {
         core.deferral_timeout_ms = s.max(1).saturating_mul(1000);
     }
-    // With scripts running, a new player waits for their playerConnecting.
+    // With scripts running, a new player waits for their playerConnecting, and a hit for weaponDamageEvent.
     core.ask_before_joining(true);
+    core.script_damage = true;
     let rt = Runtime::new(loaded.convars.clone());
     let mut started = Vec::new();
     let mut s = Scripts { rt, mgr: Manager::new(root.clone(), Vec::new()) };
@@ -306,6 +313,7 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
                 ScriptIn::ScriptsReady { id } => core.send_resources(id),
                 // With no scripts there are no access lists: no player may.
                 ScriptIn::Command { from, .. } => core.tell(from, "Access denied: this server has no admins."),
+                ScriptIn::WeaponDamage { from, target, damage, weapon } => core.deliver_hurt(from, target, damage, weapon),
                 _ => {}
             }
         }
@@ -337,6 +345,13 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
             ScriptIn::Command { from, line } => {
                 rt.command(&line, from);
             }
+            ScriptIn::WeaponDamage { from, target, damage, weapon } => {
+                if rt.weapon_damage_event(from, target, damage, weapon) {
+                    core.hurt_canceled();
+                } else {
+                    core.deliver_hurt(from, target, damage, weapon);
+                }
+            }
         }
         handle_out(s, core);
     }
@@ -362,6 +377,14 @@ fn main() {
         cfg.range_in,
         cfg.max,
         if cfg.password.is_some() { ", password" } else { "" }
+    ));
+    log(&format!(
+        "pvp: rule {} (vimp_pvp); hits capped at {} damage, {}/s, {} m; /passive, /pvp, /pvp status{}",
+        cfg.pvp.name(),
+        vimp_server::combat::DAMAGE_CAP,
+        vimp_server::combat::HIT_RATE,
+        vimp_server::combat::HIT_RANGE_M,
+        if cfg.pvp == vimp_server::pvp::Rule::Teams { ", /team N" } else { "" }
     ));
     let start = Instant::now();
     let ms = || start.elapsed().as_millis() as u64;

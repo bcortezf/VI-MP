@@ -27,7 +27,11 @@ struct World {
 
 impl World {
     fn new(cond: Conditions, seed: u64) -> World {
-        World { core: Core::new(Config::default()), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
+        World::with(Config::default(), cond, seed)
+    }
+
+    fn with(cfg: Config, cond: Conditions, seed: u64) -> World {
+        World { core: Core::new(cfg), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
     }
 
     fn add(&mut self, name: &str) -> usize {
@@ -1566,6 +1570,13 @@ fn pump(w: &mut World, rt: &mut vimp_server::script::Runtime, log: &mut Vec<Stri
             ScriptIn::ConnectingGone { id } => rt.connecting_gone(id),
             ScriptIn::Joined { id, name, old } => rt.player_joined_from(old, id, &name, "127.0.0.1:1", None),
             ScriptIn::Dropped { id, reason } => rt.player_dropped(id, &reason),
+            ScriptIn::WeaponDamage { from, target, damage, weapon } => {
+                if rt.weapon_damage_event(from, target, damage, weapon) {
+                    w.core.hurt_canceled();
+                } else {
+                    w.core.deliver_hurt(from, target, damage, weapon);
+                }
+            }
             _ => {}
         }
     }
@@ -1664,4 +1675,204 @@ fn deferrals_keep_players_waiting_until_the_scripts_decide() {
     run(&mut w, &mut rt, &mut log, 200);
     assert!(w.cl[dan].id.is_some());
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+// ---- PvP: HIT from the shooter, HURT to the victim (server/src/combat.rs, server/src/pvp.rs) --------------------
+
+mod pvp {
+    use super::*;
+    use vimp_proto::blob;
+
+    const PISTOL: u64 = 0x1B06_D571;
+
+    /// The HURTs client `i` was sent: (attacker, damage, weapon).
+    fn hurts(c: &Client) -> Vec<(u16, u16, u64)> {
+        c.blobs.iter().filter(|(k, _)| *k == blob::KIND_HURT).filter_map(|(_, b)| blob::read_hurt(b)).collect()
+    }
+
+    fn rule(c: &Client) -> Option<u8> {
+        c.blobs.iter().find(|(k, _)| *k == blob::KIND_HELLO_COMBAT).and_then(|(_, b)| b.first().copied())
+    }
+
+    fn chat(c: &Client) -> Vec<String> {
+        c.blobs.iter().filter(|(k, _)| *k == blob::KIND_CHAT).filter_map(|(_, b)| blob::read_chat(b)).map(|l| l.2).collect()
+    }
+
+    /// Two players who take hits and show chat, near each other.
+    fn two(cfg: Config, loss: f64, seed: u64) -> (World, usize, usize) {
+        let mut w = World::with(cfg, Conditions::bad(loss), seed);
+        let a = w.add_keyed("Ana", "ana-key");
+        let b = w.add_keyed("Beto", "beto-key");
+        for i in [a, b] {
+            w.cl[i].send_blob(blob::KIND_HELLO_COMBAT, &[]);
+            w.cl[i].send_blob(blob::KIND_HELLO_CHAT, &[]);
+        }
+        w.run(2_000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(5.0));
+        });
+        (w, a, b)
+    }
+
+    fn near(w: &mut World, a: usize, b: usize, ms: u64) {
+        w.run(ms, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(5.0));
+        });
+    }
+
+    /// A's hits on B reach B once each, in order, over 30 % loss; damage above the cap is cut; hits on oneself, on
+    /// a player who does not take hits, and from a client that never said it reports them go nowhere.
+    #[test]
+    fn a_hit_reaches_its_victim_and_only_it() {
+        for seed in 1..=3 {
+            let (mut w, a, b) = two(Config::default(), 0.30, seed);
+            let old = w.add("Viejo");
+            let (ida, idb, idold) = (w.id(a), w.id(b), w.id(old));
+            assert_eq!(rule(&w.cl[a]), Some(blob::PVP_ON), "seed {seed}: the rule is told");
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 34, PISTOL));
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 900, PISTOL));
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(ida, 10, PISTOL));
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idold, 10, PISTOL));
+            w.cl[old].send_blob(blob::KIND_HIT, &blob::hit(idb, 10, 0));
+            near(&mut w, a, b, 4_000);
+            assert_eq!(hurts(&w.cl[b]), vec![(ida, 34, PISTOL), (ida, 250, PISTOL)], "seed {seed}");
+            assert!(hurts(&w.cl[a]).is_empty());
+            assert!(w.cl[old].blobs.is_empty(), "an older client is sent none of this");
+            assert_eq!(w.core.combat.hits_delivered, 2);
+            assert_eq!(w.core.combat.damage_capped, 1);
+            assert_eq!(w.core.combat.hits_dropped, 2, "self and the player who takes no hits");
+        }
+    }
+
+    #[test]
+    fn with_vimp_pvp_off_no_hit_arrives() {
+        let cfg = Config { pvp: vimp_server::pvp::Rule::Off, ..Config::default() };
+        let (mut w, a, b) = two(cfg, 0.10, 4);
+        let idb = w.id(b);
+        assert_eq!(rule(&w.cl[a]), Some(blob::PVP_OFF));
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 34, PISTOL));
+        w.cl[b].send_blob(blob::KIND_CHAT, "/pvp".as_bytes());
+        near(&mut w, a, b, 3_000);
+        assert!(hurts(&w.cl[b]).is_empty());
+        assert_eq!(w.core.pvp.stats.refused_rule_off, 1);
+        assert!(chat(&w.cl[b]).iter().any(|l| l == "PvP is off on this server."), "{:?}", chat(&w.cl[b]));
+    }
+
+    /// More than the burst at once: the rest is dropped; later, at the rate, they pass again.
+    #[test]
+    fn hits_past_the_rate_are_dropped() {
+        let calm = Conditions { loss: 0.0, duplicate: 0.0, delay_ms: 20, jitter_ms: 0 };
+        let mut w = World::with(Config::default(), calm, 5);
+        let a = w.add("Ana");
+        let b = w.add("Beto");
+        for i in [a, b] {
+            w.cl[i].send_blob(blob::KIND_HELLO_COMBAT, &[]);
+        }
+        near(&mut w, a, b, 1_000);
+        let idb = w.id(b);
+        for _ in 0..80 {
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 5, PISTOL));
+        }
+        near(&mut w, a, b, 300);
+        let got = hurts(&w.cl[b]).len();
+        assert!((30..=40).contains(&got), "the burst of 30 and a few more at 20/s: {got}");
+        assert_eq!(w.core.combat.hits_dropped as usize, 80 - got);
+        near(&mut w, a, b, 2_000);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 5, PISTOL));
+        near(&mut w, a, b, 500);
+        assert_eq!(hurts(&w.cl[b]).len(), got + 1, "refilled");
+    }
+
+    /// /passive: hits on or by a passive player are refused; the others are told; /pvp takes 30 s; after hurting
+    /// someone a player can't go passive. The state is kept by license: coming back keeps the lock.
+    #[test]
+    fn passive_mode_and_its_cooldowns() {
+        let (mut w, a, b) = two(Config::default(), 0.20, 6);
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.cl[b].send_blob(blob::KIND_CHAT, "/passive".as_bytes());
+        near(&mut w, a, b, 2_000);
+        assert!(chat(&w.cl[b]).iter().any(|l| l.starts_with("Passive mode on")), "{:?}", chat(&w.cl[b]));
+        assert!(chat(&w.cl[a]).iter().any(|l| l == "Beto is in passive mode."), "{:?}", chat(&w.cl[a]));
+        assert!(!chat(&w.cl[a]).iter().any(|l| l.contains("/passive")), "the command is not relayed as chat");
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 20, PISTOL));
+        w.cl[b].send_blob(blob::KIND_HIT, &blob::hit(ida, 20, PISTOL));
+        near(&mut w, a, b, 2_000);
+        assert!(hurts(&w.cl[b]).is_empty() && hurts(&w.cl[a]).is_empty());
+        assert_eq!(w.core.pvp.stats.refused_passive, 2);
+        // Back to PvP: 30 s of countdown.
+        w.cl[b].send_blob(blob::KIND_CHAT, "/pvp".as_bytes());
+        near(&mut w, a, b, 10_000);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 20, PISTOL));
+        near(&mut w, a, b, 1_000);
+        assert!(hurts(&w.cl[b]).is_empty(), "still counting down");
+        near(&mut w, a, b, 21_000);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 20, PISTOL));
+        near(&mut w, a, b, 1_000);
+        assert_eq!(hurts(&w.cl[b]), vec![(ida, 20, PISTOL)]);
+        // Ana hurt Beto: she can't go passive now.
+        w.cl[a].send_blob(blob::KIND_CHAT, "/passive".as_bytes());
+        near(&mut w, a, b, 2_000);
+        assert!(chat(&w.cl[a]).iter().any(|l| l.contains("passive mode unlocks in")), "{:?}", chat(&w.cl[a]));
+        w.cl[a].send_blob(blob::KIND_CHAT, "/pvp status".as_bytes());
+        near(&mut w, a, b, 2_000);
+        assert!(chat(&w.cl[a]).iter().any(|l| l.starts_with("Server PvP rule: on. PvP is on for you. Passive mode unlocks")));
+    }
+
+    /// weaponDamageEvent: a handler that cancels keeps the hit from its victim; one that does not lets it through.
+    #[test]
+    fn a_canceled_weapon_damage_event_is_not_delivered() {
+        use vimp_server::resources::Resource;
+        use vimp_server::script::Runtime;
+        let dir = std::env::temp_dir().join(format!("vimp-sim-wde-{}", std::process::id())).join("guard");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\nserver_script 'server.lua'\n").unwrap();
+        std::fs::write(
+            dir.join("server.lua"),
+            r#"
+            AddEventHandler('weaponDamageEvent', function(sender, data)
+                print(('damage %s -> %s %s %s'):format(source, data.hitGlobalId, data.weaponDamage, data.weaponType))
+                if data.weaponDamage >= 100 then CancelEvent() end
+            end)
+            "#,
+        )
+        .unwrap();
+        let m = std::fs::read_to_string(dir.join("fxmanifest.lua")).unwrap();
+        let res = Resource { name: "guard".into(), dir: dir.clone(), manifest: vimp_server::resources::parse_manifest(&m) };
+        let mut rt = Runtime::new(Default::default());
+        rt.start(&res).unwrap();
+        let (mut w, a, b) = two(Config::default(), 0.20, 7);
+        w.core.script_damage = true;
+        let (ida, idb) = (w.id(a), w.id(b));
+        let mut log = Vec::new();
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 40, PISTOL));
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 120, PISTOL));
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 60, PISTOL));
+        w.run(4_000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(5.0));
+            pump(w, &mut rt, &mut log);
+        });
+        assert_eq!(hurts(&w.cl[b]), vec![(ida, 40, PISTOL), (ida, 60, PISTOL)], "{log:?}");
+        assert_eq!(w.core.combat.hits_canceled, 1);
+        assert!(log.iter().any(|l| l.contains(&format!("damage {ida} -> {idb} 120 {PISTOL}"))), "{log:?}");
+    }
+
+    /// SHOOT events past the caps (a target that is not a number, or farther than a sniper reaches) are not relayed.
+    #[test]
+    fn bad_shots_are_not_relayed() {
+        use vimp_proto::{read_shot, shot, EVENT_SHOOT};
+        let (mut w, a, b) = two(Config::default(), 0.0, 8);
+        let ida = w.id(a);
+        for t in [[1.0, 2.0, 3.0], [f32::NAN, 0.0, 0.0], [5000.0, 0.0, 0.0], [4.0, 5.0, 6.0]] {
+            let l = w.local(a);
+            w.cl[a].event(ida, EVENT_SHOOT, shot(t), l);
+            near(&mut w, a, b, 100);
+        }
+        near(&mut w, a, b, 2_000);
+        let got: Vec<[f32; 3]> =
+            w.cl[b].events.iter().filter(|e| e.0 == ida && e.2 == EVENT_SHOOT).filter_map(|e| read_shot(&e.3)).collect();
+        assert_eq!(got, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert_eq!(w.core.combat.shots_dropped, 2);
+    }
 }

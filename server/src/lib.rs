@@ -9,12 +9,14 @@
 pub mod ace;
 pub mod admin;
 pub mod bans;
+pub mod combat;
 pub mod deferral;
 pub mod http;
 pub mod ident;
 pub mod luaval;
 pub mod manager;
 pub mod master;
+pub mod pvp;
 pub mod ratelimit;
 pub mod resources;
 pub mod script;
@@ -25,8 +27,8 @@ use std::sync::Arc;
 
 use vimp_proto::{blob, latent};
 use vimp_proto::{
-    newer16, read_info_request, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
-    DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
+    newer16, read_info_request, read_shot, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
+    DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
     NODE_VEHICLE, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
@@ -94,6 +96,8 @@ pub struct Config {
     pub spawn: Option<[f32; 4]>,
     /// sv_password: players must send it in their HELLO to join. None or empty: anyone joins.
     pub password: Option<String>,
+    /// vimp_pvp: who may hurt whom (`pvp`).
+    pub pvp: pvp::Rule,
 }
 
 impl Default for Config {
@@ -106,6 +110,7 @@ impl Default for Config {
             name: "VI:MP".into(),
             spawn: None,
             password: None,
+            pvp: pvp::Rule::default(),
         }
     }
 }
@@ -170,6 +175,11 @@ struct Player {
     /// The session numbers this address had before (replaced by a newer start), the newest last: a HELLO with
     /// one of them is a late copy from an earlier start and is ignored.
     replaced: Vec<u64>,
+    /// It said it reports hits and takes hurts (HELLO_COMBAT): its hits are taken and it is sent KIND_HURT.
+    combat: bool,
+    /// Its SHOOT events and HITs, rate limited (`combat`).
+    shots: combat::Bucket,
+    hits: combat::Bucket,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -192,6 +202,9 @@ pub enum ScriptIn {
     State { from: u16, bag: String, key: String, value: Vec<u8> },
     /// A chat line that is one of the server's own commands (`admin::COMMANDS`): "/ban 3 10 rude".
     Command { from: u16, line: String },
+    /// A hit that passed the caps and the PvP rule, for the scripts' weaponDamageEvent (FiveM: cancelable).
+    /// Delivered with `Core::deliver_hurt` unless a handler cancelled it.
+    WeaponDamage { from: u16, target: u16, damage: u16, weapon: u64 },
 }
 
 /// One file each client gets: (resource, path, bytes).
@@ -294,10 +307,20 @@ pub struct Core {
     next_temp: u16,
     /// How long the scripts have to decide about a connecting player.
     pub deferral_timeout_ms: u64,
+    /// Who may hurt whom, and each player's passive mode.
+    pub pvp: pvp::Pvp,
+    /// What became of shots and hits.
+    pub combat: combat::CombatStats,
+    /// Scripts run: a hit goes to them first (ScriptIn::WeaponDamage) and is delivered by the caller.
+    pub script_damage: bool,
+    /// The combat counters last logged.
+    combat_logged: (combat::CombatStats, pvp::PvpStats),
+    combat_log_at: u64,
 }
 
 impl Core {
     pub fn new(cfg: Config) -> Core {
+        let cfg_pvp = cfg.pvp;
         Core {
             cfg,
             players: BTreeMap::new(),
@@ -318,6 +341,11 @@ impl Core {
             pending: BTreeMap::new(),
             next_temp: deferral::TEMP_IDS,
             deferral_timeout_ms: deferral::DEFERRAL_TIMEOUT_MS,
+            pvp: pvp::Pvp::new(cfg_pvp),
+            combat: combat::CombatStats::default(),
+            script_damage: false,
+            combat_logged: Default::default(),
+            combat_log_at: 0,
         }
     }
 
@@ -881,8 +909,13 @@ impl Core {
                 vehicles: false,
                 session,
                 replaced,
+                combat: false,
+                shots: combat::Bucket::new(combat::SHOT_BURST),
+                hits: combat::Bucket::new(combat::HIT_BURST),
             },
         );
+        let key = self.pvp_key(id);
+        self.pvp.join(&key, now);
         self.say(&format!("{name} joined"));
         self.script_in.push(ScriptIn::Joined { id, name, old });
         self.by_addr.insert(from, id);
@@ -922,6 +955,9 @@ impl Core {
             }
             Item::Event { net, t, event, data } => {
                 if self.entities.get(&net).is_some_and(|e| e.owner == id) {
+                    if event == EVENT_SHOOT && net == id && !self.shot_passes(id, &data) {
+                        return;
+                    }
                     self.to_seers(net, Item::Event { net, t, event, data });
                 }
             }
@@ -985,6 +1021,16 @@ impl Core {
                             self.on_seat_request(id, net, seat, take);
                         }
                     }
+                    blob::KIND_HELLO_COMBAT if !p.combat => {
+                        p.combat = true;
+                        let rule = self.pvp.rule.byte();
+                        self.blob_to(id, blob::KIND_HELLO_COMBAT, &[rule]);
+                    }
+                    blob::KIND_HIT if p.combat => {
+                        if let Some((target, damage, weapon)) = blob::read_hit(&body) {
+                            self.on_hit(id, target, damage, weapon);
+                        }
+                    }
                     blob::KIND_STATE => {
                         if let Some((bag, key, value)) = blob::read_state(&body) {
                             self.script_in.push(ScriptIn::State { from: id, bag, key, value });
@@ -995,6 +1041,93 @@ impl Core {
             }
             Item::Entity { .. } => {}
         }
+    }
+
+    /// The key a player's PvP state is kept by: its license when its HELLO had one, else its name.
+    fn pvp_key(&self, id: u16) -> String {
+        match self.players.get(&id) {
+            Some(p) => match &p.license {
+                Some(l) => format!("license:{l}"),
+                None => format!("name:{}", p.name.to_ascii_lowercase()),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// A player's own SHOOT: within the caps of `combat` (rate, a finite target near the shooter).
+    fn shot_passes(&mut self, id: u16, data: &[u8]) -> bool {
+        let from = self.player_pos(id);
+        let now = self.now;
+        let ok = read_shot(data).is_some_and(|t| combat::shot_ok(t, from))
+            && self.players.get_mut(&id).is_some_and(|p| p.shots.take(now, combat::SHOT_RATE, combat::SHOT_BURST));
+        if ok {
+            self.combat.shots_relayed += 1;
+        } else {
+            self.combat.shots_dropped += 1;
+        }
+        ok
+    }
+
+    /// A HIT from player `id`: the caps of `combat`, then the PvP rule; then to the scripts' weaponDamageEvent
+    /// (when scripts run) or straight to its victim.
+    fn on_hit(&mut self, id: u16, target: u16, damage: u16, weapon: u64) {
+        let now = self.now;
+        let ok = target != id
+            && damage > 0
+            && self.players.get(&target).is_some_and(|p| p.combat)
+            && combat::hit_in_range(self.player_pos(id), self.player_pos(target))
+            && self.players.get_mut(&id).is_some_and(|p| p.hits.take(now, combat::HIT_RATE, combat::HIT_BURST));
+        if !ok {
+            self.combat.hits_dropped += 1;
+            return;
+        }
+        let (a, b) = (self.pvp_key(id), self.pvp_key(target));
+        if self.pvp.may_damage(&a, &b, now).is_err() {
+            self.combat.hits_dropped += 1;
+            return;
+        }
+        if damage > combat::DAMAGE_CAP {
+            self.combat.damage_capped += 1;
+        }
+        let damage = damage.min(combat::DAMAGE_CAP);
+        if self.script_damage {
+            self.script_in.push(ScriptIn::WeaponDamage { from: id, target, damage, weapon });
+        } else {
+            self.deliver_hurt(id, target, damage, weapon);
+        }
+    }
+
+    /// A hit the scripts let through (or any, with no scripts): to its victim, as KIND_HURT. The shooter may not
+    /// go passive for a while (`pvp`).
+    pub fn deliver_hurt(&mut self, from: u16, target: u16, damage: u16, weapon: u64) {
+        if !self.players.contains_key(&from) || !self.players.get(&target).is_some_and(|p| p.combat) {
+            self.combat.hits_dropped += 1;
+            return;
+        }
+        let key = self.pvp_key(from);
+        self.pvp.hurt_someone(&key, self.now);
+        self.combat.hits_delivered += 1;
+        self.blob_to(target, blob::KIND_HURT, &blob::hurt(from, damage.min(combat::DAMAGE_CAP), weapon));
+    }
+
+    /// A hit a weaponDamageEvent handler cancelled.
+    pub fn hurt_canceled(&mut self) {
+        self.combat.hits_canceled += 1;
+    }
+
+    /// A console line when shots or hits were counted since the last one, at most once a minute.
+    fn combat_log(&mut self, now: u64) {
+        if now.saturating_sub(self.combat_log_at) < 60_000 || self.combat_logged == (self.combat, self.pvp.stats) {
+            return;
+        }
+        self.combat_log_at = now;
+        self.combat_logged = (self.combat, self.pvp.stats);
+        let (c, p) = (self.combat, self.pvp.stats);
+        self.log.push(format!(
+            "combat: shots relayed {} dropped {}; hits delivered {} dropped {} cancelled {} capped {} (pvp {}: refused off {}, passive {}, same team {})",
+            c.shots_relayed, c.shots_dropped, c.hits_delivered, c.hits_dropped, c.hits_canceled, c.damage_capped,
+            self.pvp.rule.name(), p.refused_rule_off, p.refused_passive, p.refused_same_team
+        ));
     }
 
     /// An event a client sent, as its rate limiters judged it.
@@ -1024,6 +1157,19 @@ impl Core {
         p.said.push_back(now);
         let name = p.name.clone();
         self.log.push(format!("chat: {name}: {line}"));
+        // "/passive", "/pvp", "/team 2": the server's PvP commands, answered here.
+        let key = self.pvp_key(id);
+        if let Some(r) = self.pvp.command(&key, &name, &line, now) {
+            self.log.push(format!("pvp: {name}: {line} -> {}", r.to_sender));
+            self.chat_to(id, 0, "", &r.to_sender);
+            if let Some(o) = r.to_others {
+                let to: Vec<u16> = self.players.iter().filter(|(&i, p)| i != id && p.chat).map(|(&i, _)| i).collect();
+                for i in to {
+                    self.chat_to(i, 0, "", &o);
+                }
+            }
+            return;
+        }
         // "/kick 3", "/ban ..": a command of the server's, not a line for the others.
         let word = line.strip_prefix('/').and_then(|l| l.split_whitespace().next()).map(str::to_ascii_lowercase);
         if word.is_some_and(|w| admin::COMMANDS.contains(&w.as_str())) {
@@ -1071,7 +1217,9 @@ impl Core {
     }
 
     pub fn drop_player(&mut self, id: u16, why: &str) {
+        let key = self.pvp_key(id);
         let Some(p) = self.players.remove(&id) else { return };
+        self.pvp.leave(&key, self.now);
         self.by_addr.remove(&p.addr);
         self.limits.forget(id);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
@@ -1376,6 +1524,7 @@ impl Core {
         self.kicked.retain(|_, k| now < k.until);
         self.connecting_step(now);
         self.vehicles_step(now);
+        self.combat_log(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);
         let ids: Vec<u16> = self.players.keys().copied().collect();
