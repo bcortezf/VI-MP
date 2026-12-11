@@ -62,7 +62,7 @@ th.r, td.r { text-align: right; } th:last-child, td:last-child { padding-right: 
 tbody td { padding: 0; height: 54px; border-bottom: 1px solid var(--night-2); vertical-align: middle; }
 tbody tr.sel td { background: var(--night-2); }
 tbody tr.sel td:first-child { box-shadow: inset 4px 0 0 var(--flamingo); }
-tbody tr.offline { opacity: .45; }
+tbody tr.offline td:not(.x) { opacity: .45; }
 .name b { font-weight: 600; font-size: 15px; }
 .name small { display: block; }
 .name small { color: var(--mist); font-size: 12px; }
@@ -252,3 +252,33 @@ em.beta { font-style: normal; font-family: var(--display); font-weight: 700; fon
 #updbar .upd-foot { margin-top: 10px; color: var(--mist-2); font-size: 12px; }
 #updbar .upd-bar { margin-top: 12px; height: 6px; background: rgba(255,255,255,.08); }
 #updbar .upd-bar i { display: block; height: 100%; background: var(--flamingo); transition: width .2s; }
+
+/* ---- Servers: where they come from (Public, Added, Local) ---- */
+.sources { display: flex; align-items: flex-end; gap: 4px; padding: 0 24px; margin-bottom: 14px; border-bottom: 1px solid var(--night-3); }
+.sources[hidden] { display: none; }
+.sources a { font-family: var(--display); font-weight: 900; font-style: italic; font-size: 20px; letter-spacing: .02em; text-transform: uppercase; color: var(--mist);
+  padding: 4px 14px 8px 0; margin-right: 14px; position: relative; cursor: pointer; display: flex; align-items: baseline; gap: 8px; }
+.sources a em { font-style: normal; font-weight: 700; font-size: 13px; letter-spacing: .06em; color: var(--mist-2); }
+.sources a:hover { color: var(--sand); }
+.sources a.on { color: var(--sand); }
+.sources a.on em { color: var(--aqua); }
+.sources a.on::after { content: ""; position: absolute; left: 0; right: 6px; bottom: -1px; height: 3px; background: var(--flamingo); transform: skewX(-24deg); }
+.sources .src-note { margin-left: auto; padding-bottom: 10px; color: var(--mist-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* Remove: a ✕ at the row's end (Added, Recent), and Remove all, asked first. */
+th.x, td.x { width: 44px; text-align: center; }
+td:last-child.x, th:last-child.x { padding-right: 12px; }
+td.x .rm { display: inline-grid; place-items: center; width: 28px; height: 28px; color: var(--mist-2); font-size: 13px; cursor: pointer; visibility: hidden; }
+tbody tr:hover td.x .rm, tbody tr.sel td.x .rm { visibility: visible; }
+td.x .rm:hover { color: var(--night-0); background: var(--danger); }
+.btn2.danger { color: var(--danger); border-color: rgba(255, 90, 60, .45); }
+.btn2.danger:hover { border-color: var(--danger); }
+.btn2[hidden] { display: none; }
+.confirm { display: flex; gap: 8px; align-items: center; margin: 0 24px 14px; padding: 12px 12px 12px 16px; background: var(--night-0); border: 1px solid var(--night-3); border-left: 4px solid var(--danger); animation: toast-in .15s ease-out; }
+.confirm[hidden] { display: none; }
+.confirm > div:first-child { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.confirm b { font-family: var(--display); font-weight: 900; font-style: italic; font-size: 20px; text-transform: uppercase; color: var(--sand); }
+.confirm span { color: var(--mist); font-size: 13px; }
+.confirm .btn2.danger { background: var(--danger); color: var(--night-0); border-color: var(--danger); }
+.confirm .btn2.danger:hover { background: var(--sand); border-color: var(--sand); }
+.confirm .ghost { color: var(--mist); }

@@ -432,7 +432,7 @@ fn api_url(channel: &str) -> String {
     })
 }
 
-fn tool(name: &str) -> Command {
+pub(crate) fn tool(name: &str) -> Command {
     // System32's own, not one that happens to be first in PATH.
     let path = std::env::var_os("SystemRoot")
         .map(|r| PathBuf::from(r).join("System32").join(format!("{name}.exe")))

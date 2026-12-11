@@ -24,6 +24,7 @@ use wry::{WebContext, WebViewBuilder};
 
 use crate::hostcfg::{self, HostCfg};
 use crate::ini::Ini;
+use crate::masterlist;
 use crate::update::{self, Release};
 use crate::{exe_dir, game_exe, host_cfg_path, jstr, now_ms, resolve, Ctx};
 use vimp_proto::{
@@ -147,6 +148,30 @@ fn is_this_pc(a: &SocketAddr) -> bool {
 
 /// config.ini's section of the servers added by hand.
 const MANUAL: &str = "manual";
+/// config.ini's section of the servers played on (address = when, in ms).
+const RECENT: &str = "recent";
+
+/// resolve(), remembered for 5 minutes: the masterlist's host names would otherwise wait on DNS every few
+/// seconds, for each one.
+fn resolve_cached(addr: &str) -> Option<SocketAddr> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Some(sa).filter(|s| s.is_ipv4());
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<SocketAddr>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, sa)) = cache.lock().ok()?.get(addr) {
+        if at.elapsed() < Duration::from_secs(300) {
+            return *sa;
+        }
+    }
+    let sa = resolve(addr);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(addr.to_string(), (Instant::now(), sa));
+    }
+    sa
+}
 
 /// An address typed into Add server: host or IP, and the port (DEFAULT_PORT when there is none).
 /// Err, for the page, when it is not one (no spaces, nothing config.ini cannot keep in a key).
@@ -172,23 +197,34 @@ fn manual_addr(host: &str, port: &str) -> Result<String, String> {
 
 /// The page's `state`: who we are, whether the game and the client are found, the servers, and the
 /// server this window hosts (`hosting`, from Host::hosting_json).
-fn state_json(ctx: &Ctx, hosting: &str) -> String {
+///
+/// Each server says where it comes from, for the page's tabs: `public` (on the masterlist), `manual` (added by
+/// hand: the address it was added as), `local`/`lan` (this PC / the local network), `fav`, `recent`, and
+/// `from`, the first of fav, manual, public, scan (found by asking this PC and the network) and recent.
+fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public) -> String {
     let saved = ctx.cfg.pairs("servers");
     // Added by hand (Add server): address = name, the name may be empty.
     let manual = ctx.cfg.pairs(MANUAL);
-    let recent: Vec<String> = ctx.cfg.pairs("recent").into_iter().map(|(k, _)| k).collect();
+    let recent: Vec<String> = ctx.cfg.pairs(RECENT).into_iter().map(|(k, _)| k).collect();
     let mut known: Vec<SocketAddr> = saved.iter().filter_map(|(_, v)| resolve(v)).collect();
     known.extend(manual.iter().filter_map(|(a, _)| resolve(a)));
     known.extend(recent.iter().filter_map(|r| resolve(r)));
+    // The masterlist's (host names resolved once every few minutes, not on every list).
+    let listed: Vec<(&masterlist::Listed, Option<SocketAddr>)> =
+        public.servers.iter().map(|l| (l, resolve_cached(&l.addr))).collect();
+    known.extend(listed.iter().filter_map(|(_, s)| *s));
     let got = probe(&known, Duration::from_millis(700));
 
-    struct Row {
+    struct Row<'a> {
         addr: String,
         label: Option<String>,
         found: Found,
         fav: bool,
         /// The address as it was added by hand, for Remove.
         manual: Option<String>,
+        /// The masterlist's entry.
+        public: Option<&'a masterlist::Listed>,
+        from: &'static str,
     }
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: Vec<SocketAddr> = Vec::new();
@@ -204,6 +240,8 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
             found: Found { info: sa.and_then(|s| got.get(&s).cloned()) },
             fav: true,
             manual: None,
+            public: None,
+            from: "fav",
         });
     }
     for (addr, label) in &manual {
@@ -215,7 +253,32 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
         }
         seen.extend(sa);
         let label = Some(label.clone()).filter(|l| !l.is_empty());
-        rows.push(Row { addr: addr.clone(), label, found: Found { info: sa.and_then(|s| got.get(&s).cloned()) }, fav: false, manual: Some(addr.clone()) });
+        rows.push(Row {
+            addr: addr.clone(),
+            label,
+            found: Found { info: sa.and_then(|s| got.get(&s).cloned()) },
+            fav: false,
+            manual: Some(addr.clone()),
+            public: None,
+            from: "manual",
+        });
+    }
+    for (l, sa) in &listed {
+        // Already a favourite or added by hand: the same row, marked public.
+        if let Some(r) = rows.iter_mut().find(|r| r.addr.eq_ignore_ascii_case(&l.addr) || (sa.is_some() && resolve_cached(&r.addr) == *sa)) {
+            r.public = Some(l);
+            continue;
+        }
+        seen.extend(*sa);
+        rows.push(Row {
+            addr: l.addr.clone(),
+            label: None,
+            found: Found { info: sa.and_then(|s| got.get(&s).cloned()) },
+            fav: false,
+            manual: None,
+            public: Some(l),
+            from: "public",
+        });
     }
     for (sa, r) in &got {
         if seen.contains(sa) {
@@ -226,32 +289,36 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
             continue;
         }
         seen.push(*sa);
-        rows.push(Row { addr: sa.to_string(), label: None, found: Found { info: Some(r.clone()) }, fav: false, manual: None });
+        rows.push(Row { addr: sa.to_string(), label: None, found: Found { info: Some(r.clone()) }, fav: false, manual: None, public: None, from: "scan" });
     }
     for addr in &recent {
         let sa = resolve(addr);
-        if sa.is_some_and(|s| seen.contains(&s)) {
+        if sa.is_some_and(|s| seen.contains(&s)) || rows.iter().any(|r| r.addr == *addr) {
             continue;
         }
         seen.extend(sa);
-        rows.push(Row { addr: addr.clone(), label: None, found: Found::default(), fav: false, manual: None });
+        rows.push(Row { addr: addr.clone(), label: None, found: Found::default(), fav: false, manual: None, public: None, from: "recent" });
     }
 
     let servers: Vec<String> = rows
         .iter()
         .map(|r| {
-            let sa = resolve(&r.addr);
+            let sa = resolve_cached(&r.addr);
             let here = sa.is_some_and(|s| is_this_pc(&s));
-            let lan = sa.is_some_and(|s| match s.ip() {
-                std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-                _ => false,
-            });
+            let lan = !here
+                && sa.is_some_and(|s| match s.ip() {
+                    std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                    _ => false,
+                });
             let place = if here { "this PC" } else if lan { "local network" } else { "internet" };
-            let locked = r.found.info.as_ref().is_some_and(|(i, _)| i.locked);
+            let pl = r.public;
+            let locked = r.found.info.as_ref().map_or(pl.is_some_and(|l| l.locked), |(i, _)| i.locked);
             let (name, players, slots, ping, desc) = match &r.found.info {
                 Some((i, rtt)) => {
                     let d = if i.version != VERSION {
                         format!("This server speaks protocol version {}, this client {VERSION}: update one of them.", i.version)
+                    } else if let Some(d) = pl.map(|l| l.description.clone()).filter(|d| !d.is_empty()) {
+                        d
                     } else if i.spawn.is_some() {
                         "Freeroam: you start at the server's spawn point, with no save game and no police.".to_string()
                     } else {
@@ -259,25 +326,47 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
                     };
                     (i.name.clone(), i.players as u32, i.max as u32, rtt.to_string(), d)
                 }
-                None => (r.label.clone().unwrap_or_else(|| r.addr.clone()), 0, 0, "null".into(), String::new()),
+                // Not answering: what the masterlist says of it, if it is there.
+                None => match pl {
+                    Some(l) => (l.name.clone(), 0, l.max, "null".into(), String::new()),
+                    None => (r.label.clone().unwrap_or_else(|| r.addr.clone()), 0, 0, "null".into(), String::new()),
+                },
             };
             let name = match &r.label {
                 Some(l) if r.found.info.is_some() && !l.eq_ignore_ascii_case(&name) => format!("{name} ({l})"),
                 _ => name,
             };
+            let mode = pl.map(|l| l.mode.to_ascii_lowercase()).filter(|m| !m.is_empty()).map(|m| match m.as_str() {
+                "roleplay" => "rp".to_string(),
+                "freeroam" => "free".to_string(),
+                "racing" | "race" => "races".to_string(),
+                _ => m,
+            });
+            let resources = pl.map(|l| l.resources.iter().map(|x| jstr(x)).collect::<Vec<_>>().join(",")).unwrap_or_default();
             format!(
-                "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":\"free\",\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
-                 \"fav\":{},\"manual\":{},\"recent\":{},\"local\":{here},\"locked\":{locked},\"description\":{}}}",
+                "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":{},\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
+                 \"fav\":{},\"manual\":{},\"recent\":{},\"public\":{},\"from\":\"{}\",\"local\":{here},\"lan\":{lan},\"locked\":{locked},\
+                 \"description\":{},\"resources\":[{resources}]}}",
                 jstr(&name),
                 jstr(&format!("{} · {place}", r.addr)),
+                jstr(mode.as_deref().unwrap_or("free")),
                 r.fav,
                 r.manual.as_deref().map(jstr).unwrap_or_else(|| "null".into()),
                 recent.iter().any(|x| x == &r.addr),
+                pl.is_some(),
+                r.from,
                 jstr(&desc),
                 a = jstr(&r.addr),
             )
         })
         .collect();
+    // How the masterlist went, for the Public tab's empty state.
+    let public_json = format!(
+        "{{\"tried\":{},\"count\":{},\"error\":{}}}",
+        public.at.is_some(),
+        public.servers.len(),
+        public.error.as_deref().map(jstr).unwrap_or_else(|| "null".into())
+    );
 
     let profile = profile_name(ctx);
     let rt = ctx.runtime(None, None);
@@ -309,7 +398,7 @@ fn state_json(ctx: &Ctx, hosting: &str) -> String {
     };
     let opt = |o: Option<String>| o.map(|s| jstr(&s)).unwrap_or_else(|| "null".into());
     format!(
-        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"host\":{},\"hosting\":{hosting},\"game\":{},\"client\":{},\"vicehook\":{},\"servers\":[{}]}}",
+        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"host\":{},\"hosting\":{hosting},\"game\":{},\"client\":{},\"vicehook\":{},\"publicList\":{public_json},\"servers\":[{}]}}",
         jstr(&profile),
         profiles(ctx).iter().map(|p| jstr(p)).collect::<Vec<_>>().join(","),
         settings_json(ctx),
@@ -598,6 +687,9 @@ struct Host {
     /// The newer release the last check found.
     release: Mutex<Option<Release>>,
     updating: AtomicBool,
+    /// The masterlist, as last fetched (Servers > Public).
+    public: Mutex<masterlist::Public>,
+    public_busy: AtomicBool,
 }
 
 impl Host {
@@ -862,6 +954,33 @@ impl Host {
                 }
             }
             "refresh" => {
+                self.fetch_public(true);
+                let _ = self.refresh.send(());
+            }
+            // Removes every server added by hand (Servers > Added > Remove all).
+            "manual_clear" => {
+                let mut ctx = Ctx::load();
+                let n = ctx.cfg.clear(MANUAL);
+                match ctx.save() {
+                    Err(e) => self.notice("bad", &e),
+                    Ok(()) if n > 0 => self.notice("ok", &format!("Removed {n} server{} you added.", if n == 1 { "" } else { "s" })),
+                    Ok(()) => {}
+                }
+                let _ = self.refresh.send(());
+            }
+            // { addr }: takes one server out of Recent; { all: true }: all of them.
+            "recent_remove" => {
+                let mut ctx = Ctx::load();
+                let n = if field(msg, "all").as_deref() == Some("true") {
+                    ctx.cfg.clear(RECENT)
+                } else {
+                    field(msg, "addr").map_or(0, |a| ctx.cfg.remove(RECENT, &a) as usize)
+                };
+                match ctx.save() {
+                    Err(e) => self.notice("bad", &e),
+                    Ok(()) if n > 0 => self.notice("info", if n == 1 { "Taken out of Recent." } else { "Recent is empty." }),
+                    Ok(()) => {}
+                }
                 let _ = self.refresh.send(());
             }
             "win" => {
@@ -992,6 +1111,35 @@ impl Host {
         }
     }
 
+    /// Fetches the masterlist in the background: when `force` (Refresh, at most every 5 s) or when the last
+    /// try is a minute old. The list follows when it comes.
+    fn fetch_public(self: &Arc<Self>, force: bool) {
+        let age = self.public.lock().ok().and_then(|p| p.at.map(|t| t.elapsed()));
+        let due = match age {
+            None => true,
+            Some(a) => a >= Duration::from_secs(if force { 5 } else { 60 }),
+        };
+        if !due || self.public_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let got = masterlist::fetch(&masterlist::url(Ctx::load().get("masterlist")));
+            if let Ok(mut p) = me.public.lock() {
+                p.at = Some(Instant::now());
+                match got {
+                    Ok(list) => {
+                        p.servers = list;
+                        p.error = None;
+                    }
+                    Err(e) => p.error = Some(e),
+                }
+            }
+            me.public_busy.store(false, Ordering::SeqCst);
+            let _ = me.refresh.send(());
+        });
+    }
+
     /// On opening: the client is only in the layer's mods while a game VI:MP started runs (`vimp play` puts it
     /// in and its guard takes it out), so nothing is copied here. What a game that is gone left in (vimp.exe
     /// closed early, a crash, a restart) comes out, so a game opened without VI:MP runs without it.
@@ -1008,7 +1156,7 @@ impl Host {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut ctx = Ctx::load();
-            ctx.cfg.set("recent", &addr, &now_ms().to_string());
+            ctx.cfg.set(RECENT, &addr, &now_ms().to_string());
             let _ = ctx.save();
             let name = profile_name(&ctx);
             me.notice("info", &format!("Starting the game on {addr} as {name}..."));
@@ -1365,6 +1513,8 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         update: Mutex::new(String::new()),
         release: Mutex::new(None),
         updating: AtomicBool::new(false),
+        public: Mutex::new(masterlist::Public::default()),
+        public_busy: AtomicBool::new(false),
     });
 
     // The server list, every few seconds or when something changed.
@@ -1389,7 +1539,12 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
                 let h = host.clone();
                 std::thread::spawn(move || h.check_update(false));
             }
-            let state = state_json(&Ctx::load(), &host.hosting_json());
+            host.fetch_public(false);
+            let ctx = Ctx::load();
+            let state = {
+                let public = host.public.lock().unwrap_or_else(|e| e.into_inner());
+                state_json(&ctx, &host.hosting_json(), &public)
+            };
             host.eval(format!("window.vimp&&window.vimp.state({state})"));
             if let Some(js) = test.take() {
                 host.eval(js);
