@@ -1021,6 +1021,11 @@ void seatStep(Ped me, uint64_t now) {
     if (!g_srvVehicles || g_myId < 0 || !me.valid()) return;
     static bool broken = false;
     if (broken) return;
+    // Just out of a car, GET_VEHICLE_PED_IS_ENTERING still gives it for a moment: asking then took the seat back (beta
+    // 4: the driver got out, asked again 0.2 s later, was given the wheel and the others saw them get in and out again).
+    static uint64_t lastInCar = 0, lastNote = 0;
+    bool inCar = PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
+    if (inCar) lastInCar = now;
     Vehicle v;
     int seat = -3;
     if (!guardedEntering(me, v, seat)) {
@@ -1048,6 +1053,14 @@ void seatStep(Ped me, uint64_t now) {
         for (auto& [l, mv] : g_myVehicles)
             if (mv.veh == v) net = mv.net;
     if (!net) return;  // not a network vehicle: it becomes ours when we are in it (a CLAIM)
+    if (!inCar && lastInCar && now - lastInCar < 1500) {
+        if (now - lastNote > 2000) {
+            logf("seat: not asking for seat %d of vehicle %u: we just got out (%llu ms ago)", seat, net,
+                 (unsigned long long)(now - lastInCar));
+            lastNote = now;
+        }
+        return;
+    }
     // Refused a moment ago: getting in again is stopped again, without asking again for 3 s.
     if (net == g_seatAsk.net && seat == g_seatAsk.seat && g_seatAsk.refusedAt && now - g_seatAsk.refusedAt < 3000) {
         TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
