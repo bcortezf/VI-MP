@@ -91,6 +91,13 @@ from `develop`, for testers; see [docs/UPDATES.md](docs/UPDATES.md)). "Check for
 repo (`target\release`) does not update itself. It downloads with Windows' own `curl.exe` (HTTPS, only from this
 repo's releases) and unzips with `tar.exe`; it checks the SHA-256 itself and installs nothing that does not match.
 
+## Security and trust
+
+What VI:MP does on your PC (files, network, processes, how it loads into the game, updates), what it never does
+(no administrator rights, drivers, registry changes or telemetry), why SmartScreen or an antivirus may warn, how to
+check a download (`SHA256SUMS.txt`, `gh attestation verify`) and how to report a vulnerability:
+[docs/SECURITY.md](docs/SECURITY.md).
+
 ## Test on one PC
 
 ```
