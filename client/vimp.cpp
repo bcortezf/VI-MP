@@ -156,6 +156,7 @@ struct Settings {
     // What a player wears, between games (outfitsync.h).
     bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
     int outfitBody = 1;                      // outfit_body: 1 the copy's body first, items with a slot; 2 also fit; 0 all
+    bool outfitAllow = true;                 // outfit_allow=0: the game's list of allowed bodies is left alone
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -468,6 +469,7 @@ void loadSettings() {
     g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
     g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.outfitBody = std::clamp(std::atoi(iniString("outfit_body", "1").c_str()), 0, 2);
+    g_cfg.outfitAllow = iniString("outfit_allow", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -503,10 +505,10 @@ void loadSettings() {
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
-         "weapon_give %d, outfit_sync %d, outfit_body %d",
+         "weapon_give %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
          (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
-         (int)g_cfg.outfitSync, g_cfg.outfitBody);
+         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
 }
 
 // ---- network ------------------------------------------------------------------------------------

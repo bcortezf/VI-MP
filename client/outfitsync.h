@@ -4,7 +4,10 @@
 // while items are missing (outfit.h decides). A copy whose model is not its player's is not dressed.
 // vimp.ini: outfit_sync=1 (default); 0: nothing read, sent or put on. outfit_body=1 (default): the copy's own body goes
 // into the outfit first and only items that have a slot are put in (2: also only those the game says fit the body).
-// Included by vimp.cpp inside its namespace, after weaponsync.h; log lines start "outfit:".
+// outfit_allow=1 (default): before a copy is dressed, the body key of each of its items is added to the game's list of
+// allowed bodies, which the title fills only for its two lead characters (ReVIved's A115: without it the game drops
+// those items, and a copy wore 13 to 17 of its player's 33). Included by vimp.cpp inside its namespace, after
+// weaponsync.h; log lines start "outfit:".
 //
 // Ported from ReVIved-MP (https://github.com/ReVIvedMP/ReVIved-MP, commit 60ea182), client/src/game/dedicated.rs
 // (`read_outfit`, `Actor::stream_items`, `Actor::dress`, `release_outfit`, notes A77, A115 and A126),
@@ -14,7 +17,8 @@
 // Changed: written in C++ for VI:MP's client; natives are called by hash through ViceHook, the game's functions only
 // after their first bytes match the dump, every call and read guarded; the list is not written into the outfit
 // directly and the outfit's asset references are not used (see outfit.h); the copy must pass the ped guard and have
-// its clothes part before it is captured or dressed (ReVIved's A126 crash).
+// its clothes part before it is captured or dressed (ReVIved's A126 crash). `outfit_allow` from the same file (A115),
+// with longer first bytes checked (they also pin the list the add writes and its count).
 // The body step (outfit_body) is ported from vimp (gecko-vimp, https://github.com/Geckomacabre/vimp, commit c4a47fe),
 // crates/vimp-asi/src/look.rs (`Dresser`, Step::Create), GPL-3.0-or-later, Copyright (c) the vimp contributors.
 // Changed: the fit test that gecko took out (it answers only for items already loaded) is kept as outfit_body=2 and is
@@ -55,7 +59,21 @@ constexpr uint64_t kBody = 0xC4A66B60B1AB2291ull;  // (ped, u32 outfit) -> bool:
 constexpr uint64_t kSlot = 0xDD880D8F2B9452E2ull;  // (u32 item) -> u32: the item's slot (0: none)
 constexpr uint64_t kFits = 0x8822848B713C385Eull;  // (ped, u32 item) -> bool: fits the ped's body (loaded items only)
 
+// outfit_allow (ReVIved's A115). An item with an owner-specific variant has an "owner body" property: the lookup gives
+// its entry (the body key at +8), and both the add-item command and the outfit request drop the item unless that key
+// is on the game's list (count +0x78A94DC, array +0x78A94E0), which the title fills for its two lead characters only.
+// void* ItemBody_Find(u32 hash, u32 variant, u32 0), 17 bytes checked.
+constexpr uint32_t kItemBody = 0x3E49960;
+constexpr uint8_t kItemBodyHead[17] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x89, 0xCA, 0x44, 0x89, 0xC3, 0x44, 0x89, 0xC1};
+// void Bodies_Add(u64 key): the title's own add (no duplicates); its first 24 bytes read the array and the count.
+constexpr uint32_t kBodiesAdd = 0x2776A40, kBodiesCount = 0x78A94DC;
+constexpr uint8_t kBodiesAddHead[24] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
+                                        0x8B, 0x05, 0x8E, 0x2A, 0x13, 0x05, 0x8B, 0x15, 0x84, 0x2A, 0x13, 0x05};
+
 int g_on = -1;  // -1 not checked, 0 off, 1 on
+bool g_allow = false;
+std::unordered_set<uint64_t> g_allowSeen;  // items whose body was looked up already
+int g_bodiesAdded = 0;
 int g_body = 0;  // the body step: 0 off, 1 body and slots, 2 also the fit test
 uintptr_t g_base = 0;
 wsync::RateLog g_rate;
@@ -130,6 +148,22 @@ bool on() {
         logf("outfit: native 0x%016llX is not in this game: %s", (unsigned long long)n,
              n == kFits ? "no fit test (outfit_body=1)" : "body step off, every item put in");
         g_body = n == kFits ? 1 : 0;
+    }
+    g_allow = false;
+    if (!g_cfg.outfitAllow) {
+        logf("outfit: allowed bodies off (outfit_allow=0)");
+    } else {
+        uint8_t a[17] = {}, b[24] = {};
+        if (!readBytes(g_base + kItemBody, a, sizeof a) || std::memcmp(a, kItemBodyHead, sizeof a) != 0)
+            logf("outfit: allowed bodies off: the item body lookup at +0x%X is not what the dump has (%s)", kItemBody, headText(g_base, kItemBody).c_str());
+        else if (!readBytes(g_base + kBodiesAdd, b, sizeof b) || std::memcmp(b, kBodiesAddHead, sizeof b) != 0)
+            logf("outfit: allowed bodies off: the body list add at +0x%X is not what the dump has (%s)", kBodiesAdd, headText(g_base, kBodiesAdd).c_str());
+        else {
+            g_allow = true;
+            uint32_t n = 0;
+            readU32(g_base + kBodiesCount, n);
+            logf("outfit: allowed bodies on (2 functions match the dump; %u bodies in the game's list now)", n);
+        }
     }
     if (!g_body) logf("outfit: body step off%s", g_cfg.outfitBody ? "" : " (outfit_body=0)");
     else logf("outfit: body step on: the copy's body first, then only items with a slot%s", g_body == 2 ? " that fit it" : "");
@@ -311,6 +345,7 @@ void forgetAll() {
 // A session ends (a new one starts): copies and what the server has of ours start over.
 void reset() {
     forgetAll();
+    g_allowSeen.clear();  // the game keeps its list; its add skips what it has
     g_sentFold = 0;
 }
 
@@ -324,6 +359,55 @@ const outfit::List* wanted(uint16_t id, Copy& c, uint32_t& fold) {
     if (!c.fold) return nullptr;
     fold = c.fold;
     return &c.list;
+}
+
+uint64_t itemBody(uint32_t hash, uint32_t variant) {
+    __try {
+        return reinterpret_cast<uint64_t (*)(uint32_t, uint32_t, uint32_t)>(g_base + kItemBody)(hash, variant, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+bool addBody(uint64_t key) {
+    __try {
+        reinterpret_cast<void (*)(uint64_t)>(g_base + kBodiesAdd)(key);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// outfit_allow: the body key of each item of `l` not looked up before goes on the game's list, under the outfit
+// pool's lock. Logged per player when it looked at new items.
+void allow(uint16_t id, const Remote& rm, const outfit::List& l, uint64_t now) {
+    if (!g_allow) return;
+    std::vector<outfit::Item> fresh;
+    for (const outfit::Item& it : l)
+        if (g_allowSeen.insert(it.key()).second) fresh.push_back(it);
+    if (fresh.empty()) return;
+    int carry = 0, added = 0, failed = 0;
+    uint32_t n = 0;
+    if (!lockCall(kLockEnter.rva)) return;
+    for (const outfit::Item& it : fresh) {
+        uint64_t e = itemBody(it.hash, it.variant), key = 0;
+        if (e < 0x10000 || e > 0x7FFFFFFFFFFFull || !readU64(static_cast<uintptr_t>(e) + 8, key) || !key) continue;
+        ++carry;
+        uint32_t before = 0, after = 0;
+        readU32(g_base + kBodiesCount, before);
+        if (!addBody(key)) {
+            ++failed;
+            continue;
+        }
+        readU32(g_base + kBodiesCount, after);
+        if (after != before) ++added;
+    }
+    readU32(g_base + kBodiesCount, n);
+    lockCall(kLockLeave.rva);
+    g_bodiesAdded += added;
+    if (added || failed || g_rate.ok(now, "outfit:"))
+        logf("outfit: player %u (%s): %zu new items, %d carry a body: %d bodies added to the game's list%s (%u in it, %d added "
+             "so far)", id, rm.name.c_str(), fresh.size(), carry, added, failed ? (", " + std::to_string(failed) + " adds failed").c_str() : "",
+             n, g_bodiesAdded);
 }
 
 // The items of `l` to put into the copy's outfit. Without the body step, all; with it, those that have a slot and, at
@@ -384,6 +468,7 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
                 }
             }
             if (ok) {
+                allow(id, rm, c.put, now);
                 for (const outfit::Item& it : c.put)
                     if (!nAddItem(h, it.key())) ++c.refused;
                 ok = request(h);

@@ -151,6 +151,10 @@ outfit_sync=1
 ; game gives a slot are put in, as the game's own scripts dress a ped. 2: also only the items the game says fit that
 ; body (it knows only items already loaded, so the test is skipped when it would leave nothing). 0: every item put in.
 outfit_body=1
+; outfit_allow=1: before a copy is dressed, the body each of its items is made for goes on the game's list of allowed
+; bodies (the game's own add, checked against the dump first). The game fills that list for its two lead characters
+; only and drops every other such item: without it a copy wore 13 to 17 of its player's 33 items. 0: list left alone.
+outfit_allow=1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
