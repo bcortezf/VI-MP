@@ -37,6 +37,7 @@
 #include "scripts.h"
 #include "voice.h"
 #include "pending.h"
+#include "vehstate.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -139,6 +140,9 @@ struct Settings {
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
+    // A vehicle's state and look between games (vehsync.h).
+    bool vehState = true;                    // veh_state=0: the VEHSTATE node is neither sent nor applied
+    bool vehLook = true;                     // veh_look=0: the preset (variant, paint, parts) is left alone
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -182,6 +186,11 @@ namespace newcars {  // pendingguard.h
 bool room(const char* what);
 void made(Vehicle v);
 void beforeDelete(Vehicle v);
+}
+namespace vsync {  // vehsync.h
+void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d);
+void forget(uint16_t net);
+void reset();
 }
 
 FILE* g_log = nullptr;
@@ -432,6 +441,8 @@ void loadSettings() {
         std::string pg = iniString("pending_guard", "1");
         g_cfg.pendingGuard = pg == "0" ? 0 : pg == "watch" ? 2 : 1;
     }
+    g_cfg.vehState = iniString("veh_state", "1") != "0";
+    g_cfg.vehLook = iniString("veh_look", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -466,7 +477,8 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
-    logf("port options: pending_guard %s", g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0");
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d",
+         g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -1237,6 +1249,7 @@ void seatStep(Ped me, uint64_t now) {
 void onItem(const Item& it, uint64_t now) {
     switch (it.kind) {
     case ITEM_ENTITY: {
+        vsync::forget(it.net);
         if (it.owner == g_myId && it.local) {
             auto mv = g_myVehicles.find(it.local);
             if (mv != g_myVehicles.end()) {
@@ -1268,6 +1281,10 @@ void onItem(const Item& it, uint64_t now) {
         break;
     }
     case ITEM_NODE: {
+        if (it.node == vehstate::NODE_VEHSTATE) {
+            vsync::onNode(it.net, it.version, it.data);
+            break;
+        }
         auto f = g_remotes.find(it.net);
         if (f == g_remotes.end()) break;
         Remote& rm = f->second;
@@ -2665,6 +2682,7 @@ void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now);
 namespace {
 
 #include "pendingguard.h"
+#include "vehsync.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -4667,6 +4685,7 @@ void tickBody() {
         g_session = newSession();  // our lanes start over: a new session on the server too
         g_relSend = RelSend{};
         g_relRecv = RelRecv{};
+        vsync::reset();
     }
     if (g_myId < 0 && g_refused.empty() && now - g_lastHello >= 1000) {
         Writer w(HELLO);
@@ -4785,6 +4804,7 @@ void tickBody() {
     }
 
     newcars::step(now);
+    vsync::step(me, now);
 
     // Diagnostics (hito 1): every 5 s, what the game says about us, the camera and each remote ped.
     static uint64_t lastDiag = 0;

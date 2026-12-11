@@ -70,6 +70,7 @@ Nodes:
 | 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
 | 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second; `car_controls`) |
+| 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (bit 0 burnout), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
 SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit); MELEE u8 phase (1 fights or changes
@@ -81,6 +82,12 @@ never sent yet), 10 in a vehicle, 11 dead. Bits: 0 ducking, 1 getting into vehic
 seat `seat`. A copy walks into that vehicle with the animation when it is near (`enter_anim`).
 Nodes 6-7 and event 5 are new in 0.2.5: the server passes every node and event kind on as it is, and an older
 client ignores the kinds it does not know, so 0.2.x servers and clients keep working with them.
+
+VEHSTATE (client/vehsync.h) is a vehicle's look and state, from whoever drives it: the others' copies take it, and
+the server keeps the newest one for whoever starts to see the vehicle, as any node. The preset is the game's hash of
+a vehicle's variant, paint and fitted parts; a car handed over keeps the one it came with. Its versions count per
+vehicle: the next one sent is the last one seen plus 1, so a new owner's is newer than the old one's. Longer data
+is read as far as it is known. A 0.2.x client ignores the node and a 0.2.x server passes it on.
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone

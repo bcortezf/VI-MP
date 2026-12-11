@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use vimp_proto::client::Client;
 use vimp_proto::sim::{Conditions, SimNet};
-use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY};
+use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY, NODE_VEHSTATE};
 use vimp_server::{Config, Core};
 
 const SERVER: usize = 0;
@@ -205,6 +205,29 @@ fn a_late_joiner_gets_the_name_and_model_with_30_percent_loss() {
         assert_eq!(read_appearance(&r.nodes[&NODE_APPEARANCE].1), Some((0xFBF1_DAE4_1545_B75D, 42)));
         assert!(!r.timeline.is_empty());
     }
+}
+
+#[test]
+fn a_vehicles_state_node_reaches_whoever_joins_later() {
+    let mut w = World::new(Conditions::bad(0.10), 7);
+    let a = w.add("A");
+    w.cl[a].claim(1, ENTITY_VEHICLE);
+    w.run(2000, |w| w.walk(a, at(0.0)));
+    let car = w.cl[a].mine[&1];
+    let first = vec![0u8, 0, 0, 0, 250, 250, 0, 1, 0, 0, 0];
+    let newest = vec![1u8, 0, 2, 0, 200, 250, 1, 0x34, 0x12, 0xFE, 0xCA];
+    w.cl[a].set_node(car, NODE_VEHSTATE, first);
+    w.run(500, |w| w.walk(a, at(0.0)));
+    w.cl[a].set_node(car, NODE_VEHSTATE, newest.clone());
+    let t = w.local(a);
+    w.cl[a].send_vehicle_move(car, at(1.0), t);
+    w.run(1000, |w| w.walk(a, at(0.0)));
+    let b = w.add("B");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    });
+    assert_eq!(w.cl[b].remotes[&car].nodes[&NODE_VEHSTATE].1, newest);
 }
 
 #[test]

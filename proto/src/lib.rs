@@ -105,6 +105,9 @@ pub const NODE_HEALTH: u8 = 5;
 pub const NODE_MOTION: u8 = 6;
 /// On a vehicle: i8 steering, u8 throttle, u8 brake, u8 handbrake (its driver's controls).
 pub const NODE_CONTROLS: u8 = 7;
+/// On a vehicle, from its owner: 6 bytes of parts (doors open, doors broken, tyres burst, windows gone, body and
+/// engine health x 250), u8 flags (bit 0 burnout), u32 preset (client/vehstate.h).
+pub const NODE_VEHSTATE: u8 = 8;
 
 // Event kinds (things that happen at a moment).
 pub const EVENT_JUMP: u8 = 1;

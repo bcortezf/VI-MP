@@ -18,6 +18,7 @@
 #include "wire.h"
 #include "anim.h"
 #include "latent.h"
+#include "vehstate.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -62,6 +63,20 @@ struct Client {
     std::map<uint16_t, std::pair<uint16_t, uint16_t>> owners;  // net -> (owner, epoch)
     std::map<std::pair<uint16_t, int>, uint16_t> seats;         // (net, seat) -> player
     std::vector<std::pair<int, int>> refused;                    // (seat, result)
+    std::map<uint16_t, std::pair<uint16_t, vehstate::State>> veh;  // VEHSTATE: net -> (version, state)
+
+    // VEHSTATE of vehicle `net`, newer than the last one seen of it (as client/vehsync.h sends it).
+    void sendState(uint16_t net, const vehstate::State& st) {
+        auto& k = veh[net];
+        k.second = st;
+        Item it;
+        it.kind = ITEM_NODE;
+        it.net = net;
+        it.node = vehstate::NODE_VEHSTATE;
+        it.version = ++k.first;
+        it.data = vehstate::data(st);
+        tx.push(it);
+    }
 
     void blob(uint8_t kind, const std::vector<uint8_t>& b) {
         Item it;
@@ -95,6 +110,8 @@ struct Client {
             gone.insert(it.net);
             break;
         case ITEM_NODE: {
+            vehstate::State st;
+            if (it.node == vehstate::NODE_VEHSTATE && vehstate::read(it.data, st)) veh[it.net] = {it.version, st};
             auto f = remotes.find(it.net);
             if (f == remotes.end()) break;
             if (it.node == NODE_IDENTITY) f->second.name.assign(it.data.begin(), it.data.end());
@@ -194,8 +211,8 @@ struct Client {
     }
 
     void tick(uint64_t now) {
-        static uint64_t lastHello[2] = {0, 0}, lastPing[2] = {0, 0};
-        int k = label[0] == 'A' ? 0 : 1;
+        static uint64_t lastHello[3] = {0, 0, 0}, lastPing[3] = {0, 0, 0};
+        int k = label[0] - 'A';
         if (id < 0 && now - lastHello[k] >= 300) {
             Writer w(HELLO);
             w.put<uint16_t>(kVersion);
@@ -275,8 +292,8 @@ int main(int argc, char** argv) {
     std::string host = addr.substr(0, addr.find(':')), port = addr.substr(addr.find(':') + 1);
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    Client a{"A"}, b{"B"};
-    if (!open(a, host.c_str(), port.c_str()) || !open(b, host.c_str(), port.c_str())) return 2;
+    Client a{"A"}, b{"B"}, joiner{"C"};  // C joins at 10 s
+    if (!open(a, host.c_str(), port.c_str()) || !open(b, host.c_str(), port.c_str()) || !open(joiner, host.c_str(), port.c_str())) return 2;
     printf("wire_test against %s, %.0f %% loss each way\n", addr.c_str(), g_loss * 100);
     latentChecks();
 
@@ -411,8 +428,29 @@ int main(int argc, char** argv) {
             }
             animSent = true;
         }
+        // VEHSTATE: A says its car's state once it has it; B, once it drives it, says its own.
+        static int vehSent = 0;
+        if (a.car && vehSent == 0 && now - start > 2000) {
+            vehstate::State st;
+            st.parts[vehstate::kDoorsOpen] = 1;
+            st.parts[vehstate::kBody] = 200;
+            st.preset = 0xCAFE1234u;
+            a.sendState(a.car, st);
+            vehSent = 1;
+        }
+        if (vehSent == 1 && b.owners.count(a.car) && b.owners[a.car].first == b.id && b.veh.count(a.car)) {
+            vehstate::State st = b.veh[a.car].second;
+            st.parts[vehstate::kTyres] = 2;
+            st.flags = vehstate::kBurnout;
+            b.sendState(a.car, st);
+            vehSent = 2;
+        }
         a.tick(now);
         b.tick(now);
+        if (now - start > 10000) {
+            joiner.receive(now);
+            joiner.tick(now);
+        }
         Sleep(5);
     }
 
@@ -470,6 +508,25 @@ int main(int argc, char** argv) {
         }
     }
     check(a.tx.pending.empty(), "everything A sent was acked");
+    {
+        auto seen = b.veh.find(a.car);
+        check(seen != b.veh.end() && seen->second.second.preset == 0xCAFE1234u && seen->second.second.parts[vehstate::kDoorsOpen] == 1 &&
+                  seen->second.second.parts[vehstate::kBody] == 200,
+              "B gets A's VEHSTATE of its car");
+        auto late = joiner.veh.find(a.car);
+        check(joiner.id >= 0 && late != joiner.veh.end() && late->second.second.preset == 0xCAFE1234u,
+              "C, who joined later, gets the car's VEHSTATE");
+        if (b.vehicles) {
+            check(late != joiner.veh.end() && late->second.first == 2 && late->second.second.parts[vehstate::kTyres] == 2 &&
+                      late->second.second.flags == vehstate::kBurnout,
+                  "C gets the newest one, sent by B after the hand-over");
+            auto back = a.veh.find(a.car);
+            check(back != a.veh.end() && back->second.first == 2, "A is told the state B sends");
+        }
+        Writer quit(BYE);
+        sendto(joiner.s, reinterpret_cast<const char*>(quit.b.data()), static_cast<int>(quit.b.size()), 0,
+               reinterpret_cast<const sockaddr*>(&joiner.server), sizeof joiner.server);
+    }
 
     // A leaves (BYE three times: it may be lost): B is told.
     for (int i = 0; i < 3; ++i) {
