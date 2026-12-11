@@ -1993,10 +1993,25 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
         if (!rm.haveInfo) return false;  // its model first
         Pose p;
         if (!poseAt(rm, renderTime(rm, now), p)) return false;
+        float at[3] = {p.pos[0], p.pos[1], p.pos[2]};
         if (const char* why = spotTaken(id, p.pos)) {
-            setState(id, rm, std::string("waiting: ") + why, now);
-            rm.nextSpawnTry = now + 1000;
-            return true;
+            // Beta 4b: a car whose owner stood beside it waited 84 s for a player joining late ("a player stands
+            // there": its owner's copy) and only came when its owner got in. A remote player's copy at the spot: the
+            // car is made 4 m above it (out of the spot) and put at its pose on its first frame, where its body
+            // pushes the copy aside. Our own ped, or a car, at the spot: still waited for.
+            if (std::strcmp(why, "a player stands there") != 0) {
+                setState(id, rm, std::string("waiting: ") + why, now);
+                rm.nextSpawnTry = now + 1000;
+                return true;
+            }
+            at[2] += 4.0f;
+            float above[3] = {at[0], at[1], at[2]};
+            if (spotTaken(id, above)) {
+                setState(id, rm, std::string("waiting: ") + why, now);
+                rm.nextSpawnTry = now + 1000;
+                return true;
+            }
+            logf("vehicle %u: a player's copy stands where it goes: made 4 m above, then put in place", id);
         }
         uint64_t other = g_cfg.carFallback && g_cfg.carFallback != rm.model ? g_cfg.carFallback
                        : rm.model != 0xC90B5928E300DA7Full ? 0xC90B5928E300DA7Full : 0xAB8A9425D879B1C4ull;
@@ -2007,7 +2022,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
         char st[48];
         snprintf(st, sizeof st, "creating (try %d%s)", rm.spawnTries, fallback ? ", fallback" : "");
         setState(id, rm, st, now);
-        askSpawn(id, rm, true, model, p.pos, p.heading, fallback, now);
+        askSpawn(id, rm, true, model, at, p.heading, fallback, now);
         return true;
     }
     now = got.asked;
