@@ -69,6 +69,15 @@ void geometry() {
     check(combat::linePasses(a, b, ahead, combat::kShotNearM), "a shot's line goes on past its point");
     check(!combat::linePasses(a, b, behind, combat::kShotNearM), "but not behind the shooter");
     check(combat::isMelee(0) && combat::isMelee(kUnarmed) && !combat::isMelee(kPistol), "fists are melee, a pistol is not");
+    // A copy at the origin shooting north: its gun hand 0.5 m north, 0.2 m east (right), 0.45 m up; heading 0.
+    float copy[3] = {0, 0, 1}, at1[3] = {0, 20, 1}, hand[3], h = -1;
+    combat::gunHand(copy, at1, hand, h);
+    check(std::fabs(hand[0] - 0.2f) < 1e-5f && std::fabs(hand[1] - 0.5f) < 1e-5f && std::fabs(hand[2] - 1.45f) < 1e-5f && std::fabs(h) < 1e-5f,
+          "a copy's shot starts at its gun hand, and it faces the shot");
+    float east[3] = {20, 0, 1};
+    combat::gunHand(copy, east, hand, h);
+    check(std::fabs(h - 4.712389f) < 1e-4f && std::fabs(hand[0] - 0.5f) < 1e-5f && std::fabs(hand[1] + 0.2f) < 1e-5f,
+          "shooting east: heading 270 degrees (0 to 2 pi), the hand to the south");
 }
 
 void reportedAndFollowed() {

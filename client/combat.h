@@ -80,6 +80,20 @@ inline void muzzle(const float pos[3], const float to[3], float out[3]) {
     for (int i = 0; i < 3; ++i) out[i] = from[i] + d[i] * k;
 }
 
+// Where another player's shot starts on their copy here (ReVIved-MP's A78, client/src/game/dedicated.rs): the gun hand,
+// 0.5 m ahead toward the target, 0.2 m to the right, 0.45 m up from the copy's root; and the heading that faces it
+// (0 to 2 pi, as SET_ENTITY_HEADING takes it in this build).
+inline void gunHand(const float copy[3], const float at[3], float from[3], float& heading) {
+    float d[2] = {at[0] - copy[0], at[1] - copy[1]};
+    float len = std::max(1e-3f, std::sqrt(d[0] * d[0] + d[1] * d[1]));
+    float fx = d[0] / len, fy = d[1] / len;
+    from[0] = copy[0] + fx * 0.5f + fy * 0.2f;
+    from[1] = copy[1] + fy * 0.5f - fx * 0.2f;
+    from[2] = copy[2] + 0.45f;
+    heading = std::atan2(-fx, fy);
+    if (heading < 0) heading += 6.2831853f;
+}
+
 // Whether the line from `from` through `to` (on to kShotRangeM) passes within `within` of `at`.
 inline bool linePasses(const float from[3], const float to[3], const float at[3], float within) {
     float d[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};

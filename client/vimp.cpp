@@ -162,6 +162,7 @@ struct Settings {
     bool copyTarget = true;                  // copy_target=0: copies stay invincible and in their own group
     bool damageSync = true;                  // damage_sync=0: no hits sent, no hurts taken
     int hurtApply = 1;                       // hurt_apply: 1 APPLY_DAMAGE_TO_PED, then set if it did not take; 0 set
+    bool shotSync = true;                    // shot_sync=0: the others' shots are only logged, not fired from their copy
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -482,6 +483,7 @@ void loadSettings() {
     g_cfg.copyTarget = iniString("copy_target", "1") != "0";
     g_cfg.damageSync = iniString("damage_sync", "1") != "0";
     g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
+    g_cfg.shotSync = iniString("shot_sync", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -521,8 +523,8 @@ void loadSettings() {
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
          (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
          (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
-    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d", (int)g_cfg.copyTarget, (int)g_cfg.damageSync,
-         g_cfg.hurtApply);
+    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d", (int)g_cfg.copyTarget, (int)g_cfg.damageSync,
+         g_cfg.hurtApply, (int)g_cfg.shotSync);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -2860,6 +2862,11 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         if (ev.kind == anim::EVENT_MELEE) meleeEvent(id, rm, ev.data, now);
         if (ev.kind == EVENT_SHOOT) {
             rm.lastShot = now;
+            if (ev.data.size() >= 12) {
+                float at[3];
+                std::memcpy(at, ev.data.data(), 12);
+                csync::shotPlay(id, rm, at, now);  // shot_sync: a bullet of 0 damage from the copy
+            }
             if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) ++g_mtotal.shotsIn;
             if (rm.shotsLogged++ < 20 && ev.data.size() >= 12) {
                 float at[3];

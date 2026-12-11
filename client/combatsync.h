@@ -47,12 +47,13 @@ struct Track {
     Ped ped;             // the copy these are about (made again: all starts over)
     combat::HealthTrack health;
     int tamed = -1;      // -1 not yet, 0 invincible, 1 can be hurt
+    uint64_t lastShot = 0;
 };
 std::map<uint16_t, Track> g_tracks;
 
 Track& track(uint16_t id, Ped ped) {
     Track& t = g_tracks[id];
-    if (t.ped != ped) t = Track{ped, {}, -1};
+    if (t.ped != ped) t = Track{ped, {}, -1, 0};
     return t;
 }
 combat::Blame g_blame;
@@ -283,6 +284,42 @@ void step(Ped me, uint64_t now) {
                      rm.name.c_str(), o.damage, o.byCar ? "our car" : "our weapon", o.recorded ? "yes" : "no", g_n.hits, g_n.damage);
         }
     }
+}
+
+// ---- D3: the others' shots, seen -----------------------------------------------------------------------------------
+// shot_sync=1. A SHOOT event of a copy's player (where its shot went) fires a real bullet here, as ReVIved does (A78:
+// the game ignores SET_PED_SHOOTS_AT_COORD for copies): from the copy's gun hand (0.5 m ahead, 0.2 m to the right,
+// chest high) to that point, with no owner (a78-06: the game drops a bullet whose owner or ignored entity is a copy)
+// and damage 0: muzzle flash, sound, tracer and impacts show here, and the hit is the shooter's to report (HIT/HURT).
+// The copy turns to the shot. Not in a vehicle (the bullet would hit it).
+constexpr Hash kDefaultGun = 0x2F824957;  // gecko-vimp's default when the copy's weapon is not known
+struct ShotCounts { uint32_t played = 0, skipped = 0; } g_shots;
+
+void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
+    if (!g_cfg.shotSync || id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned) return;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        logf("shot: on (shot_sync=1): the others' shots fire a bullet of 0 damage from their copy");
+    }
+    Track& t = track(id, rm.ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(rm.ped) || ENTITY::IS_ENTITY_DEAD(rm.ped) || PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE) ||
+        !std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2]) || now - t.lastShot < 100) {
+        if (often(++g_shots.skipped)) logf("shot: player %u (%s): a shot not shown (copy dead, in a vehicle, or too soon; %u so far)", id, rm.name.c_str(), g_shots.skipped);
+        return;
+    }
+    t.lastShot = now;
+    Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+    float copy[3] = {c.x, c.y, c.z}, hand[3], h = 0;
+    combat::gunHand(copy, at, hand, h);
+    ENTITY::SET_ENTITY_HEADING(rm.ped, h);
+    Vector3 from = vec(hand[0], hand[1], hand[2]);
+    Hash w = static_cast<Hash>(rm.weapon & 0xFFFFFFFFull);
+    MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(from, vec(at[0], at[1], at[2]), 0, TRUE, w ? w : kDefaultGun, Entity{}, TRUE,
+                                                          -1.0f, FALSE, Entity{}, Entity{});
+    if (often(++g_shots.played))
+        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0], at[1],
+             at[2], w ? w : kDefaultGun, g_shots.played);
 }
 
 }  // namespace csync
