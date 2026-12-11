@@ -1,10 +1,10 @@
-// A vehicle's state as it goes between games (NODE_VEHSTATE, docs/PROTOCOL.md): its parts, whether it burns out
-// and its preset. No game here (wire_test.cpp checks it); the game side is vehsync.h.
+// A vehicle's state as it goes between games (NODE_VEHSTATE, docs/PROTOCOL.md): its parts, whether it burns out,
+// its lights and its preset. No game here (wire_test.cpp checks it); the game side is vehsync.h.
 //
 // The six bytes of parts, what counts as a change and health 0..1 to 0..250 are from ReVIved-MP
 // (https://github.com/ReVIvedMP/ReVIved-MP, commit 60ea182), client/src/game/dedicated.rs (VehNatives,
 // veh_status_tick), GPL-3.0-or-later, Copyright (c) the ReVIvedMP contributors. Changed: written in C++, with the
-// burnout flag and the preset beside them, and the test for a repair.
+// flags and the preset beside them, and the test for a repair.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +20,10 @@ constexpr size_t kSize = 11;
 // parts: [doors fully open, doors broken off, tyres burst, windows gone, body health x 250, engine health x 250];
 // bit = door, wheel or window index.
 enum : int { kDoorsOpen = 0, kDoorsBroken = 1, kTyres = 2, kWindows = 3, kBody = 4, kEngine = 5, kParts = 6 };
-constexpr uint8_t kBurnout = 1;  // flags
+// flags. The two lights bits mean something only with kLightsKnown (the sender could read them); the siren and the
+// indicators are reserved: neither sent nor applied yet.
+constexpr uint8_t kBurnout = 1, kLights = 2, kHighBeams = 4, kSiren = 8, kIndicatorLeft = 16, kIndicatorRight = 32,
+                  kLightsKnown = 64;
 
 struct State {
     uint8_t parts[kParts] = {0, 0, 0, 0, 250, 250};  // an undamaged vehicle with everything shut
@@ -51,7 +54,7 @@ inline bool read(const std::vector<uint8_t>& d, State& s) {
 }
 
 // Nothing broken, nothing open, nothing burning out.
-inline bool intact(const State& s) { return std::memcmp(s.parts, State{}.parts, kParts) == 0 && !s.flags; }
+inline bool intact(const State& s) { return std::memcmp(s.parts, State{}.parts, kParts) == 0 && !(s.flags & kBurnout); }
 
 // Worth sending: health wobbles by a point or two, so a change under 8 (of 250) of it alone is not.
 inline bool differs(const State& a, const State& b) {

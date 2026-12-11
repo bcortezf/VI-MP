@@ -147,6 +147,7 @@ struct Settings {
     bool vehState = true;                    // veh_state=0: the VEHSTATE node is neither sent nor applied
     bool vehLook = true;                     // veh_look=0: the preset (variant, paint, parts) is left alone
     bool vehParts = true;                    // veh_parts=0: doors, tyres, windows and health are left alone
+    bool vehLights = true;                   // veh_lights=0: headlights and high beams are not read or put on
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
@@ -452,6 +453,7 @@ void loadSettings() {
     g_cfg.vehLook = iniString("veh_look", "1") != "0";
     g_cfg.vehParts = iniString("veh_parts", "1") != "0";
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
+    g_cfg.vehLights = iniString("veh_lights", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -486,9 +488,9 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
-    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, car_controls_send %d",
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.carControlsSend);
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend);
 }
 
 // ---- network ------------------------------------------------------------------------------------

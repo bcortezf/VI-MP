@@ -274,6 +274,10 @@ void vehStateChecks() {
     check(!vehstate::read(std::vector<uint8_t>(10), b), "veh state: short data refused");
     vehstate::State whole, hurt;
     check(vehstate::intact(whole) && !vehstate::intact(a), "veh state: intact");
+    vehstate::State lit, back;
+    lit.flags = vehstate::kLightsKnown | vehstate::kLights | vehstate::kHighBeams;
+    check(vehstate::data(lit)[6] == 0x46 && vehstate::read(vehstate::data(lit), back) && back == lit, "veh state: the lights bits");
+    check(vehstate::differs(whole, lit) && vehstate::intact(lit), "veh state: lights are sent and leave a car intact");
     hurt.parts[vehstate::kBody] = 243;
     check(!vehstate::differs(whole, hurt), "veh state: health under 8 off is not sent");
     hurt.parts[vehstate::kBody] = 242;

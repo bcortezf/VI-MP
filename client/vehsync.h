@@ -1,16 +1,17 @@
 // A vehicle's look and state the same in every game: its preset (variant, paint and fitted parts), its doors, tyres,
-// windows and health, and whether it burns out go from whoever drives it to the others in NODE_VEHSTATE
-// (vehstate.h), and their copies apply what differs.
+// windows and health, whether it burns out and its headlights go from whoever drives it to the others in
+// NODE_VEHSTATE (vehstate.h), and their copies apply what differs.
 // vimp.ini: veh_state=0 turns the whole node off; veh_look the preset, veh_parts the doors, tyres, windows and
-// health, veh_burnout the burnout. Included by vimp.cpp inside its namespace, after pendingguard.h; log lines start
-// "veh state:" and "veh look:".
+// health, veh_burnout the burnout, veh_lights the headlights and high beams. Included by vimp.cpp inside its
+// namespace, after pendingguard.h; log lines start "veh state:", "veh look:" and "veh lights:".
 //
 // Ported from ReVIved-MP (https://github.com/ReVIvedMP/ReVIved-MP, commit 60ea182), client/src/game/dedicated.rs
 // (veh_look_comp, veh_preset, veh_preset_tick, VehNatives and veh_status_tick), GPL-3.0-or-later, Copyright (c) the
 // ReVIvedMP contributors.
 // Changed: written in C++ for VI:MP's client; preset and state go in one state node of the vehicle entity; a car
 // handed over keeps the preset its maker said; a repair is told by a broken part becoming whole (not only by the
-// whole car reading as new); doors are left alone on a copy while someone gets in or out; burnout is added.
+// whole car reading as new); doors are left alone on a copy while someone gets in or out; burnout and lights are
+// added (the lights' reader is not from there: it was read from the game's dump).
 #pragma once
 
 namespace vsync {
@@ -24,7 +25,18 @@ const GameFn kLookComp = {
 constexpr uint32_t kPresetAt = 0x2E4;
 constexpr uint64_t kApplyPreset = 0x6641A3E95C5A9BCFull;  // _APPLY_VEHICLE_PRESET_BY_HASH(vehicle, preset)
 
-int g_on = -1, g_look = -1;  // -1 not checked, 0 off, 1 on
+// ---- the lights' reader --------------------------------------------------------------------------
+// No native reads a vehicle's lights. SET_VEHICLE_LIGHTS and SET_VEHICLE_FULLBEAM write them as variables of the
+// vehicle, looked up by its id, and the game's own code reads them back with the function below (read from the dump).
+const GameFn kStateStore = {
+    0x4E9DBE0, {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1},
+    "vehicle variables lookup"};
+const GameFn kStateBool = {
+    0x6BD00, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x89, 0xD1, 0xE8, 0xD1, 0x01, 0x00, 0x00, 0x83},
+    "vehicle variable read"};
+constexpr uint32_t kLightsVar = 0xC6A2C4F2, kHighBeamVar = 0xE3A0BAC9;
+
+int g_on = -1, g_look = -1, g_lights = -1;  // -1 not checked, 0 off, 1 on
 uintptr_t g_base = 0;
 
 // What the server holds of each vehicle, as far as we know: said by its driver, or sent by us.
@@ -48,6 +60,9 @@ struct Copy {
     vehstate::State have;
     bool haveRead = false, burnout = false;
     uint64_t partsAfter = 0;  // not before: it was just made or dressed
+    uint64_t lightsAt = 0, lightsSaidAt = 0;
+    uint8_t lightsWant = 0;
+    int lightsTries = 0;
     // Someone getting in or out: its doors are left alone until then.
     uint64_t busyUntil = 0, saidAt = 0;
     Entity seats[4] = {};
@@ -64,7 +79,8 @@ bool on() {
     if (!g_cfg.vehState) {
         logf("veh state: off: veh_state=0");
         logf("veh look: off: veh_state=0");
-        g_look = 0;
+        logf("veh lights: off: veh_state=0");
+        g_look = g_lights = 0;
         return false;
     }
     g_on = 1;
@@ -79,6 +95,21 @@ bool on() {
     } else {
         g_look = 1;
         logf("veh look: on (appearance lookup matches the dump)");
+    }
+    g_lights = 0;
+    if (!g_cfg.vehLights) logf("veh lights: off: veh_lights=0");
+    else if (!g_base) logf("veh lights: off: no game image");
+    else {
+        const GameFn* wrong = nullptr;
+        for (const GameFn* f : {&kStateStore, &kStateBool, &kObjectFromRef})
+            if (!wrong && !headMatches(g_base, *f)) wrong = f;
+        if (wrong) {
+            logf("veh lights: off: the %s at +0x%X is not what the dump has (%s)", wrong->what, wrong->rva,
+                 headText(g_base, wrong->rva).c_str());
+        } else {
+            g_lights = 1;
+            logf("veh lights: on (the lights' reader matches the dump)");
+        }
     }
     return true;
 }
@@ -98,6 +129,42 @@ bool readPreset(Vehicle v, uint32_t& preset) {
     if (g_look != 1 || !vehicleObject(v, object, id)) return false;
     uint64_t comp = lookComp(id);
     return comp >= 0x10000 && readU32(static_cast<uintptr_t>(comp) + kPresetAt, preset);
+}
+
+// 1 read, 0 the vehicle has no variables, -1 the call faulted.
+int askLights(uint32_t id, bool& lights, bool& high) {
+    __try {
+        uint64_t store = reinterpret_cast<uint64_t (*)(uint32_t)>(g_base + kStateStore.rva)(id);
+        if (store < 0x10000) return 0;
+        auto get = reinterpret_cast<bool (*)(uint64_t, uint32_t)>(g_base + kStateBool.rva);
+        lights = get(store, kLightsVar);
+        high = get(store, kHighBeamVar);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+bool readLights(Vehicle v, bool& lights, bool& high) {
+    uintptr_t object = 0;
+    uint32_t id = 0;
+    if (g_lights != 1 || !vehicleObject(v, object, id)) return false;
+    int got = askLights(id, lights, high);
+    if (got < 0) {
+        g_lights = 0;
+        logf("veh lights: off: reading them failed (guarded)");
+    }
+    return got == 1;
+}
+
+bool putLights(Vehicle v, bool lights, bool high, bool setLights, bool setHigh) {
+    __try {
+        if (setLights) vh::invoke<void>(0x6AD351829D60F5F1ull, v, lights ? 2 : 1);  // SET_VEHICLE_LIGHTS: on, off
+        if (setHigh) vh::invoke<void>(0x9408EC238C9C66B2ull, v, high ? TRUE : FALSE);  // SET_VEHICLE_FULLBEAM
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool applyPreset(Vehicle v, uint32_t preset) {
@@ -208,9 +275,14 @@ void burnoutFailed() {
 }
 
 std::string partsText(const vehstate::State& s) {
-    char b[160];
-    std::snprintf(b, sizeof b, "doors open 0x%02X broken 0x%02X, tyres 0x%02X, windows gone 0x%02X, body %u engine %u%s",
-                  s.parts[0], s.parts[1], s.parts[2], s.parts[3], s.parts[4], s.parts[5], (s.flags & vehstate::kBurnout) ? ", burnout" : "");
+    char b[200];
+    const char* lights = !(s.flags & vehstate::kLightsKnown) ? "not read"
+                         : (s.flags & vehstate::kHighBeams)  ? "high beams"
+                         : (s.flags & vehstate::kLights)     ? "on"
+                                                             : "off";
+    std::snprintf(b, sizeof b, "doors open 0x%02X broken 0x%02X, tyres 0x%02X, windows gone 0x%02X, body %u engine %u, lights %s%s",
+                  s.parts[0], s.parts[1], s.parts[2], s.parts[3], s.parts[4], s.parts[5], lights,
+                  (s.flags & vehstate::kBurnout) ? ", burnout" : "");
     return b;
 }
 
@@ -274,6 +346,9 @@ void ours(Ped me, uint64_t now) {
             if (!askBurnout(mv.veh, burning)) burnoutFailed();
         }
         st.flags = burning ? vehstate::kBurnout : 0;
+        bool lit = false, high = false;
+        if (readLights(mv.veh, lit, high))
+            st.flags |= vehstate::kLightsKnown | (lit ? vehstate::kLights : 0) | (high ? vehstate::kHighBeams : 0);
         if (!(k.read == mv.veh)) {
             k.read = mv.veh;
             logf("veh state: ours (vehicle %u) first reading: %s, preset 0x%08X", mv.net, partsText(st).c_str(), st.preset);
@@ -402,6 +477,42 @@ void repairAndBreak(uint16_t net, Copy& c, const vehstate::State& want, uint64_t
     }
 }
 
+// The headlights and high beams on a copy: what differs from the copy's own reading, at most once a second and 3
+// times for the same (if something keeps putting them back, it wins).
+void lightUp(uint16_t net, Copy& c, uint8_t flags, uint64_t now) {
+    if (!(flags & vehstate::kLightsKnown) || now - c.since < 1500 || now - c.lightsAt < 1000) return;
+    bool lit = false, high = false;
+    if (!readLights(c.v, lit, high)) return;
+    const uint8_t want = flags & (vehstate::kLights | vehstate::kHighBeams);
+    const uint8_t have = (lit ? vehstate::kLights : 0) | (high ? vehstate::kHighBeams : 0);
+    if (want != c.lightsWant) {
+        c.lightsWant = want;
+        c.lightsTries = 0;
+    }
+    if (want == have) {
+        if (now - c.lightsAt >= 10000) c.lightsTries = 0;  // it held: a later change of ours gets its tries
+        return;
+    }
+    if (c.lightsTries > 3) return;
+    c.lightsAt = now;
+    if (++c.lightsTries > 3) {
+        logf("veh lights: vehicle %u keeps lights %d high %d against its driver's %d %d: left as it is", net, (int)lit, (int)high,
+             (int)!!(want & vehstate::kLights), (int)!!(want & vehstate::kHighBeams));
+        return;
+    }
+    if (!putLights(c.v, want & vehstate::kLights, want & vehstate::kHighBeams, (want ^ have) & vehstate::kLights,
+                   (want ^ have) & vehstate::kHighBeams)) {
+        g_lights = 0;
+        logf("veh lights: off: SET_VEHICLE_LIGHTS or SET_VEHICLE_FULLBEAM failed (guarded)");
+        return;
+    }
+    if (now - c.lightsSaidAt >= 1000) {
+        c.lightsSaidAt = now;
+        logf("veh lights: vehicle %u had lights %d high %d: putting %d %d (try %d)", net, (int)lit, (int)high,
+             (int)!!(want & vehstate::kLights), (int)!!(want & vehstate::kHighBeams), c.lightsTries);
+    }
+}
+
 void copies(Ped me, uint64_t now) {
     for (auto& [net, rm] : g_remotes) {
         if (rm.kind != ENTITY_VEHICLE || !rm.spawned || net >= 0xFF00 || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
@@ -429,6 +540,7 @@ void copies(Ped me, uint64_t now) {
         if (k == g_known.end() || !k->second.any) continue;
         if (g_look == 1) dress(net, c, k->second.st.preset, now);
         repairAndBreak(net, c, k->second.st, now);
+        lightUp(net, c, k->second.st.flags, now);
     }
 }
 
