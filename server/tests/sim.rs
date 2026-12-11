@@ -1877,6 +1877,36 @@ mod pvp {
     }
 }
 
+/// The default hardcap resource: with sv_maxclients 1 the second player is told the server is full.
+#[test]
+fn hardcap_refuses_past_sv_maxclients() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::Runtime;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/example/resources/hardcap");
+    let mut w = World::new(Conditions::PERFECT, 29);
+    w.core.ask_before_joining(true);
+    let mut rt = Runtime::new(std::collections::HashMap::from([("sv_maxclients".to_string(), ("1".to_string(), false))]));
+    rt.start(&Resource::load("hardcap", &dir).unwrap()).unwrap();
+    let mut log = Vec::new();
+    let mut knock = |w: &mut World, rt: &mut Runtime, log: &mut Vec<String>, name: &str| {
+        w.cl.push(Client::new(name));
+        w.skew.push(1_000_000 * w.cl.len() as u64 + 37);
+        w.dead.push(false);
+        let i = w.cl.len() - 1;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            w.frame();
+            pump(w, rt, log);
+        }
+        i
+    };
+    let ana = knock(&mut w, &mut rt, &mut log, "Ana");
+    let bo = knock(&mut w, &mut rt, &mut log, "Bo");
+    assert!(w.cl[ana].id.is_some(), "{:?}", w.cl[ana].refused);
+    assert!(w.cl[bo].id.is_none());
+    assert_eq!(w.cl[bo].refused.as_deref(), Some("This server is full (1 players)."), "{log:?}");
+}
+
 /// A chat line "/name ..." of a command a resource registered goes to the scripts, not to the other
 /// players; any other line stays a chat line.
 #[test]
