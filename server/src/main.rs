@@ -319,6 +319,7 @@ fn main() {
     let ms = || start.elapsed().as_millis() as u64;
     let cfg_max = cfg.max;
     let server_name = cfg.name.clone();
+    let locked = cfg.password.is_some();
     let port = bind.parse::<std::net::SocketAddr>().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let tick_hz = cfg.tick_hz;
     let mut core = Core::new(cfg);
@@ -407,6 +408,7 @@ fn main() {
                 players: core.player_ids().len(),
                 max_players: max,
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                locked,
             });
             if let Some(l) = line {
                 log(&l);

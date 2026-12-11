@@ -1,8 +1,8 @@
 //! The heartbeat to the public masterlist: with `sv_master 1` in server.cfg the server tells the masterlist,
-//! about once a minute, that it is up (name, port, players, max players, version), so the launcher's
+//! about once a minute, that it is up (name, port, players, max players, version, whether it has a password), so the launcher's
 //! Public tab lists it. Off by default, so a private server is never listed by accident.
 //!
-//! Only those five fields are sent: no user name, path, address or e-mail. The masterlist sees the IP the
+//! Only those six fields are sent: no user name, path, address or e-mail. The masterlist sees the IP the
 //! request comes from, as any server would.
 //!
 //! Std only: Windows' own curl.exe posts the JSON, as the CLI's updater does, on a thread of its own so the
@@ -29,6 +29,8 @@ pub struct Heartbeat {
     pub players: usize,
     pub max_players: usize,
     pub version: String,
+    /// The server asks for a password (sv_password / --password).
+    pub locked: bool,
 }
 
 /// The masterlist's answer: `{"ok":true,"verified":bool,"ttl":120}`.
@@ -69,12 +71,13 @@ impl Heartbeat {
     /// The POST body. The name is cleaned; players never above max_players.
     pub fn json(&self) -> String {
         format!(
-            "{{\"name\":{},\"port\":{},\"players\":{},\"max_players\":{},\"version\":{}}}",
+            "{{\"name\":{},\"port\":{},\"players\":{},\"max_players\":{},\"version\":{},\"locked\":{}}}",
             esc(&clean_name(&self.name)),
             self.port,
             self.players.min(self.max_players),
             self.max_players,
-            esc(self.version.trim())
+            esc(self.version.trim()),
+            self.locked
         )
     }
 }
@@ -250,15 +253,22 @@ mod tests {
     use super::*;
 
     fn hb(name: &str) -> Heartbeat {
-        Heartbeat { name: name.into(), port: 30120, players: 3, max_players: 32, version: "0.2.5-beta.4".into() }
+        Heartbeat { name: name.into(), port: 30120, players: 3, max_players: 32, version: "0.2.5-beta.4".into(), locked: false }
     }
 
     #[test]
-    fn body_has_the_five_fields_only() {
+    fn body_has_the_six_fields_only() {
         assert_eq!(
             hb("My server").json(),
-            r#"{"name":"My server","port":30120,"players":3,"max_players":32,"version":"0.2.5-beta.4"}"#
+            r#"{"name":"My server","port":30120,"players":3,"max_players":32,"version":"0.2.5-beta.4","locked":false}"#
         );
+    }
+
+    #[test]
+    fn body_says_locked() {
+        let mut h = hb("x");
+        h.locked = true;
+        assert!(h.json().ends_with(r#","locked":true}"#));
     }
 
     #[test]

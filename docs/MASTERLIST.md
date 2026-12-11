@@ -32,13 +32,15 @@ A `POST` with a JSON body, every 60 seconds (sooner if the masterlist's `ttl` is
 right after the server starts:
 
 ```json
-{"name":"My VI:MP server","port":30120,"players":3,"max_players":32,"version":"0.2.5-beta.4"}
+{"name":"My VI:MP server","port":30120,"players":3,"max_players":32,"version":"0.2.5-beta.4","locked":false}
 ```
 
 - `name` comes from `sv_hostname` (or `--name`), without FiveM colour codes (`^0`..`^9`) or control
   characters, at most 64 characters.
 - `port` is the port the server listens on, `players` the players connected now, `max_players` comes from
   `sv_maxclients` (or `--max`), and `version` is the server's version.
+- `locked` is `true` when players need a password to join (`sv_password` or `--password`), else `false`. The
+  password itself is never sent.
 
 Nothing else is sent: no Windows user name, no file paths, no e-mail. The masterlist sees the IP address the
 request comes from, as any server you connect to does.
