@@ -4,7 +4,7 @@
 //! - `vimp install` / `remove` / `status`: the client (ViceHook.dll, vimp.asi, vimp.ini) in the game layer's mods
 //!   folder. The layer is larp (or a fork of it), VIctory (Raptor...) or Darner, found in the folder config `larp`
 //!   names, or a custom command (runtime.rs).
-//! - `vimp play [server]`: installs, then starts the layer with the graphics asked for and the server, name and
+//! - `vimp play [server]`: installs (only for as long as the game runs: modguard.rs), then starts the layer with the graphics asked for and the server, name and
 //!   mode (freeroam by default) for the client. A launcher passes its own graphics as LARP_* variables
 //!   (they are kept) or as flags; `vimp` adds the multiplayer part.
 //! - `vimp host` / `bots`: vimp-server and vimp-bot, beside vimp.exe.
@@ -17,6 +17,7 @@
 mod audio;
 mod hostcfg;
 mod ini;
+mod modguard;
 mod runtime;
 mod update;
 #[cfg(windows)]
@@ -42,13 +43,16 @@ vimp: VI:MP for larp, its forks, VIctory and Darner (GTA VI multiplayer)
   vimp servers add <name> <host[:port]>
   vimp servers remove <name>
   vimp info <host[:port]> [--json]       ask one server
-  vimp install [--larp DIR]              copy ViceHook.dll, vimp.asi (and vimp.ini once) into the layer's mods
-  vimp remove  [--larp DIR]              take them out
+  vimp install [--larp DIR]              copy ViceHook.dll, vimp.asi (and vimp.ini once) into the layer's mods,
+                                         until `vimp remove` or the end of the next game `vimp play` starts
+  vimp remove  [--larp DIR]              take them out (and put back what `vimp play` set aside)
   vimp status  [--larp DIR] [--json]     is VI:MP installed there, and up to date?
   (--larp DIR: the game layer's folder or program: larp, a larp fork, VIctory or Darner; --runtime
    auto|larp|victory|darner|custom picks one: `vimp config runtime ...`; custom also needs runtime_command,
    with {game} for the game exe, and runtime_mods)
-  vimp play [server] [options]           install, then start the game connected
+  vimp play [server] [options]           install, then start the game connected; when it closes, the client
+                                         comes out of the layer's mods again (a game opened without VI:MP
+                                         then runs without it)
   vimp host [--lan] [--port 7788] [--name N] [--spawn x,y,z[,h]] [--max 32] [--password P] [--cfg FILE]
                                          run vimp-server here (--cfg: a server.cfg, e.g. the window's Host server one)
   vimp bots [vimp-bot options]           run vimp-bot here (test players)
@@ -80,7 +84,7 @@ play options:
   --vimp key=value     any client setting of vimp.ini for this start (debug=0, tags=0...)
   --log FILE           the layer's output (default: <folder>\\vimp-play-<name>.log; -2, -3... if in use)
   --wait               stay until the game ends (a launcher can then stop it by stopping vimp)
-  --no-install         start without copying the client
+  --no-install         start without copying the client (nor taking it out after)
   --no-skip-intro      keep the game's startup logos and intro movies (default: skipped with the game's
                        -skipToIIS, larp and its forks; `vimp config skip_intro off` keeps them every time)
   --dry-run            print what would start, start nothing
@@ -379,6 +383,146 @@ fn install(ctx: &Ctx, rt: &Runtime, strict: bool) -> Result<Vec<String>, String>
         .collect())
 }
 
+// ---- the client only while VI:MP plays (modguard.rs) ----------------------------------------------
+
+/// The manifest of what `vimp play` put in a layer's mods: beside config.ini.
+fn mods_guard() -> modguard::Guard {
+    modguard::Guard::new(config_path().parent().map(Path::to_path_buf).unwrap_or_else(exe_dir).join("mods-installed.txt"))
+}
+
+/// The files `vimp play` puts in for this layer, each with whether what is there now under its name is ours.
+/// vimp.asi is always ours; ViceHook's loader is ours when it is ViceHook's (a foreign one is refused before
+/// anything); ViceHook.dll is ours when it came with a vimp.asi of an install the manifest does not list (an
+/// older VI:MP, or `vimp install`), else it is another mod's and is kept aside until the game ends.
+fn client_wants(ctx: &Ctx, rt: &Runtime, guard: &modguard::Guard) -> Vec<modguard::Want> {
+    let asi = rt.mods.join("vimp.asi");
+    let old_install = asi.is_file() && !guard.records(&asi);
+    client_targets(ctx, rt)
+        .into_iter()
+        .map(|(name, _, dst)| {
+            let existing_is_ours = match name {
+                "vimp.asi" => true,
+                LOADER => is_our_loader(&dst),
+                _ => old_install,
+            };
+            modguard::Want { dst, existing_is_ours }
+        })
+        .collect()
+}
+
+/// Takes out what a VI:MP game that is gone left in (vimp.exe closed early, crashed, the PC restarted...).
+fn mods_cleanup() -> Vec<String> {
+    match mods_guard().cleanup(&modguard::alive) {
+        Ok(r) => r.lines(),
+        Err(e) => vec![e],
+    }
+}
+
+/// Ctrl+C or a closed console while `vimp play` holds the client and the guard does not yet: take it out.
+#[cfg(windows)]
+mod ctrl {
+    use super::modguard::{self, Session};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    static OWNER: OnceLock<(std::path::PathBuf, Session)> = OnceLock::new();
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    unsafe extern "system" fn on_ctrl(_: u32) -> i32 {
+        if ARMED.swap(false, Ordering::SeqCst) {
+            if let Some((manifest, me)) = OWNER.get() {
+                let _ = modguard::Guard::new(manifest.clone()).release(*me, &modguard::alive);
+            }
+        }
+        0 // then Windows' own handling: the process ends
+    }
+
+    pub fn arm(manifest: std::path::PathBuf, me: Session) {
+        let _ = OWNER.set((manifest, me));
+        ARMED.store(true, Ordering::SeqCst);
+        // SAFETY: registers a handler that only reads statics set above.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    }
+
+    pub fn disarm() {
+        ARMED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `vimp mods-guard <pid> <created> <since> [game exe name]`: started detached by `vimp play`. Waits until the
+/// layer's process and what it started are gone, then takes the client out unless another VI:MP game still
+/// plays. Writes what it did to mods-guard.log beside the manifest.
+fn cmd_mods_guard(a: &mut Args) -> ExitCode {
+    let num = |s: Option<String>| s.and_then(|v| v.parse::<u64>().ok());
+    let (Some(pid), Some(created), Some(since)) = (num(a.next()), num(a.next()), num(a.next())) else {
+        return fail("mods-guard: <pid> <created> <since> [game]");
+    };
+    let game = a.next();
+    let guard = mods_guard();
+    let me = modguard::Session::this_process();
+    let log = |line: String| {
+        use std::io::Write;
+        let path = guard.manifest.with_file_name("mods-guard.log");
+        // Kept short: a new file once it passes 64 KB.
+        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024);
+        let f = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path);
+        if let Ok(mut f) = f {
+            let _ = writeln!(f, "{} [{}] {line}", now_ms() / 1000, me.pid);
+        }
+    };
+    log(format!("following pid {pid}{}", game.as_deref().map(|g| format!(" and {g}")).unwrap_or_default()));
+    modguard::wait_for_tree(modguard::Session { pid: pid as u32, created }, game.as_deref(), since);
+    log("the game is gone".into());
+    // A game that just closed may hold its files for a moment: a few tries.
+    let mut r = guard.release(me, &modguard::alive);
+    for _ in 0..10 {
+        match &r {
+            Ok(x) if !x.held.is_empty() => {
+                std::thread::sleep(Duration::from_secs(1));
+                r = guard.cleanup(&modguard::alive);
+            }
+            _ => break,
+        }
+    }
+    match r {
+        Ok(x) if x.is_empty() => log("nothing to take out (another VI:MP game still plays?)".into()),
+        Ok(x) => x.lines().into_iter().for_each(log),
+        Err(e) => log(e),
+    }
+    ExitCode::SUCCESS
+}
+
+/// Starts the guard for the game `game` (the layer's process), detached so it outlives this vimp.exe, its
+/// console and a launcher that waits on it. Returns its session.
+#[cfg(windows)]
+fn start_mods_guard(game: modguard::Session, since: u64, game_name: Option<&str>) -> Result<modguard::Session, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = Command::new(me);
+    c.arg("mods-guard").arg(game.pid.to_string()).arg(game.created.to_string()).arg(since.to_string());
+    if let Some(g) = game_name {
+        c.arg(g);
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).current_dir(exe_dir());
+    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    c.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+    let child = c.spawn().or_else(|_| {
+        c.creation_flags(flags);
+        c.spawn()
+    });
+    child.map(|ch| modguard::Session::of(ch.id())).map_err(|e| e.to_string())
+}
+
 fn cmd_install(ctx: &Ctx, a: &mut Args) -> ExitCode {
     let rt = match ctx.runtime(a.opt("--larp"), a.opt("--runtime")) {
         Ok(r) => r,
@@ -401,7 +545,19 @@ fn cmd_remove(ctx: &Ctx, a: &mut Args) -> ExitCode {
         Err(e) => return fail(e),
     };
     a.done();
+    // What `vimp play` put in comes out first, and what it set aside goes back (that one stays).
+    let restored = match mods_guard().take_out_all() {
+        Ok(r) => {
+            r.lines().iter().for_each(|l| println!("{l}"));
+            if !r.held.is_empty() {
+                return fail("a game that is still open holds the client: close it, then remove again");
+            }
+            r.restored
+        }
+        Err(e) => return fail(e),
+    };
     let mut files: Vec<PathBuf> = ["ViceHook.dll", "vimp.asi", "vimp.ini"].iter().map(|f| rt.mods.join(f)).collect();
+    files.retain(|f| !restored.contains(f));
     // The loader only if it is ours (another mod may have put an xinput1_4.dll there).
     if is_our_loader(&loader_path(&rt)) {
         files.push(loader_path(&rt));
@@ -871,11 +1027,37 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         println!("{} {args} > {}", quote(&larp_exe.display().to_string()), quote(&log.display().to_string()));
         return ExitCode::SUCCESS;
     }
-    if !no_install {
-        match install(ctx, &rt, true) {
-            Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
+    // The client goes in for this game only: listed (and what another mod had under its names set aside)
+    // before it is copied, taken out by the guard once the game closes, or below if it does not start.
+    let guard = mods_guard();
+    let me = modguard::Session::this_process();
+    let owned = !no_install;
+    let give_back = |why: &str| {
+        if owned {
+            #[cfg(windows)]
+            ctrl::disarm();
+            match guard.release(me, &modguard::alive) {
+                Ok(r) => r.lines().iter().for_each(|l| println!("  {l}")),
+                Err(e) => println!("  {why}, and the client stays in the mods: {e}"),
+            }
+        }
+    };
+    if owned {
+        match guard.prepare(&client_wants(ctx, &rt, &guard), me, &modguard::alive) {
+            Ok(r) => r.lines().iter().for_each(|l| println!("  left by an earlier game: {l}")),
             Err(e) => return fail(e),
         }
+        #[cfg(windows)]
+        ctrl::arm(guard.manifest.clone(), me);
+        match install(ctx, &rt, true) {
+            Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
+            Err(e) => {
+                give_back("not started");
+                return fail(e);
+            }
+        }
+    } else {
+        mods_cleanup().iter().for_each(|l| println!("  left by an earlier game: {l}"));
     }
     if let Some(sa) = resolve(&server) {
         match ask(&[sa], Duration::from_millis(800)).get(&sa) {
@@ -887,11 +1069,17 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
     // larp's output: the log, opened here so that one another game holds gives way to the next free name.
     let (out, log) = match open_log(&log) {
         Ok(o) => o,
-        Err(e) => return fail(e),
+        Err(e) => {
+            give_back("not started");
+            return fail(e);
+        }
     };
     let err = match out.try_clone() {
         Ok(e) => e,
-        Err(e) => return fail(format!("cannot use {}: {e}", log.display())),
+        Err(e) => {
+            give_back("not started");
+            return fail(format!("cannot use {}: {e}", log.display()));
+        }
     };
     // Our own stdout/stderr may be a pipe a caller reads to the end: the game must not inherit it, or the
     // caller waits until the game closes.
@@ -922,7 +1110,38 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
         });
         let mut child = match child {
             Ok(ch) => ch,
-            Err(e) => return fail(format!("cannot start {}: {e}", larp_exe.display())),
+            Err(e) => {
+                give_back("not started");
+                return fail(format!("cannot start {}: {e}", larp_exe.display()));
+            }
+        };
+        // From here the guard follows the layer (and the game it starts) and takes the client out after.
+        let game_name = game.file_name().map(|n| n.to_string_lossy().to_string());
+        let layer = modguard::Session::of(child.id());
+        let mut guarded = !owned;
+        if owned {
+            match start_mods_guard(layer, me.created, game_name.as_deref()) {
+                Ok(g) => match guard.hand_over(me, g) {
+                    Ok(()) => {
+                        ctrl::disarm();
+                        guarded = true;
+                    }
+                    Err(e) => println!("  {e}"),
+                },
+                Err(e) => println!("  cannot start the guard that takes the client out after the game: {e}"),
+            }
+        }
+        // Without a guard (Windows refused it), this vimp.exe does its work: with --wait below, else it says so.
+        let fallback = |code: ExitCode| {
+            if !guarded {
+                if wait {
+                    modguard::wait_for_tree(layer, game_name.as_deref(), me.created);
+                    give_back("the game ended");
+                } else {
+                    println!("  the client stays in {} until the next `vimp play` or `vimp remove`", rt.mods.display());
+                }
+            }
+            code
         };
         // larp stays while the game runs: one that fails within STARTUP did not start it.
         let start = Instant::now();
@@ -931,32 +1150,34 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
                 // Ended well: it handed the game on (larp normally stays while the game runs; not a failure).
                 Ok(Some(st)) if st.success() => {
                     println!("{what} handed the game on and ended, log {}", log.display());
-                    return ExitCode::SUCCESS;
+                    return fallback(ExitCode::SUCCESS);
                 }
                 Ok(Some(st)) => {
                     let tail = log_tail(&log, 6);
-                    return fail(format!(
+                    // Nothing runs, so the guard ends at once and takes the client out (or we do).
+                    return fallback(fail(format!(
                         "{what} stopped at once ({st}): the game did not start. Its log: {}{}",
                         log.display(),
                         if tail.is_empty() { String::new() } else { format!("\n  {}", tail.join("\n  ")) }
-                    ));
+                    )));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return fail(format!("cannot watch {what}: {e}")),
+                Err(e) => return fallback(fail(format!("cannot watch {what}: {e}"))),
             }
         }
         println!("started {} (pid {}), log {}", rt.label(), child.id(), log.display());
         if wait {
-            return match child.wait() {
+            let code = match child.wait() {
                 Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
                 Err(e) => fail(e.to_string()),
             };
+            return fallback(code);
         }
-        ExitCode::SUCCESS
+        fallback(ExitCode::SUCCESS)
     }
     #[cfg(not(windows))]
     {
-        let _ = (c, wait, args, what);
+        let _ = (c, wait, args, what, give_back);
         fail("vimp play runs on Windows only")
     }
 }
@@ -1175,14 +1396,8 @@ fn cmd_update(ctx: &Ctx, a: &mut Args) -> ExitCode {
             if !done.kept.is_empty() {
                 println!("Yours, kept as they are: {}", done.kept.join(", "));
             }
-            // The new client goes into the layer's mods now (vimp.ini there stays as it is).
-            let ctx = Ctx::load();
-            if let Ok(rt) = ctx.runtime(None, None) {
-                match install(&ctx, &rt, false) {
-                    Ok(notes) => notes.iter().for_each(|n| println!("  {n}")),
-                    Err(e) => println!("  {}'s mods: {e}", rt.family.word()),
-                }
-            }
+            // The new client goes into the layer's mods with the next `vimp play` (it is only there while
+            // VI:MP plays), not now.
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
@@ -1322,6 +1537,8 @@ fn main() -> ExitCode {
         "remove" | "uninstall" => cmd_remove(&ctx, &mut a),
         "status" => cmd_status(&ctx, &mut a),
         "play" | "connect" => cmd_play(&ctx, &mut a),
+        // Started by `vimp play` to take the client out after the game; not for people.
+        "mods-guard" => cmd_mods_guard(&mut a),
         "host" => cmd_host(&mut a),
         "bots" => run_beside("vimp-bot.exe", &a.0.clone()),
         "config" => cmd_config(&mut ctx, &mut a),

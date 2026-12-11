@@ -69,7 +69,9 @@ vimp play Home --resolution 2560x1440 --fg off
 ```
 
 `vimp play` copies the client into `<larp>\mods` when it changed, then starts larp with those graphics and
-the server, your name and freeroam. Freeroam needs no save game: it starts a new game in a data folder of
+the server, your name and freeroam. The client is there only while that game runs: when it closes, a small
+`vimp mods-guard` takes ViceHook.dll and vimp.asi out again (and puts back another mod's ViceHook.dll it set
+aside), so larp or VODKA opened on their own start without VI:MP. vimp.ini, your in-game settings, stays. Freeroam needs no save game: it starts a new game in a data folder of
 its own (`<larp>\vimp\<name>\data`, your story is never touched; the autosaves the game writes there are
 cleared before each start), ends the prologue and puts you at the
 server's spawn point. `--save` starts freeroam from your save, `--story` plays your save as it is. A

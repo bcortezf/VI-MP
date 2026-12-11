@@ -992,24 +992,13 @@ impl Host {
         }
     }
 
-    /// On opening: ViceHook.dll and vimp.asi go into the layer's mods if they are missing or another version
-    /// (and ViceHook's loader beside its program, if it needs one), so Connect finds them ready. Says so when it
-    /// copied something or cannot.
+    /// On opening: the client is only in the layer's mods while a game VI:MP started runs (`vimp play` puts it
+    /// in and its guard takes it out), so nothing is copied here. What a game that is gone left in (vimp.exe
+    /// closed early, a crash, a restart) comes out, so a game opened without VI:MP runs without it.
     fn check_client(&self) {
-        let ctx = Ctx::load();
-        let Ok(rt) = ctx.runtime(None, None) else { return };
-        match crate::install_parts(&ctx, &rt, false) {
-            Ok(parts) => {
-                let copied: Vec<&str> = parts.iter().filter(|(_, p)| *p == crate::Part::Copied).map(|(n, _)| *n).collect();
-                let held: Vec<&str> = parts.iter().filter(|(_, p)| *p == crate::Part::InUse).map(|(n, _)| *n).collect();
-                if !copied.is_empty() {
-                    self.notice("ok", &format!("Installed {} for {} ({}).", copied.join(" and "), rt.label(), rt.mods.display()));
-                }
-                if !held.is_empty() {
-                    self.notice("bad", &format!("An open game holds an older {}. Close it before you connect; VI:MP updates it then.", held.join(" and ")));
-                }
-            }
-            Err(e) => self.notice("bad", &e),
+        let lines = crate::mods_cleanup();
+        if !lines.is_empty() {
+            self.notice("info", &format!("Took out what an earlier game left in the mods: {}.", lines.join("; ")));
         }
     }
 
