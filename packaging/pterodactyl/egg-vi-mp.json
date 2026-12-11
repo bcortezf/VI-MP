@@ -1,19 +1,19 @@
 {
-    "_comment": "VI:MP (GTA VI multiplayer) server egg. Needs the image from packaging/pterodactyl/Dockerfile on each node.",
+    "_comment": "VI:MP (GTA VI multiplayer) server egg, made by packaging/pterodactyl/build-egg.py. Needs the image from packaging/pterodactyl/Dockerfile on each node.",
     "meta": {
         "version": "PTDL_v2",
         "update_url": null
     },
-    "exported_at": "2026-12-11T20:30:00+00:00",
+    "exported_at": "2026-12-11T21:30:00+00:00",
     "name": "VI:MP",
     "author": "noreply@vi-mp.invalid",
-    "description": "VI:MP server (GTA VI multiplayer, UDP and its info.json on TCP, same port). Built from source at the first start; with Auto update on, every restart brings in the newest commit of the branch and rebuilds when the code changed. The first build needs about 2 GB of RAM and a few minutes; the server itself uses a few MB. Build the image first on the node: docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest packaging/pterodactyl",
+    "description": "VI:MP server (GTA VI multiplayer; UDP, and its info.json on TCP, same port). Built from source at the first start. With Auto update on, every start moves to the newest commit of the branch, or the newest stable or beta release (Update from), and rebuilds when the code changed; packaging/pterodactyl/vimp-autoupdate.sh on the node restarts it when there is something new. The first build needs about 2 GB of RAM; the server itself uses a few MB. Build the image on the node first: docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest packaging/pterodactyl",
     "features": null,
     "docker_images": {
         "VI:MP (Rust + g++)": "ghcr.io/bcortezf/vimp-pterodactyl:latest"
     },
     "file_denylist": [],
-    "startup": "bash src/packaging/pterodactyl/start.sh",
+    "startup": "bash start.sh",
     "config": {
         "files": "{}",
         "startup": "{\"done\": \"VI:MP server \\\"\"}",
@@ -22,7 +22,7 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/bash\n# VI:MP egg install: clone the repository. The server builds itself at its first start (start.sh).\n# \"Reinstall\" in the panel fetches GIT_BRANCH again and forces a fresh build, keeping server.cfg,\n# resources and everything else in the server's folder.\nset -e\napt-get update -qq\napt-get install -y -qq --no-install-recommends git ca-certificates > /dev/null\ncd /mnt/server\nBRANCH=\"${GIT_BRANCH:-main}\"\nif [ -d src/.git ]; then\n    git -c safe.directory='*' -C src remote set-url origin \"$GIT_REPO\"\n    git -c safe.directory='*' -C src fetch -q --depth 1 origin \"$BRANCH\"\n    git -c safe.directory='*' -C src reset -q --hard FETCH_HEAD\nelse\n    rm -rf src\n    git clone --depth 1 -b \"$BRANCH\" \"$GIT_REPO\" src\nfi\nrm -f .vimp-built\necho \"VI:MP: $(git -c safe.directory='*' -C src log -1 --format='%h %s')\"\necho \"Install done: the first start builds vimp-server (a few minutes).\"\n",
+            "script": "#!/bin/bash\n# VI:MP egg install: write start.sh, then clone the repository and move it to what UPDATE_FROM names.\n# The server builds itself at its first start. \"Reinstall\" in the panel does this again and forces a\n# fresh build, keeping server.cfg, resources and every other file of the server.\nset -e\napt-get update -qq\napt-get install -y -qq --no-install-recommends git ca-certificates > /dev/null\ncd /mnt/server\ncat > start.sh << 'VIMP_START_SH_EOF'\n#!/bin/bash\n# VI:MP server under Pterodactyl. The egg's install writes this file beside the server (outside the clone,\n# so it stays whatever commit the clone is at); build-egg.py puts it into egg-vi-mp.json.\n#\n# What the server runs (UPDATE_FROM):\n#   branch  the newest commit of GIT_BRANCH (default)\n#   stable  the newest stable release tag (vX.Y.Z), what `vimp update` gives players on the stable channel\n#   beta    the newest release tag, betas included (vX.Y.Z-beta.N), what the beta channel gives\n# With AUTO_UPDATE=1 every start moves the clone there, builds vimp-server when the code changed (cargo\n# only rebuilds what changed) and starts it. A failed build, or a repository it cannot reach, starts the\n# build already there.\n#\n#   bash start.sh            update (AUTO_UPDATE=1), build, run\n#   bash start.sh --fetch    only move the clone to the target (the egg's install; no build, no run)\n#   bash start.sh --target   only print \"<ref> <commit>\" of the target (vimp-autoupdate on the node)\n#\n# Everything is inside main(), so bash has read the whole script before anything can replace this file.\n\n# The newest release tag in `git ls-remote --tags` output: \"$1\" = stable (no pre-releases) or beta (all).\n# Prints \"<tag> <commit>\".\npick_tag() {\n    awk -v mode=\"$1\" '\n        {\n            sha = $1; ref = $2; sub(\"^refs/tags/\", \"\", ref); peeled = 0\n            if (ref ~ /\\^\\{\\}$/) { sub(/\\^\\{\\}$/, \"\", ref); peeled = 1 }\n            if (ref !~ /^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z]+\\.[0-9]+)?$/) next\n            if (peeled || !(ref in commit)) commit[ref] = sha\n        }\n        END {\n            for (r in commit) {\n                v = r; sub(/^v/, \"\", v); n = split(v, p, /[.-]/); pre = (n > 3)\n                if (mode == \"stable\" && pre) continue\n                printf \"%06d%06d%06d%d%06d %s %s\\n\", p[1], p[2], p[3], pre ? 0 : 1, pre ? p[5] : 0, r, commit[r]\n            }\n        }' | sort | tail -n 1 | cut -d' ' -f2-\n}\n\n# \"<ref> <commit>\" of what the server should run, asked of the remote; empty when it cannot be reached.\ntarget() {\n    local mode=${UPDATE_FROM:-branch} branch=${GIT_BRANCH:-main}\n    case \"$mode\" in\n        stable | beta) git ls-remote --tags \"$GIT_REPO\" 2> /dev/null | pick_tag \"$mode\" ;;\n        *) git ls-remote \"$GIT_REPO\" \"refs/heads/$branch\" 2> /dev/null | awk -v b=\"$branch\" '{print b, $1; exit}' ;;\n    esac\n}\n\nmain() {\n    local root=${VIMP_ROOT:-/home/container}\n    local repo_dir=$root/src bin=$root/vimp-server\n    git_() { git -c safe.directory='*' -C \"$repo_dir\" \"$@\"; }\n\n    if [ \"${1:-}\" = \"--target\" ]; then\n        target\n        return\n    fi\n    cd \"$root\" || exit 1\n\n    if [ ! -d \"$repo_dir/.git\" ]; then\n        echo \"[vimp] cloning ${GIT_REPO}\"\n        git clone -q --depth 1 -b \"${GIT_BRANCH:-main}\" \"$GIT_REPO\" \"$repo_dir\" || exit 1\n    fi\n    if [ \"${AUTO_UPDATE:-1}\" = \"1\" ] || [ \"${1:-}\" = \"--fetch\" ]; then\n        local ref\n        ref=$(target | cut -d' ' -f1)\n        echo \"[vimp] looking for updates (${UPDATE_FROM:-branch}): ${ref:-none found}\"\n        git_ remote set-url origin \"$GIT_REPO\"\n        if [ -z \"$ref\" ]; then\n            echo \"[vimp] cannot reach ${GIT_REPO}, or it has no such branch or release: keeping the code already here\"\n        elif [ \"${UPDATE_FROM:-branch}\" = \"stable\" ] || [ \"${UPDATE_FROM:-branch}\" = \"beta\" ]; then\n            git_ fetch -q --depth 1 origin \"refs/tags/$ref:refs/tags/$ref\" && git_ reset -q --hard \"$ref^{commit}\"\n        else\n            git_ fetch -q --depth 1 origin \"$ref\" && git_ reset -q --hard FETCH_HEAD\n        fi\n    fi\n    if [ \"${1:-}\" = \"--fetch\" ]; then\n        echo \"[vimp] code: $(git_ log -1 --format='%h %s')\"\n        return\n    fi\n\n    local want have\n    want=$(git_ rev-parse HEAD)\n    have=$(cat .vimp-built 2> /dev/null)\n    if [ ! -x \"$bin\" ] || [ \"$want\" != \"$have\" ]; then\n        echo \"[vimp] building vimp-server at ${want:0:7} (the first build takes a few minutes)\"\n        if (cd \"$repo_dir\" && CARGO_TARGET_DIR=$root/.target cargo build --release --locked -p vimp-server); then\n            cp \"$root/.target/release/vimp-server\" \"$bin.new\" && mv -f \"$bin.new\" \"$bin\" && echo \"$want\" > .vimp-built\n        elif [ -x \"$bin\" ]; then\n            echo \"[vimp] the build failed: starting the previous build ($(cut -c1-7 .vimp-built 2> /dev/null))\"\n        else\n            echo \"[vimp] the build failed and there is no earlier build to start\"\n            exit 1\n        fi\n    fi\n    echo \"[vimp] code: $(git -c safe.directory='*' -C \"$repo_dir\" log -1 --format='%h %s' \"$(cat .vimp-built)\" 2> /dev/null)\"\n\n    local args=(--bind \"0.0.0.0:${SERVER_PORT}\" --name \"${SERVER_NAME:-VI:MP}\" --max \"${MAX_PLAYERS:-32}\"\n        --range \"${RANGE:-300}\" --hz \"${TICK_HZ:-20}\")\n    [ -n \"${SERVER_PASSWORD:-}\" ] && args+=(--password \"$SERVER_PASSWORD\")\n    [ -n \"${SPAWN:-}\" ] && args+=(--spawn \"$SPAWN\")\n    # A FiveM-style server.cfg beside the server (and its resources folder) is used when there is one.\n    [ -f server.cfg ] && args+=(--cfg server.cfg)\n    # shellcheck disable=SC2086\n    exec \"$bin\" \"${args[@]}\" ${EXTRA_ARGS:-}\n}\nmain \"$@\"\nVIMP_START_SH_EOF\nchmod +x start.sh\nrm -f .vimp-built\nVIMP_ROOT=/mnt/server bash start.sh --fetch\necho \"Install done: the first start builds vimp-server (a minute or so).\"\n",
             "container": "ghcr.io/ptero-eggs/installers:debian",
             "entrypoint": "bash"
         }
@@ -40,7 +40,7 @@
         },
         {
             "name": "Branch",
-            "description": "The branch to build and to follow (main, develop, feat/...).",
+            "description": "The branch followed when Update from is branch (main, develop, feat/...).",
             "env_variable": "GIT_BRANCH",
             "default_value": "main",
             "user_viewable": true,
@@ -49,8 +49,18 @@
             "field_type": "text"
         },
         {
+            "name": "Update from",
+            "description": "branch: the newest commit of Branch. stable: the newest stable release (what players on the stable channel have). beta: the newest release, betas included (the beta channel).",
+            "env_variable": "UPDATE_FROM",
+            "default_value": "branch",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:branch,stable,beta",
+            "field_type": "text"
+        },
+        {
             "name": "Auto update",
-            "description": "1: every start brings in the branch's newest commit and rebuilds when the code changed. 0: keep the code as it is (Reinstall still updates).",
+            "description": "1: every start moves to the newest code (Update from) and rebuilds when it changed, and vimp-autoupdate on the node restarts the server when there is something new. 0: keep the code as it is (Reinstall still updates).",
             "env_variable": "AUTO_UPDATE",
             "default_value": "1",
             "user_viewable": true,
