@@ -1,6 +1,7 @@
 // outfit_test: what a player wears as it goes between games, and the steps of dressing a copy (outfit.h), no game.
 // See outfit.h for where they come from.
 #include <cstdio>
+#include <string>
 
 #include "outfit.h"
 
@@ -121,6 +122,8 @@ int main() {
         Dress d;
         d.built(false, 0);
         check(d.phase == Dress::START && d.at == 2000 && d.attempts == 1, "a failed build is tried again 2 s later");
+        d.built(false, 2000, "the body could not be read");
+        check(d.attempts == 2 && std::string(d.why) == "the body could not be read", "a build can say why it failed");
     }
     // The apply refused: released, then tried again.
     {

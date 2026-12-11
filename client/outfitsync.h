@@ -2,8 +2,9 @@
 // second and send the list when it changes (NODE_OUTFIT, outfit.h); a copy of another player is dressed in theirs,
 // one copy at a time, with the game's outfit commands and its own outfit request, then read back and dressed again
 // while items are missing (outfit.h decides). A copy whose model is not its player's is not dressed.
-// vimp.ini: outfit_sync=1 (default); 0: nothing read, sent or put on. Included by vimp.cpp inside its namespace,
-// after weaponsync.h; log lines start "outfit:".
+// vimp.ini: outfit_sync=1 (default); 0: nothing read, sent or put on. outfit_body=1 (default): the copy's own body goes
+// into the outfit first and only items that have a slot are put in (2: also only those the game says fit the body).
+// Included by vimp.cpp inside its namespace, after weaponsync.h; log lines start "outfit:".
 //
 // Ported from ReVIved-MP (https://github.com/ReVIvedMP/ReVIved-MP, commit 60ea182), client/src/game/dedicated.rs
 // (`read_outfit`, `Actor::stream_items`, `Actor::dress`, `release_outfit`, notes A77, A115 and A126),
@@ -14,6 +15,10 @@
 // after their first bytes match the dump, every call and read guarded; the list is not written into the outfit
 // directly and the outfit's asset references are not used (see outfit.h); the copy must pass the ped guard and have
 // its clothes part before it is captured or dressed (ReVIved's A126 crash).
+// The body step (outfit_body) is ported from vimp (gecko-vimp, https://github.com/Geckomacabre/vimp, commit c4a47fe),
+// crates/vimp-asi/src/look.rs (`Dresser`, Step::Create), GPL-3.0-or-later, Copyright (c) the vimp contributors.
+// Changed: the fit test that gecko took out (it answers only for items already loaded) is kept as outfit_body=2 and is
+// skipped when it would leave nothing.
 #pragma once
 
 namespace osync {
@@ -45,8 +50,13 @@ constexpr uint64_t kRequestId = 0xAFA09F8BEEEE7FB7ull;  // (u32 outfit) -> 12 by
 constexpr uint64_t kIsLoaded = 0xFCB8DFE9665755DBull;   // (12-byte request in 2 cells) -> bool
 constexpr uint64_t kApply = 0x33E80177B03DA5B6ull;      // (ped, 12-byte request in 2 cells, bool false) -> bool
 constexpr int kClothesPart = 5;                         // kPedParts[5] in animsync.h: the ped's clothing component
+// The body step (outfit_body; gecko's look.rs, as the game's shower script dresses a ped).
+constexpr uint64_t kBody = 0xC4A66B60B1AB2291ull;  // (ped, u32 outfit) -> bool: the ped's own body, no clothes, into it
+constexpr uint64_t kSlot = 0xDD880D8F2B9452E2ull;  // (u32 item) -> u32: the item's slot (0: none)
+constexpr uint64_t kFits = 0x8822848B713C385Eull;  // (ped, u32 item) -> bool: fits the ped's body (loaded items only)
 
 int g_on = -1;  // -1 not checked, 0 off, 1 on
+int g_body = 0;  // the body step: 0 off, 1 body and slots, 2 also the fit test
 uintptr_t g_base = 0;
 wsync::RateLog g_rate;
 
@@ -74,6 +84,8 @@ struct Copy {
     bool holding = false;
     uint64_t req[2] = {0, 0};
     int refused = 0;
+    outfit::List put;  // the items put into the outfit (all of the list without the body step)
+    int left = 0;      // items left off by the body step
 };
 std::map<uint16_t, Copy> g_copies;
 uint16_t g_active = 0;  // the copy being dressed (0: none)
@@ -112,6 +124,15 @@ bool on() {
     logf("outfit: on (node %u; 5 functions match the dump, 7 natives found; ours read once a second, copies dressed one at "
          "a time: up to %d passes, %d attempts, kept %llu s)",
          outfit::NODE_OUTFIT, outfit::Dress::kPasses, outfit::Dress::kAttempts, (unsigned long long)(outfit::Dress::kKeep / 1000));
+    g_body = g_cfg.outfitBody;
+    for (uint64_t n : {kBody, kSlot, kFits}) {
+        if (!g_body || (n == kFits && g_body < 2) || nativeExists(n)) continue;
+        logf("outfit: native 0x%016llX is not in this game: %s", (unsigned long long)n,
+             n == kFits ? "no fit test (outfit_body=1)" : "body step off, every item put in");
+        g_body = n == kFits ? 1 : 0;
+    }
+    if (!g_body) logf("outfit: body step off%s", g_cfg.outfitBody ? "" : " (outfit_body=0)");
+    else logf("outfit: body step on: the copy's body first, then only items with a slot%s", g_body == 2 ? " that fit it" : "");
     return true;
 }
 
@@ -140,6 +161,15 @@ bool nRequestId(uint32_t h, uint64_t out[2]) {
 }
 bool nIsLoaded(const uint64_t r[2]) {
     __try { return vh::invoke<bool>(kIsLoaded, r[0], r[1]); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool nBody(Ped p, uint32_t h) {
+    __try { return vh::invoke<bool>(kBody, p, h); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint32_t nSlot(uint32_t item) {
+    __try { return vh::invoke<uint32_t>(kSlot, item); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+bool nFits(Ped p, uint32_t item) {
+    __try { return vh::invoke<bool>(kFits, p, item); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool nApply(Ped p, const uint64_t r[2]) {
     __try { return vh::invoke<bool>(kApply, p, r[0], r[1], false); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -296,6 +326,29 @@ const outfit::List* wanted(uint16_t id, Copy& c, uint32_t& fold) {
     return &c.list;
 }
 
+// The items of `l` to put into the copy's outfit. Without the body step, all; with it, those that have a slot and, at
+// outfit_body=2, fit the body (a fresh copy has none of its items loaded, so the game says none fits: then the fit test
+// is skipped, as gecko found applying an empty look strips the ped).
+void choose(Ped p, const outfit::List& l, outfit::List& put, int& left) {
+    put.clear();
+    left = 0;
+    if (!g_body) {
+        put = l;
+        return;
+    }
+    for (const outfit::Item& it : l) {
+        if (nSlot(it.hash)) put.push_back(it);
+        else ++left;
+    }
+    if (g_body < 2) return;
+    outfit::List fit;
+    for (const outfit::Item& it : put)
+        if (nFits(p, it.hash)) fit.push_back(it);
+    if (fit.empty()) return;
+    left += static_cast<int>(put.size() - fit.size());
+    put.swap(fit);
+}
+
 // One step of the copy being dressed.
 void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
     if (!pedOrdersOk(rm.ped) || !hasClothes(rm.ped)) {
@@ -311,20 +364,43 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
         break;
     case outfit::BUILD: {
         c.refused = 0;
+        c.left = 0;
+        c.put.clear();
+        const char* why = "the outfit could not be made or requested";
         uint32_t h = 0;
         bool ok = nCreate(h);
         if (ok) {
             c.handle = h;
             c.holding = true;
-            for (const outfit::Item& it : *l)
-                if (!nAddItem(h, it.key())) ++c.refused;
-            ok = request(h);
+            if (g_body && !nBody(rm.ped, h)) {
+                ok = false;  // a copy made a moment ago may not have its body yet (gecko)
+                why = "the game could not read the copy's body";
+            }
+            if (ok) {
+                choose(rm.ped, *l, c.put, c.left);
+                if (c.put.empty() && !l->empty()) {
+                    ok = false;  // applied empty, it would strip the copy (gecko)
+                    why = "none of its items has a slot";
+                }
+            }
+            if (ok) {
+                for (const outfit::Item& it : c.put)
+                    if (!nAddItem(h, it.key())) ++c.refused;
+                ok = request(h);
+            }
             if (!ok) releaseJob(c);
         }
-        c.job.built(ok, now);
-        if (g_rate.ok(now, "outfit:"))
+        c.job.built(ok, now, why);
+        if (g_rate.ok(now, "outfit:")) {
+            std::string more;
+            if (!ok) more = std::string(": ") + why;
+            else {
+                if (c.refused) more += ", " + std::to_string(c.refused) + " refused by the game";
+                if (c.left) more += ", " + std::to_string(c.left) + " left off by the body step";
+            }
             logf("outfit: player %u (%s): dressing from %zu items, pass %d attempt %d%s", id, rm.name.c_str(), l->size(), c.job.pass + 1,
-                 c.job.attempts + 1, !ok ? ": no outfit made or requested" : c.refused ? (", " + std::to_string(c.refused) + " refused by the game").c_str() : "");
+                 c.job.attempts + 1, more.c_str());
+        }
         break;
     }
     case outfit::POLL: {
@@ -340,12 +416,12 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
     }
     case outfit::VERIFY: {
         outfit::List worn;
-        int miss = wears(rm.ped, worn) ? outfit::missing(*l, worn) : -1;
+        int miss = wears(rm.ped, worn) ? outfit::missing(c.put, worn) : -1;
         c.job.verified(miss);
         if (g_rate.ok(now, "outfit:")) {
             if (miss < 0) logf("outfit: player %u (%s): pass %d applied; what it wears could not be read back", id, rm.name.c_str(), c.job.pass);
             else logf("outfit: player %u (%s): pass %d: it wears %zu of %zu items (%d missing, %zu worn in all)%s", id, rm.name.c_str(),
-                      c.job.pass, l->size() - miss, l->size(), miss, worn.size(), c.job.again ? ": again" : "");
+                      c.job.pass, c.put.size() - miss, c.put.size(), miss, worn.size(), c.job.again ? ": again" : "");
         }
         break;
     }
@@ -363,11 +439,11 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
             logf("outfit: player %u (%s): not dressed after %d attempts (%s)", id, rm.name.c_str(), j.attempts, j.why);
         } else if (j.last < 0) {
             ++g_dressed;
-            logf("outfit: player %u (%s): dressed in %zu items (not read back)", id, rm.name.c_str(), l->size());
+            logf("outfit: player %u (%s): dressed in %zu items (not read back)", id, rm.name.c_str(), c.put.size());
         } else {
             ++(j.last == 0 ? g_dressed : g_partial);
-            logf("outfit: player %u (%s): dressed, %zu of %zu items after %d pass%s (%d refused by the game)", id, rm.name.c_str(),
-                 l->size() - j.last, l->size(), j.pass, j.pass == 1 ? "" : "es", c.refused);
+            logf("outfit: player %u (%s): dressed, %zu of %zu items after %d pass%s (%d refused by the game, %d of %zu left off)", id,
+                 rm.name.c_str(), c.put.size() - j.last, c.put.size(), j.pass, j.pass == 1 ? "" : "es", c.refused, c.left, l->size());
         }
         break;
     }

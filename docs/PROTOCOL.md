@@ -106,7 +106,8 @@ part of an older, longer list that is still stored (a shorter list sends fewer p
 apart. The server keeps each part as any node and gives them to whoever starts to see the player, so a later joiner
 gets the list; nothing on the server changed for it, and a 0.2.x server passes and keeps the parts the same way. A
 0.2.x client ignores the nodes. A copy is dressed in the list only if its model is its player's (a copy made as
-`fallback_model` is not), one copy at a time: an outfit is made and filled with the items, requested, applied once
+`fallback_model` is not), one copy at a time: an outfit is made, given the copy's own body and filled with the items
+that have a slot (`outfit_body`), requested, applied once
 loaded (given up after 10 s, 3 attempts 2 s apart), kept 8 s and released; 1.5 s after the apply what the copy wears
 is read back and the copy is dressed again while items are missing and each pass helps (at most 4 passes).
 

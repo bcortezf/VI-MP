@@ -196,13 +196,13 @@ struct Dress {
             phase = FINISHED;
         }
     }
-    // BUILD: false if no outfit was made or the game refused the request (nothing is held then).
-    void built(bool ok, uint64_t now) {
+    // BUILD: false if no outfit was made or the game refused the request (nothing is held then); `reason` says why.
+    void built(bool ok, uint64_t now, const char* reason = "the outfit could not be made or requested") {
         if (ok) {
             phase = STREAMING;
             at = now;
         } else {
-            fail("the outfit could not be made or requested", now, false);
+            fail(reason, now, false);
         }
     }
     void polled(bool loaded) {

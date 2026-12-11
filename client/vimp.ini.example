@@ -147,6 +147,10 @@ weapon_give=1
 ; again while items are missing. A copy made as fallback_model (Jason and Lucia, for now) is not dressed. 0: nothing
 ; read, sent or put on. [outfit:]
 outfit_sync=1
+; outfit_body=1: a copy's own body goes into the outfit first (the game's _0xC4A66B60B1AB2291) and only the items the
+; game gives a slot are put in, as the game's own scripts dress a ped. 2: also only the items the game says fit that
+; body (it knows only items already loaded, so the test is skipped when it would leave nothing). 0: every item put in.
+outfit_body=1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
