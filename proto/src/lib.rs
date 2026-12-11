@@ -108,6 +108,9 @@ pub const NODE_CONTROLS: u8 = 7;
 /// On a vehicle, from its owner: 6 bytes of parts (doors open, doors broken, tyres burst, windows gone, body and
 /// engine health x 250), u8 flags (bit 0 burnout), u32 preset (client/vehstate.h).
 pub const NODE_VEHSTATE: u8 = 8;
+/// On a player, from its owner: what it wears, in up to three parts (nodes 9, 10 and 11; client/outfit.h): u8 format
+/// (1), u8 parts, u8 items in all, u8 0, u32 fold of the whole list, then up to 24 items of u32 hash, u32 variant.
+pub const NODE_OUTFIT: u8 = 9;
 
 // Event kinds (things that happen at a moment).
 pub const EVENT_JUMP: u8 = 1;

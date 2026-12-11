@@ -19,6 +19,7 @@
 #include "anim.h"
 #include "latent.h"
 #include "vehstate.h"
+#include "outfit.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -64,6 +65,23 @@ struct Client {
     std::map<std::pair<uint16_t, int>, uint16_t> seats;         // (net, seat) -> player
     std::vector<std::pair<int, int>> refused;                    // (seat, result)
     std::map<uint16_t, std::pair<uint16_t, vehstate::State>> veh;  // VEHSTATE: net -> (version, state)
+    std::map<uint16_t, outfit::Assembler> outfitParts;              // OUTFIT: player -> its parts as they arrive
+    std::map<uint16_t, outfit::List> outfits;                       // and its last whole list
+    uint16_t outfitVersion = 0;
+
+    // Our OUTFIT (as client/outfitsync.h sends it): every part, each a newer version of its node.
+    void sendOutfit(const outfit::List& l) {
+        auto parts = outfit::pack(l);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            Item it;
+            it.kind = ITEM_NODE;
+            it.net = static_cast<uint16_t>(id);
+            it.node = static_cast<uint8_t>(outfit::NODE_OUTFIT + i);
+            it.version = ++outfitVersion;
+            it.data = parts[i];
+            tx.push(it);
+        }
+    }
 
     // VEHSTATE of vehicle `net`, newer than the last one seen of it (as client/vehsync.h sends it).
     void sendState(uint16_t net, const vehstate::State& st) {
@@ -112,6 +130,8 @@ struct Client {
         case ITEM_NODE: {
             vehstate::State st;
             if (it.node == vehstate::NODE_VEHSTATE && vehstate::read(it.data, st)) veh[it.net] = {it.version, st};
+            outfit::List whole;
+            if (outfit::isNode(it.node) && outfitParts[it.net].feed(it.node, it.data, whole)) outfits[it.net] = whole;
             auto f = remotes.find(it.net);
             if (f == remotes.end()) break;
             if (it.node == NODE_IDENTITY) f->second.name.assign(it.data.begin(), it.data.end());
@@ -473,6 +493,18 @@ int main(int argc, char** argv) {
             b.sendState(a.car, st);
             vehSent = 2;
         }
+        // OUTFIT: A says what it wears (40 items, two nodes) once it has an id, and 5 s in, a list of 3 (one node).
+        static int outfitSent = 0;
+        if (a.id >= 0 && outfitSent == 0 && now - start > 1500) {
+            outfit::List l;
+            for (uint32_t i = 0; i < 40; ++i) l.push_back({0xC0DE0000u + i, i % 4});
+            a.sendOutfit(l);
+            outfitSent = 1;
+        }
+        if (outfitSent == 1 && now - start > 5000) {
+            a.sendOutfit({{0xBEEF0001u, 0}, {0xBEEF0002u, 1}, {0xBEEF0003u, 2}});
+            outfitSent = 2;
+        }
         a.tick(now);
         b.tick(now);
         if (now - start > 10000) {
@@ -551,6 +583,12 @@ int main(int argc, char** argv) {
             auto back = a.veh.find(a.car);
             check(back != a.veh.end() && back->second.first == 2, "A is told the state B sends");
         }
+        auto worn = b.outfits.find(static_cast<uint16_t>(a.id));
+        check(worn != b.outfits.end() && worn->second.size() == 3 && worn->second[2].hash == 0xBEEF0003u && worn->second[2].variant == 2,
+              "B gets A's OUTFIT, the newest list");
+        auto lateWorn = joiner.outfits.find(static_cast<uint16_t>(a.id));
+        check(lateWorn != joiner.outfits.end() && lateWorn->second.size() == 3 && lateWorn->second[0].hash == 0xBEEF0001u,
+              "C, who joined later, gets A's OUTFIT (its stale second part set apart)");
         Writer quit(BYE);
         sendto(joiner.s, reinterpret_cast<const char*>(quit.b.data()), static_cast<int>(quit.b.size()), 0,
                reinterpret_cast<const sockaddr*>(&joiner.server), sizeof joiner.server);

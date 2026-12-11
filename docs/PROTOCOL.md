@@ -71,6 +71,7 @@ Nodes:
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
 | 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second) and once a second besides; versioned per vehicle (`car_controls_send`; what a receiver does with them: `car_controls`) |
 | 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (see below), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
+| 9, 10, 11 | OUTFIT | u8 format (1), u8 parts (1 to 3), u8 items in all (at most 64), u8 0, u32 fold of the whole list; then up to 24 items of u32 hash, u32 variant: node 9 has items 0-23, 10 items 24-47, 11 items 48-63 | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
 SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit); MELEE u8 phase (1 fights or changes
@@ -96,6 +97,18 @@ alone while someone gets in or out and for 3 s after.
 A copy is given the weapon in WEAPON (`weapon_give`, client/weaponsync.h): into its inventory with 120 rounds, drawn once it is
 there (or given up after 5 s), and put away for 0 or WEAPON_UNARMED; a weapon the receiver's game does not define is
 logged and left alone. Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
+
+OUTFIT (client/outfit.h, client/outfitsync.h) is what a player wears: the item and variant pairs of the game's outfit
+capture of its ped, read once a second and sent when they change. A node holds 200 bytes, so the list goes in up to
+three nodes, each a part with the same header; the fold (FNV-1a of the count and the pairs) ties the parts of one list
+together. A receiver takes a list once part 0 and every part it names carry the same fold and add up to the count; a
+part of an older, longer list that is still stored (a shorter list sends fewer parts) has another fold and is set
+apart. The server keeps each part as any node and gives them to whoever starts to see the player, so a later joiner
+gets the list; nothing on the server changed for it, and a 0.2.x server passes and keeps the parts the same way. A
+0.2.x client ignores the nodes. A copy is dressed in the list only if its model is its player's (a copy made as
+`fallback_model` is not), one copy at a time: an outfit is made and filled with the items, requested, applied once
+loaded (given up after 10 s, 3 attempts 2 s apart), kept 8 s and released; 1.5 s after the apply what the copy wears
+is read back and the copy is dressed again while items are missing and each pass helps (at most 4 passes).
 
 VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (reserved), bits 4 and 5 left and
 right indicators (reserved), bit 6 the sender could read the lights (without it bits 1 and 2 say nothing and a copy's

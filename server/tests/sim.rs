@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use vimp_proto::client::Client;
 use vimp_proto::sim::{Conditions, SimNet};
-use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY, NODE_VEHSTATE};
+use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY, NODE_OUTFIT, NODE_VEHSTATE};
 use vimp_server::{Config, Core};
 
 const SERVER: usize = 0;
@@ -228,6 +228,51 @@ fn a_vehicles_state_node_reaches_whoever_joins_later() {
         w.walk(b, at(5.0));
     });
     assert_eq!(w.cl[b].remotes[&car].nodes[&NODE_VEHSTATE].1, newest);
+}
+
+#[test]
+fn a_players_outfit_parts_reach_whoever_joins_later() {
+    // A list of 30 items goes in two parts (nodes 9 and 10); a later one of 5 in one part, whose fold tells the
+    // receiver the stored second part is stale. Every part is kept as any node.
+    let part = |parts: u8, total: u8, fold: u32, items: std::ops::Range<u32>| {
+        let mut d = vec![1u8, parts, total, 0];
+        d.extend_from_slice(&fold.to_le_bytes());
+        for i in items {
+            d.extend_from_slice(&(0x1000_0000 + i).to_le_bytes());
+            d.extend_from_slice(&(i % 3).to_le_bytes());
+        }
+        d
+    };
+    let mut w = World::new(Conditions::bad(0.10), 11);
+    let a = w.add("A");
+    w.run(2000, |w| w.walk(a, at(0.0)));
+    let ida = w.id(a);
+    let (p0, p1) = (part(2, 30, 0xAAAA_0001, 0..24), part(2, 30, 0xAAAA_0001, 24..30));
+    assert!(p0.len() <= 200 && p1.len() == 8 + 6 * 8);
+    w.cl[a].set_node(ida, NODE_OUTFIT, p0.clone());
+    w.cl[a].set_node(ida, NODE_OUTFIT + 1, p1.clone());
+    let b = w.add("B");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    });
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&NODE_OUTFIT].1, p0);
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&(NODE_OUTFIT + 1)].1, p1);
+    let newer = part(1, 5, 0xBBBB_0002, 0..5);
+    w.cl[a].set_node(ida, NODE_OUTFIT, newer.clone());
+    w.run(1000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    });
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&NODE_OUTFIT].1, newer, "B is told the change");
+    let c = w.add("C");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+        w.walk(c, at(-5.0));
+    });
+    assert_eq!(w.cl[c].remotes[&ida].nodes[&NODE_OUTFIT].1, newer, "C, who joined later, gets the newest first part");
+    assert_eq!(w.cl[c].remotes[&ida].nodes[&(NODE_OUTFIT + 1)].1, p1, "and the stale second part, which its fold sets apart");
 }
 
 #[test]

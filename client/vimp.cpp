@@ -40,6 +40,7 @@
 #include "pads.h"
 #include "vehstate.h"
 #include "arm.h"
+#include "outfit.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -152,6 +153,8 @@ struct Settings {
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
     // The weapon in a copy's hand (weaponsync.h).
     bool weaponGive = true;                  // weapon_give=0: a copy is only told SET_CURRENT_PED_WEAPON
+    // What a player wears, between games (outfitsync.h).
+    bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -199,6 +202,10 @@ void beforeDelete(Vehicle v);
 namespace vsync {  // vehsync.h
 void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d);
 void forget(uint16_t net);
+void reset();
+}
+namespace osync {  // outfitsync.h
+void onNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& d);
 void reset();
 }
 
@@ -458,6 +465,7 @@ void loadSettings() {
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
     g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
+    g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -493,9 +501,10 @@ void loadSettings() {
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
-         "weapon_give %d",
+         "weapon_give %d, outfit_sync %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive);
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
+         (int)g_cfg.outfitSync);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -1308,6 +1317,10 @@ void onItem(const Item& it, uint64_t now) {
             vsync::onNode(it.net, it.version, it.data);
             break;
         }
+        if (outfit::isNode(it.node)) {
+            osync::onNode(it.net, it.node, it.data);
+            break;
+        }
         if (it.node == anim::NODE_CONTROLS) g_controlsVersion[it.net] = it.version;
         auto f = g_remotes.find(it.net);
         if (f == g_remotes.end()) break;
@@ -1523,6 +1536,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_sentVeh = -1;
             g_sentWeapon = ~0ull;
             g_sentHealth = INT32_MIN;
+            osync::reset();  // our clothes to this server, and copies anew
             g_reclaim.clear();
             for (auto& [local, mv] : g_myVehicles) {  // and our vehicles: back under their old entity, else anew
                 uint16_t was = mv.net;
@@ -2712,6 +2726,7 @@ namespace {
 #include "pendingguard.h"
 #include "vehsync.h"
 #include "weaponsync.h"
+#include "outfitsync.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -4845,6 +4860,7 @@ void tickBody() {
 
     newcars::step(now);
     vsync::step(me, now);
+    osync::step(me, now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;
