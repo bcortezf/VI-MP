@@ -76,6 +76,7 @@ latent::Inbox g_latentIn;
 std::vector<std::unique_ptr<Vm>> g_vms;
 // Files that came for each resource, until (and after) it starts: resource -> path -> bytes.
 std::map<std::string, std::map<std::string, std::string>> g_files;
+script_guard::FileBudget g_fileBudget;  // what g_files holds (script_guard.h)
 std::map<std::string, std::string> g_convars;
 // bag -> key -> packed value
 std::map<std::string, std::map<std::string, std::string>> g_states;
@@ -754,6 +755,55 @@ struct PointerArg {
     float f;
 };
 
+// The strings handed to natives (script_guard.h): copied here, each with kStringSlack zeroed bytes after
+// it; after the arena comes memory nothing may touch. Taken once, for the life of the game, and filled
+// round and round: a string stays as it was for the next thousand or so (a native may keep its address
+// until a later call, as the text commands do).
+struct StringArena {
+    uint8_t* base = nullptr;
+    size_t cap = 0, used = 0;
+    bool tried = false;
+
+    char* put(const char* s, size_t n) {
+        if (!tried) {
+            tried = true;
+            const size_t want = 4u << 20, guard = 64u << 10;
+            auto* m = static_cast<uint8_t*>(VirtualAlloc(nullptr, want + guard, MEM_RESERVE, PAGE_NOACCESS));
+            if (m && VirtualAlloc(m, want, MEM_COMMIT, PAGE_READWRITE)) {
+                base = m;
+                cap = want;
+            } else if (m) {
+                VirtualFree(m, 0, MEM_RELEASE);
+            }
+        }
+        size_t at = script_guard::arenaPlace(used, cap, n);
+        if (at == static_cast<size_t>(-1)) at = script_guard::arenaPlace(0, cap, n);  // round again
+        if (at == static_cast<size_t>(-1)) return nullptr;
+        char* out = reinterpret_cast<char*>(base + at);
+        memcpy(out, s, n);
+        memset(out + n, 0, script_guard::kStringSlack);
+        used = at + n + script_guard::kStringSlack;
+        return out;
+    }
+} g_strArena;
+
+// Whether this process has memory at `v` (an untyped argument given as a number; script_guard.h).
+bool committedAt(uint32_t v) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    return VirtualQuery(reinterpret_cast<void*>(static_cast<uintptr_t>(v)), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT;
+}
+
+// Said at most 8 times: a script whose numbers name memory would fill the log.
+void refusedNumber(const NativeDef* d, uint32_t v) {
+    static int said = 0;
+    if (said >= 8) return;
+    ++said;
+    char b[160];
+    snprintf(b, sizeof b, "scripts: native 0x%016llX: the number 0x%08X names memory of the game; the native got 0 instead",
+             static_cast<unsigned long long>(d->id), v);
+    logLine(b);
+}
+
 // Result markers for Citizen.InvokeNative (Citizen.ResultAsInteger() and friends).
 char kResInt = 'i', kResFloat = 'f', kResString = 's', kResVector = 'v', kResLong = 'a';
 
@@ -770,9 +820,10 @@ char resultMarker(lua_State* L, int from) {
 // Calls native `d` with Lua arguments from `first` on.
 //
 // An `a` (any) argument may be an integer, a pointer or a string: the native table cannot say which.
-// So a pointer is only ever one this host made: a string (copied first, with room to spare) or a
-// Citizen.PointerValue* marker. A plain number is a value, cut to its low 32 bits, so that it cannot
-// name the game's memory (above 4 GB) as an address.
+// So a pointer is only ever one this host made: a string (copied first into g_strArena, with 4 KB to
+// spare and no heap after it) or a Citizen.PointerValue* marker. A plain number is a value, cut to its
+// low 32 bits, so that it cannot name the game's memory above 4 GB as an address; one that names
+// memory the process has below 4 GB is not handed over at all (the native gets 0).
 int callTyped(lua_State* L, const NativeDef* d, int first) {
     // Nothing here raises a Lua error before the results: it would jump over `strs`.
     struct Slot {
@@ -781,7 +832,12 @@ int callTyped(lua_State* L, const NativeDef* d, int first) {
     };
     Slot slots[8];
     int nslots = 0;
-    std::vector<std::unique_ptr<char[]>> strs;
+    std::vector<std::unique_ptr<char[]>> strs;  // strings the arena had no room for
+    auto number = [&](uint32_t v) -> uint64_t {
+        if (!script_guard::numberNamesMemory(v, committedAt)) return v;
+        refusedNumber(d, v);
+        return 0;
+    };
     nativeInit(d->id);
     int i = first;
     for (const char* a = d->args; *a; ++a) {
@@ -824,16 +880,25 @@ int callTyped(lua_State* L, const NativeDef* d, int first) {
             case LUA_TSTRING: {
                 size_t n;
                 const char* s = lua_tolstring(L, i, &n);
-                if (n > (1u << 20)) break;  // a native has no use for more; it gets 0
-                strs.emplace_back(new char[n + 64]());
+                if (n > script_guard::kMaxNativeString) break;  // a native has no use for more; it gets 0
+                if (char* in = g_strArena.put(s, n)) {
+                    c = reinterpret_cast<uint64_t>(in);
+                    break;
+                }
+                strs.emplace_back(new char[n + script_guard::kStringSlack]());
                 memcpy(strs.back().get(), s, n);
                 c = reinterpret_cast<uint64_t>(strs.back().get());
                 break;
             }
             case LUA_TBOOLEAN: c = lua_toboolean(L, i) ? 1 : 0; break;
             case LUA_TNUMBER:
-                if (lua_isinteger(L, i)) c = static_cast<uint32_t>(lua_tointeger(L, i));
-                else { float f = static_cast<float>(lua_tonumber(L, i)); memcpy(&c, &f, 4); }
+                if (lua_isinteger(L, i)) c = number(static_cast<uint32_t>(lua_tointeger(L, i)));
+                else {
+                    float f = static_cast<float>(lua_tonumber(L, i));
+                    uint32_t bits;
+                    memcpy(&bits, &f, 4);
+                    c = number(bits);
+                }
                 break;
             case LUA_TUSERDATA:
                 if (auto pa = static_cast<PointerArg*>(luaL_testudata(L, i, kPointerMeta))) {
@@ -1693,6 +1758,21 @@ void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
             logLine("scripts: " + res + ": a file with a path that is not allowed was left out");
             break;
         }
+        // No more than script_guard.h allows: a server cannot fill the game's memory with files.
+        auto rf = g_files.find(res);
+        size_t have = rf == g_files.end() ? 0 : rf->second.size(), old = 0;
+        bool newFile = true;
+        if (rf != g_files.end())
+            if (auto f = rf->second.find(path); f != rf->second.end()) old = f->second.size(), newFile = false;
+        if (!g_fileBudget.fits(n, old, newFile, have, rf == g_files.end(), g_files.size())) {
+            static int said = 0;
+            if (said++ < 4)
+                logLine("scripts: " + res + ": a file was left out: the server's files are over the limit (" +
+                        std::to_string(script_guard::kMaxFilesBytes >> 20) + " MB, " + std::to_string(script_guard::kMaxResourceFiles) +
+                        " files a resource, " + std::to_string(script_guard::kMaxResources) + " resources)");
+            break;
+        }
+        g_fileBudget.kept(n, old);
         g_files[res][path] = std::string(reinterpret_cast<const char*>(p), n);
         break;
     }
@@ -1713,7 +1793,10 @@ void onBlob(uint8_t kind, const std::vector<uint8_t>& body) {
         if (!script_guard::validResourceName(res)) break;
         stopResource(res);
         // A restart sends the files again; a file the new version dropped must not linger.
-        g_files.erase(res);
+        if (auto rf = g_files.find(res); rf != g_files.end()) {
+            for (auto& [path, bytes] : rf->second) g_fileBudget.dropped(bytes.size());
+            g_files.erase(rf);
+        }
         break;
     }
     case KIND_EVENT: {
@@ -1793,6 +1876,7 @@ void reset() {
     while (!g_vms.empty()) stopResource(g_vms.back()->name);
     nui::reset();
     g_files.clear();
+    g_fileBudget = {};
     g_convars.clear();
     g_states.clear();
     g_latent = false;
