@@ -100,6 +100,10 @@ target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(anim_test anim_test.cpp)
 target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)
 
+# jitter_test: the adaptive playback delay and the clock slew (jitter.h) over a simulated network, no game.
+add_executable(jitter_test jitter_test.cpp)
+target_compile_options(jitter_test PRIVATE /W4 /EHsc /utf-8)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)

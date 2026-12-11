@@ -32,6 +32,7 @@
 #include "wire.h"
 #include "follow.h"
 #include "anim.h"
+#include "jitter.h"
 #include "ui_kit.h"
 #include "native_prompts.h"
 #include "scripts.h"
@@ -55,7 +56,9 @@ struct Settings {
     follow::Mode move = follow::LEAD;        // move=lead (default, best in the autotest), blend, task, set
     bool tags = true;
     float tagHeight = 1.0f;
-    int delayMs = 120;                       // interpolation delay
+    int delayMs = 120;                       // interpolation delay (with adaptive_delay: the least)
+    bool adaptiveDelay = true;               // adaptive_delay=1: each sender drawn as far behind as its poses need (jitter.h)
+    int delayMaxMs = 400;                    // delay_max_ms: the most adaptive_delay goes to
     float teleportM = 8.0f;
     bool sendRealModel = true;               // model=auto (default): the others are asked for our own ped's model
     bool probe = false;                      // probe=1: natives probe in the log (tests)
@@ -423,6 +426,8 @@ void loadSettings() {
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
+    g_cfg.adaptiveDelay = iniString("adaptive_delay", "1") != "0";
+    g_cfg.delayMaxMs = std::max(g_cfg.delayMs, std::atoi(iniString("delay_max_ms", "400").c_str()));
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
     // The test bench (the mirror, the probe, the autotest...) only with dev=1 (or VIMP_DEV=1): an old vimp.ini
     // from the tests must not put a copy of us in a normal game.
@@ -441,9 +446,9 @@ void loadSettings() {
         if (g_cfg.jumpMode == -1) { off += " jump_mode=test"; g_cfg.jumpMode = 5; }
         if (!off.empty()) logf("dev tools off: ignoring%s (set dev=1 to use them)", off.c_str());
     }
-    logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms", g_cfg.server.c_str(),
+    logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms%s", g_cfg.server.c_str(),
          g_cfg.name.c_str(), static_cast<unsigned long long>(g_cfg.model), follow::name(g_cfg.move),
-         g_cfg.delayMs);
+         g_cfg.delayMs, g_cfg.adaptiveDelay ? (" (adaptive, up to " + std::to_string(g_cfg.delayMaxMs) + " ms)").c_str() : "");
     logf("build: vimp.asi commit %s, built %s %s; log %s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str());
     logf("options: players_only %d, car_command %d, car_fallback 0x%llX, car_clear %.1f, car_snap %.1f, car_pull %.1f, "
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
@@ -589,6 +594,10 @@ struct Remote {
     uint64_t meleeAt = 0, meleeTasked = 0;
     anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
     uint64_t controlsAt = 0;
+    // Network sync (jitter.h): how far behind the shared clock it is drawn (adaptive_delay), and the news it had.
+    jitter::Delay delay;
+    bool stale = false;                // no news for 5 s: its copy is gone, its record kept until news comes again
+    uint64_t staleSince = 0;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -653,6 +662,7 @@ std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
 std::map<uint16_t, Remote> g_remotes;
 uint64_t g_lastHello = 0, g_lastPose = 0, g_lastPong = 0;
+uint64_t g_nextPose = 0;  // when our next pose goes: every 50 ms on average, whatever the frame rate
 // This start's session number, in HELLO and repeated in WELCOME: a new one each time we start over (our reliable
 // lanes begin again), so the server opens a new session, and a WELCOME of an earlier start is not taken.
 uint64_t g_session = 0;
@@ -679,7 +689,32 @@ uint8_t g_lastLocalFlags = 0;
 float g_prevPos[3] = {0, 0, 0};
 uint64_t g_prevPosT = 0;
 
-uint64_t nowMs() { return GetTickCount64(); }
+// Milliseconds on GetTickCount64's scale, from the performance counter. GetTickCount64 moves in steps of 15.6 ms:
+// our poses were stamped up to 15 ms off, their velocity (metres over those steps) was up to 30 % off at 20 Hz, a
+// pose went every 62 ms instead of 50 (the next step past 50), and remotes were drawn at times that stood still one
+// frame and jumped two the next (a car at 30 m/s: 0.5 m at once). The counter is exact to a microsecond.
+uint64_t nowMs() {
+    static const int64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart > 0 ? f.QuadPart : 1; }();
+    static const int64_t base = [] { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }();
+    static const uint64_t tick0 = GetTickCount64();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    int64_t d = c.QuadPart - base;
+    if (d < 0) d = 0;
+    return tick0 + static_cast<uint64_t>(d / freq) * 1000 + static_cast<uint64_t>((d % freq) * 1000 / freq);
+}
+// The shared clock as we draw and stamp with it (jitter.h ClockSlew: g_clock's estimate, reached a little at a time).
+jitter::ClockSlew g_shownClock;
+uint32_t sharedNow(uint64_t now) { return g_shownClock.have ? g_shownClock.serverNow(now) : g_clock.serverNow(now); }
+// How late each sender's newest poses come, by the player whose game drives the entity (its car shares it).
+std::map<uint16_t, jitter::Lateness> g_lateness;
+jitter::Params jitterParams() {
+    jitter::Params k;
+    k.minMs = g_cfg.delayMs;
+    k.maxMs = std::max(g_cfg.delayMs, g_cfg.delayMaxMs);
+    return k;
+}
+
 bool logServerTime(uint32_t& ms) {
     if (!g_clock.have) return false;
     ms = g_clock.serverNow(nowMs());
@@ -739,14 +774,16 @@ bool applyNode(Remote& rm, uint8_t node, const std::vector<uint8_t>& d) {
 }
 
 // Adds a pose taken at `t`, in time order whatever order it arrived in (proto/src/timeline.rs).
-void pushSample(Remote& rm, uint32_t t, const Pose& p, size_t cap) {
+// true: it was new (not a repeat, not older than all we keep).
+bool pushSample(Remote& rm, uint32_t t, const Pose& p, size_t cap) {
     rm.lastData = nowMs();
     auto it = rm.samples.end();
     while (it != rm.samples.begin() && tdiff(std::prev(it)->first, t) > 0) --it;
-    if (it != rm.samples.begin() && std::prev(it)->first == t) return;  // a repeat
-    if (it == rm.samples.begin() && rm.samples.size() >= cap) return;  // older than all we keep
+    if (it != rm.samples.begin() && std::prev(it)->first == t) return false;  // a repeat
+    if (it == rm.samples.begin() && rm.samples.size() >= cap) return false;  // older than all we keep
     rm.samples.insert(it, {t, p});
     while (rm.samples.size() > cap) rm.samples.pop_front();
+    return true;
 }
 
 // The blob being put together (scripts: resource files, events, state).
@@ -1237,6 +1274,13 @@ void onItem(const Item& it, uint64_t now) {
         }
         if (it.net == g_myId) break;
         Remote& rm = g_remotes[it.net];
+        if (rm.left || rm.stale) {
+            // Back in range in the frame it left (GONE then ENTITY), or after no news: its old poses are from before
+            // (300 m away, or seconds ago); drawn between them and the new ones it would glide across the map.
+            rm.samples.clear();
+            rm.events.clear();
+            rm.stale = false;
+        }
         rm.owner = it.owner;
         rm.kind = it.entityKind;
         rm.left = false;
@@ -1496,6 +1540,9 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         g_lastFromServer = now;
         r.get<uint32_t>();  // server tick
         uint8_t count = r.get<uint8_t>();
+        // The remotes whose newest pose this snapshot brought (a server may send several poses of one, oldest first).
+        uint16_t newer[32];
+        int newerN = 0;
         for (int i = 0; i < count && r.ok; ++i) {
             uint16_t net = r.get<uint16_t>();
             uint32_t t = r.get<uint32_t>();
@@ -1503,8 +1550,33 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             if (!r.ok || net == g_myId) continue;
             auto f = g_remotes.find(net);
             if (f == g_remotes.end() || f->second.left) continue;  // not told about it yet
-            pushSample(f->second, t, p, 64);
-            f->second.lastSeen = now;
+            Remote& rm = f->second;
+            if (rm.stale) {
+                // News again after none for 5 s: the server still has it in our range (it sends no ENTITY again), so
+                // it is made again from the record we kept. Before, it was forgotten and never shown again.
+                logf("player %u (%s): news again after %llu s: shown again", net, rm.name.c_str(),
+                     (unsigned long long)((now - rm.staleSince) / 1000));
+                rm.stale = false;
+                rm.samples.clear();
+                rm.events.clear();
+                rm.nextSpawnTry = now;
+            }
+            bool fresh = pushSample(rm, t, p, 64);
+            rm.lastSeen = now;
+            if (fresh && rm.samples.back().first == t && newerN < 32 &&
+                std::find(newer, newer + newerN, net) == newer + newerN)
+                newer[newerN++] = net;
+        }
+        // How late each sender's newest pose came (adaptive_delay): once per snapshot, the newest only (the ones
+        // before it in the same snapshot waited at the server for its tick, which the next pose will not).
+        if (g_clock.have) {
+            uint32_t sn = sharedNow(now);
+            jitter::Params k = jitterParams();
+            for (int i = 0; i < newerN; ++i) {
+                auto f = g_remotes.find(newer[i]);
+                if (f == g_remotes.end() || f->second.localClock || f->second.samples.empty()) continue;
+                g_lateness[f->second.owner].add(tdiff(sn, f->second.samples.back().first), now, k.window);
+            }
         }
         break;
     }
@@ -1548,9 +1620,20 @@ float angleLerp(float a, float b, float t) {
 
 // Where the remote is drawn now on its timeline: `delay_ms` behind the shared clock
 // (the mirror: `mirror_delay_ms` behind our own clock).
+// With adaptive_delay (the default) that is its own delay (jitter.h), never under delay_ms.
 uint32_t renderTime(const Remote& rm, uint64_t now) {
     if (rm.localClock) return static_cast<uint32_t>(now - static_cast<uint64_t>(g_cfg.mirrorDelayMs));
-    return g_clock.serverNow(now) - static_cast<uint32_t>(g_cfg.delayMs);
+    int d = g_cfg.adaptiveDelay && rm.delay.ms >= 0 ? static_cast<int>(std::lround(rm.delay.ms)) : g_cfg.delayMs;
+    return sharedNow(now) - static_cast<uint32_t>(d);
+}
+
+// Once a frame, for every remote: its delay toward what its sender's poses need.
+void delayStep(Remote& rm, uint64_t now) {
+    if (rm.localClock || !g_cfg.adaptiveDelay) return;
+    jitter::Params k = jitterParams();
+    auto f = g_lateness.find(rm.owner);
+    float target = static_cast<float>(f != g_lateness.end() ? f->second.target(k) : k.minMs);
+    rm.delay.step(target, now, k);
 }
 
 // The pose at timeline time `t`: between the samples around it, or the last one carried
@@ -1973,7 +2056,8 @@ void spawnJobStep() {
 void spawnOrphans() {
     if (g_job.state != 3) return;
     auto f = g_remotes.find(g_job.id);
-    if (f != g_remotes.end() && f->second.firstSeen == g_job.firstSeen && !f->second.spawned) return;
+    // A remote with no news (stale) takes no copy until its news comes again: its job would hold every other one.
+    if (f != g_remotes.end() && f->second.firstSeen == g_job.firstSeen && !f->second.spawned && !f->second.stale) return;
     if (g_job.ok && g_job.out.valid() && ENTITY::DOES_ENTITY_EXIST(g_job.out)) {
         Remote gone;
         gone.kind = g_job.vehicle ? ENTITY_VEHICLE : ENTITY_PLAYER;
@@ -3091,7 +3175,7 @@ void drawDebug(Ped me, uint64_t now) {
     for (auto& [id, rm] : g_remotes) {
         Pose p;
         bool have = poseAt(rm, renderTime(rm, now), p);
-        int32_t age = rm.samples.empty() ? -1 : tdiff(rm.localClock ? static_cast<uint32_t>(now) : g_clock.serverNow(now), rm.samples.back().first);
+        int32_t age = rm.samples.empty() ? -1 : tdiff(rm.localClock ? static_cast<uint32_t>(now) : sharedNow(now), rm.samples.back().first);
         snprintf(b, sizeof b, "%u %s %s | %s | modelo 0x%llX | poses %zu (ultima hace %d ms) | error %.2f m", id,
                  rm.kind == ENTITY_VEHICLE ? "car" : "player", rm.name.c_str(), rm.state.c_str(),
                  (unsigned long long)rm.model, rm.samples.size(), age, rm.lastErr);
@@ -3408,10 +3492,11 @@ void diagFrame(Ped me, uint64_t now) {
         bool busy = sent > 0.3f || rm.diagErrMax > 0.5 || rm.starved || !rm.spawned || rm.vehNet;
         if (busy || tenth)
             logf("ent %u (%s): %s | off %.2f m (max %.2f), %.2f m above our ground | sent %.1f m/s %s, shown %.1f m/s | "
-                 "%d of %d frames past its newest pose | newest data %lld ms old%s",
+                 "%d of %d frames past its newest pose | newest data %lld ms old, drawn %d ms behind%s",
                  id, rm.name.c_str(), rm.state.c_str(), rm.diagFrames ? rm.diagErrSum / rm.diagFrames : 0.0, rm.diagErrMax, agl, sent,
                  have ? flagText(p.flags).c_str() : "-", shown > 200 ? 0.f : shown, rm.starved, rm.diagFrames,
                  rm.lastData ? (long long)(now - rm.lastData) : -1LL,
+                 rm.localClock ? g_cfg.mirrorDelayMs : static_cast<int>(tdiff(sharedNow(now), renderTime(rm, now))),
                  rm.vehNet ? (", in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "");
         rm.diagFrames = rm.starved = 0;
         rm.diagErrSum = rm.diagErrMax = 0;
@@ -3514,7 +3599,7 @@ void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now) {
     Item it;
     it.kind = ITEM_EVENT;
     it.net = static_cast<uint16_t>(g_myId);
-    it.t = g_clock.serverNow(now);
+    it.t = sharedNow(now);
     it.event = event;
     it.data = data;
     g_relSend.push(it);
@@ -3675,7 +3760,7 @@ void sendStage2(Ped me, uint64_t now) {
             Writer w(MOVE);
             w.put<uint16_t>(mv.net);
             w.put<uint32_t>(++g_seq);
-            w.put<uint32_t>(g_clock.serverNow(now));
+            w.put<uint32_t>(sharedNow(now));
             w.pose(vp);
             if (g_srvVehicles) w.put<uint16_t>(mv.epoch);  // an older server does not read past the pose
             sendMsg(w);
@@ -4598,6 +4683,7 @@ void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
     receiveAll(now);
+    if (g_clock.have) g_shownClock.step(g_clock.offset, now);
     chatQueueStep();  // lines typed since the last tick (natives only work here)
     freeroam::step(me, now);
     phone::step(me, now);
@@ -4620,6 +4706,7 @@ void tickBody() {
         }
         g_myId = -1;
         g_lastFromServer = 0;
+        g_lateness.clear();        // the ids start over too
         g_session = newSession();  // our lanes start over: a new session on the server too
         g_relSend = RelSend{};
         g_relRecv = RelRecv{};
@@ -4641,7 +4728,9 @@ void tickBody() {
         sendMsg(w);
         g_lastHello = now;
     }
-    if (me.valid() && now - g_lastPose >= 50) {
+    if (me.valid() && now >= g_nextPose) {
+        // 20 Hz on average: at 60 fps every third frame (50 ms); at 45 fps 44 then 66 ms, not 66 every time (15 Hz).
+        g_nextPose = std::max(g_nextPose + 50, now + 25);
         Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
         Pose p;
         p.pos[0] = at.x;
@@ -4665,7 +4754,7 @@ void tickBody() {
             Writer w(MOVE);
             w.put<uint16_t>(static_cast<uint16_t>(g_myId));
             w.put<uint32_t>(++g_seq);
-            w.put<uint32_t>(g_clock.serverNow(now));
+            w.put<uint32_t>(sharedNow(now));
             w.pose(p);
             sendMsg(w);
         }
@@ -4691,7 +4780,7 @@ void tickBody() {
                 Item it;
                 it.kind = ITEM_EVENT;
                 it.net = static_cast<uint16_t>(g_myId);
-                it.t = g_clock.serverNow(now);
+                it.t = sharedNow(now);
                 it.event = EVENT_JUMP;
                 g_relSend.push(it);
             }
@@ -4716,11 +4805,22 @@ void tickBody() {
     }
 
     // Players who left, or the server stopped sending (out of range, or gone).
+    // No news for 5 s while the server still counts it in our range (it sent no GONE): a lost stretch of the network
+    // that came back before we joined again (8 s). Its copy goes, but its record (name, model, seat...) stays: the
+    // server sends no ENTITY again for it, so when its poses come again it is made again from that. Forgotten for
+    // good after 60 s of no news.
     for (auto it = g_remotes.begin(); it != g_remotes.end();) {
         Remote& rm = it->second;
         bool stale = it->first != kMirrorId && rm.lastSeen && now - rm.lastSeen > 5000;
-        if (rm.left || stale) {
-            if (stale && !rm.left) logf("player %u (%s): no news for 5 s, removed", it->first, rm.name.c_str());
+        if (stale && !rm.left && !rm.stale) {
+            logf("player %u (%s): no news for 5 s, removed (kept 60 s in case its news comes again)", it->first, rm.name.c_str());
+            deletePed(rm);
+            rm.stale = true;
+            rm.staleSince = now;
+            rm.samples.clear();
+            rm.events.clear();
+        }
+        if (rm.left || (rm.stale && now - rm.staleSince > 60000)) {
             deletePed(rm);
             it = g_remotes.erase(it);
         } else {
@@ -4732,6 +4832,8 @@ void tickBody() {
     if (me.valid()) {
         bool spawnedOne = false;
         for (auto& [id, rm] : g_remotes) {
+            delayStep(rm, now);
+            if (rm.stale) continue;  // its news first
             if (!rm.spawned) {
                 if (!spawnedOne) spawnedOne = trySpawn(id, rm, now);
                 continue;

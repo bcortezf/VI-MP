@@ -15,6 +15,10 @@ tags=1
 tag_height=1.0
 ; How far behind real time remote players are shown, to smooth them out.
 delay_ms=120
+; adaptive_delay=1: each player (and the car they drive) is shown as far behind as their poses need to arrive in time
+; over your network and theirs (from delay_ms up to delay_max_ms; on a LAN it stays at delay_ms). 0: always delay_ms.
+adaptive_delay=1
+delay_max_ms=400
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
 
