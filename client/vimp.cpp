@@ -787,6 +787,41 @@ struct SeatAsk {
     bool refused = false;      // to act on in the next frame (we need our ped)
     uint64_t refusedAt = 0;
 } g_seatAsk;
+// The last time our own code stopped us getting into a car (seatStep on a refusal, the jack guard): for the line
+// "seat: enter cancelled ..." to say who did it.
+const char* g_enterStopBy = nullptr;
+uint64_t g_enterStopAt = 0;
+void noteEnterStop(const char* by) {
+    g_enterStopBy = by;
+    g_enterStopAt = nowMs();
+}
+// A car's doors, read and opened, guarded (these natives are untried in this build).
+bool guardedLockStatus(Vehicle v, int& out) {
+    __try {
+        out = vh::invoke<int>(0xB0DB962C379802EBull, v);  // GET_VEHICLE_DOOR_LOCK_STATUS
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Beta 4b: getting into a car (our own /car one too, alone in the world) was cancelled 3 times in 4 and the ped hopped
+// back; the game's own way when a car's doors are locked. Every car we make or copy is opened for everyone.
+bool guardedUnlock(Vehicle v) {
+    __try {
+        vh::invoke<void>(0xF8A2AA2669087595ull, v, 1);       // SET_VEHICLE_DOORS_LOCKED, 1: unlocked
+        vh::invoke<void>(0x56B70723DC7E6882ull, v, FALSE);   // SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void openDoors(Vehicle v, const char* what) {
+    int before = -1;
+    bool read = guardedLockStatus(v, before);
+    if (!guardedUnlock(v)) {
+        logf("%s: opening its doors failed (guarded)", what);
+        return;
+    }
+    int after = -1;
+    guardedLockStatus(v, after);
+    logf("%s: doors lock status %d%s -> %d (1: unlocked)", what, before, read ? "" : " (not read)", after);
+}
 uint16_t g_nextLocal = 1;
 // Our vehicles of the session before (we joined again: a new id). The server may still hold each under its old
 // entity (kept, or handed to someone near). We ask for it back before claiming our car anew, or everyone would see
@@ -1015,6 +1050,112 @@ bool guardedEntering(Ped me, Vehicle& v, int& seat) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// Getting in and out, watched for the log (beta 4b: "it gets cancelled, why?"). Getting in: from the frame
+// GET_VEHICLE_PED_IS_ENTERING names a car until we sit in it ("seat: got in ...") or it names none while we are still
+// on foot ("seat: enter cancelled ..."), with what the server said, whether our code stopped it and what the game
+// shows (lock status, trying a locked car, ragdoll, jumping, climbing). Getting out: a door of ours opening while we
+// sit, then out ("seat: got out ...") or still in 4 s later ("seat: leave cancelled? ...").
+bool guardedPedFlags(Ped me, bool& locked, bool& ragdoll, bool& jumping, bool& climbing) {
+    __try {
+        locked = vh::invoke<BOOL>(0x201A0973BB2D72A2ull, me) != 0;    // IS_PED_TRYING_TO_ENTER_A_LOCKED_VEHICLE
+        ragdoll = vh::invoke<BOOL>(0xA7E3A4AAB81B1688ull, me) != 0;   // IS_PED_RAGDOLL
+        jumping = vh::invoke<BOOL>(0xFF5F4068312543A6ull, me) != 0;   // IS_PED_JUMPING
+        climbing = vh::invoke<BOOL>(0xB74019DCAC1734B0ull, me) != 0;  // IS_PED_CLIMBING
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedDoorOpen(Vehicle v, int door, bool& open) {
+    __try {
+        open = vh::invoke<BOOL>(0xC3856EF8851E6EEBull, v, door) != 0;  // IS_VEHICLE_DOOR_FULLY_OPEN
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint16_t netOfLocal(Vehicle v) {
+    for (auto& [n, rm] : g_remotes)
+        if (rm.kind == ENTITY_VEHICLE && rm.spawned && rm.ped == v && n < 0xFF00) return n;
+    for (auto& [l, mv] : g_myVehicles)
+        if (mv.veh == v) return mv.net;
+    return 0;
+}
+void enterWatch(Ped me, uint64_t now, Vehicle v, int seat, bool inCar) {
+    static struct {
+        bool on = false;
+        Vehicle veh;
+        uint16_t net = 0;
+        int seat = -3, lock = -1;
+        uint64_t since = 0;
+        bool locked = false, ragdoll = false, jumping = false, climbing = false;
+    } w;
+    static struct {
+        bool on = false;
+        Vehicle veh;
+        uint64_t since = 0;
+    } out;
+    static bool flagsBroken = false;
+    if (v.valid() && !inCar) {
+        if (!w.on || w.veh != v) {
+            w = {};
+            w.on = true;
+            w.veh = v;
+            w.net = netOfLocal(v);
+            w.seat = seat;
+            w.since = now;
+            guardedLockStatus(v, w.lock);
+            logf("seat: getting into vehicle %u seat %d (doors lock status %d)", w.net, seat, w.lock);
+        }
+        bool l = false, r = false, j = false, c = false;
+        if (!flagsBroken && !guardedPedFlags(me, l, r, j, c)) {
+            flagsBroken = true;
+            logf("seat: reading the ped's flags failed (guarded); the enter lines go without them");
+        }
+        w.locked |= l;
+        w.ragdoll |= r;
+        w.jumping |= j;
+        w.climbing |= c;
+    } else if (w.on) {
+        uint64_t took = now - w.since;
+        if (inCar) {
+            logf("seat: got in vehicle %u seat %d after %llu ms", w.net, w.seat, (unsigned long long)took);
+        } else {
+            std::string server = "not asked (not a network car, or asked before)";
+            if (w.net && g_seatAsk.net == w.net && g_seatAsk.at + 1000 >= w.since)
+                server = g_seatAsk.refusedAt >= w.since ? "refused" : "asked; now " + vehInfoText(w.net);
+            else if (w.net)
+                server = "not asked this time; " + vehInfoText(w.net);
+            std::string ours = g_enterStopBy && g_enterStopAt >= w.since ? g_enterStopBy : "nothing";
+            int lock = -1;
+            if (ENTITY::DOES_ENTITY_EXIST(w.veh)) guardedLockStatus(w.veh, lock);
+            logf("seat: enter cancelled after %llu ms: vehicle %u seat %d | server: %s | our code: %s | game: doors lock "
+                 "status %d (then %d), trying a locked car %d, ragdoll %d, jumping %d, climbing %d",
+                 (unsigned long long)took, w.net, w.seat, server.c_str(), ours.c_str(), w.lock, lock, w.locked, w.ragdoll,
+                 w.jumping, w.climbing);
+        }
+        w.on = false;
+    }
+    // Getting out: a front or back door of ours fully open while we sit.
+    if (inCar) {
+        Vehicle cur = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
+        bool open = false;
+        for (int d = 0; d < 4 && cur.valid(); ++d) {
+            bool o = false;
+            if (guardedDoorOpen(cur, d, o) && o) open = true;
+        }
+        if (open && !out.on) {
+            out.on = true;
+            out.veh = cur;
+            out.since = now;
+            logf("seat: a door of vehicle %u is open while we sit (getting out?)", netOfLocal(cur));
+        } else if (out.on && now - out.since > 4000) {
+            logf("seat: leave cancelled? still in vehicle %u 4 s after its door opened | our code: %s", netOfLocal(out.veh),
+                 g_enterStopBy && g_enterStopAt >= out.since ? g_enterStopBy : "nothing");
+            out.on = false;
+        }
+    } else if (out.on) {
+        logf("seat: got out of vehicle %u %llu ms after its door opened", netOfLocal(out.veh), (unsigned long long)(now - out.since));
+        out.on = false;
+    }
+}
+
 // Every frame: getting into a network vehicle (someone's copy, or one of ours with an id), ask for the seat; a
 // refusal stops us getting in (or gets us out, if we sat down before the answer came).
 void seatStep(Ped me, uint64_t now) {
@@ -1033,14 +1174,17 @@ void seatStep(Ped me, uint64_t now) {
         broken = true;
         return;
     }
+    enterWatch(me, now, v, seat, inCar);
     if (g_seatAsk.refused) {
         g_seatAsk.refused = false;
         Vehicle asked = vehicleFor(g_seatAsk.net);
         if (asked.valid() && PED::IS_PED_IN_VEHICLE(me, asked, FALSE, FALSE, FALSE)) {
             TASK::TASK_LEAVE_VEHICLE(me, asked, 0, Entity{}, 0, 0);
+            noteEnterStop("seatStep: the server refused the seat, we get out");
             logf("seat: refused after we sat down: getting out of vehicle %u", g_seatAsk.net);
         } else {
             TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+            noteEnterStop("seatStep: the server refused the seat");
             logf("seat: refused: we stop getting into vehicle %u", g_seatAsk.net);
         }
         return;
@@ -1064,6 +1208,7 @@ void seatStep(Ped me, uint64_t now) {
     // Refused a moment ago: getting in again is stopped again, without asking again for 3 s.
     if (net == g_seatAsk.net && seat == g_seatAsk.seat && g_seatAsk.refusedAt && now - g_seatAsk.refusedAt < 3000) {
         TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+        noteEnterStop("seatStep: refused a moment ago, not tried again for 3 s");
         return;
     }
     if (net == g_seatAsk.net && seat == g_seatAsk.seat && now - g_seatAsk.at < 5000) return;
@@ -1885,6 +2030,11 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     rm.ped = v;
     rm.spawned = true;
     rm.spawnedModel = model;
+    {
+        char what[32];
+        snprintf(what, sizeof what, "vehicle %u", id);
+        openDoors(v, what);
+    }
     rm.carPlaced = false;  // put at its pose at once on the first frame (driveVehicle)
     rm.carPrevT = 0;
     rm.spawnFails = 0;
@@ -3013,6 +3163,7 @@ void carStep(Ped me) {
         return;
     }
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
+    openDoors(v, "car command");
     vh::invoke<void>(0x61E3F9C208A4F29Dull, me, v, -1);  // SET_PED_INTO_VEHICLE, driver
     logf("car command: 0x%016llX made in %llu ms, we drive it", (unsigned long long)model, (unsigned long long)(nowMs() - t0));
 }
