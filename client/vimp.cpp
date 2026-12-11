@@ -37,6 +37,7 @@
 #include "scripts.h"
 #include "voice.h"
 #include "pending.h"
+#include "pads.h"
 #include "vehstate.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -138,6 +139,7 @@ struct Settings {
     bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
+    std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
@@ -440,6 +442,7 @@ void loadSettings() {
         g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
     }
     g_cfg.carControlsSend = iniString("car_controls_send", "1") != "0";
+    g_cfg.pad = iniString("pad", "");
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
     {
         std::string pg = iniString("pending_guard", "1");
@@ -4829,6 +4832,17 @@ void tickBody() {
 
     newcars::step(now);
     vsync::step(me, now);
+    // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
+    static uint64_t padsSince = 0;
+    static bool padsSaid = false;
+    if (pads::g_get.slot && !padsSaid) {
+        if (!padsSince) padsSince = now;
+        else if (now - padsSince >= 60000) {
+            padsSaid = true;
+            logf("pads: the game made %u XInput calls through the filter in the last minute%s", pads::calls(),
+                 pads::calls() ? "" : ": it is not reading controllers this way");
+        }
+    }
 
     // Diagnostics (hito 1): every 5 s, what the game says about us, the camera and each remote ped.
     static uint64_t lastDiag = 0;
@@ -4878,6 +4892,13 @@ void tickBody() {
 
 void scriptMain() {
     loadSettings();
+    {
+        int choice = pads::kAll;
+        if (!pads::parse(g_cfg.pad, choice))
+            logf("pads: off: pad=%s is not all, none or 1 to 4: every controller, nothing changed", g_cfg.pad.c_str());
+        else
+            logf("pads: %s", pads::install(choice, reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr))).c_str());
+    }
     {
         scripts::Env env;
         env.sendBlob = [](uint8_t kind, const std::vector<uint8_t>& body) { sendBlob(kind, body); };
@@ -4929,7 +4950,7 @@ void scriptMain() {
 
 }  // namespace
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = module;
         DisableThreadLibraryCalls(module);
@@ -4941,6 +4962,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             sendMsg(Writer(BYE));
             closesocket(g_sock);
         }
+        if (!reserved) pads::restore();  // unloaded while the game goes on: its imports point back at XInput
         if (g_log) fclose(g_log);
     }
     return TRUE;

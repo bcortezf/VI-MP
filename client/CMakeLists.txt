@@ -119,6 +119,11 @@ target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(pending_test pending_test.cpp)
 target_compile_options(pending_test PRIVATE /W4 /EHsc /utf-8)
 
+# pads_test: the one-controller-per-game filter (pads.h) on this program's own XInput imports, no game.
+add_executable(pads_test pads_test.cpp)
+target_compile_options(pads_test PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(pads_test PRIVATE xinput)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)

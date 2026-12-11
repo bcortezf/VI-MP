@@ -113,6 +113,9 @@ car_controls=0
 ; car_controls_send=1: your own are read while you drive and sent with your car, for the others to use as their
 ; car_controls says. 0: not read, not sent.
 car_controls_send=1
+; pad: for two games on one PC, which XInput controller this game sees. Empty or all: all of them (nothing is
+; changed). none: no controllers (mouse and keyboard). 1 to 4: only that one. Read when the game starts. [pads:]
+pad=
 ; jack_guard=1: getting into a seat another player sits in, you go for a free seat instead of pulling them out.
 ; [jack guard:]
 jack_guard=1
