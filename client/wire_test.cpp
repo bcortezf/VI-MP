@@ -263,6 +263,29 @@ void check(bool ok, const char* what) {
     if (!ok) ++fails;
 }
 
+// vehstate.h alone: the node's bytes, what is worth sending and when only a repair will do.
+void vehStateChecks() {
+    vehstate::State a, b;
+    a.parts[vehstate::kWindows] = 0xC0;
+    a.flags = vehstate::kBurnout;
+    a.preset = 0x01020304u;
+    std::vector<uint8_t> d = vehstate::data(a);
+    check(d.size() == vehstate::kSize && d[7] == 4 && d[10] == 1 && vehstate::read(d, b) && a == b, "veh state: 11 bytes both ways");
+    check(!vehstate::read(std::vector<uint8_t>(10), b), "veh state: short data refused");
+    vehstate::State whole, hurt;
+    check(vehstate::intact(whole) && !vehstate::intact(a), "veh state: intact");
+    hurt.parts[vehstate::kBody] = 243;
+    check(!vehstate::differs(whole, hurt), "veh state: health under 8 off is not sent");
+    hurt.parts[vehstate::kBody] = 242;
+    check(vehstate::differs(whole, hurt), "veh state: health 8 off is");
+    check(vehstate::needsRepair(hurt.parts, whole.parts) && !vehstate::needsRepair(whole.parts, hurt.parts),
+          "veh state: only a repair gives health back");
+    check(vehstate::needsRepair(a.parts, whole.parts) && !vehstate::needsRepair(a.parts, a.parts),
+          "veh state: a window back is a repair, one missing on both sides is not");
+    check(vehstate::health(1.f) == 250 && vehstate::health(0.f) == 0 && vehstate::health(0.5f) == 125 && vehstate::health(1000.f) == 250,
+          "veh state: health 0..1 to 0..250");
+}
+
 // latent.h alone (the same cases as proto/src/latent.rs): whole, at the rate, and bad pieces dropped.
 void latentChecks() {
     latent::Outbox out;
@@ -296,6 +319,7 @@ int main(int argc, char** argv) {
     if (!open(a, host.c_str(), port.c_str()) || !open(b, host.c_str(), port.c_str()) || !open(joiner, host.c_str(), port.c_str())) return 2;
     printf("wire_test against %s, %.0f %% loss each way\n", addr.c_str(), g_loss * 100);
     latentChecks();
+    vehStateChecks();
 
     const uint64_t model = 0xFBF1DAE41545B75Dull;
     uint64_t start = nowMs(), lastMove = 0;

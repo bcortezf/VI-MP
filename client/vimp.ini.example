@@ -121,8 +121,12 @@ pending_guard=1
 
 ; A vehicle's look and state between games, from whoever drives it. veh_state=0: all of it off.
 ; veh_look=1: its variant, paint and fitted parts (the game's preset); a copy that differs applies it. [veh look:]
+; veh_parts=1: doors open or broken off, burst tyres, broken windows, body and engine health. veh_burnout=1:
+; spinning the wheels on the spot. [veh state:]
 veh_state=1
 veh_look=1
+veh_parts=1
+veh_burnout=1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder

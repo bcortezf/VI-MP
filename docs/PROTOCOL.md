@@ -88,6 +88,10 @@ the server keeps the newest one for whoever starts to see the vehicle, as any no
 a vehicle's variant, paint and fitted parts; a car handed over keeps the one it came with. Its versions count per
 vehicle: the next one sent is the last one seen plus 1, so a new owner's is newer than the old one's. Longer data
 is read as far as it is known. A 0.2.x client ignores the node and a 0.2.x server passes it on.
+The owner reads the car it is in, and its own cars within 30 m, four times a second, and sends when something
+changes (health only by 8 or more), and again every 15 s while the car is not whole. A copy applies only what
+differs from what it last applied; a broken part that is whole again is the game's own repair; its doors are left
+alone while someone gets in or out and for 3 s after.
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone

@@ -1,12 +1,16 @@
-// A vehicle's look the same in every game: its preset (variant, paint and fitted parts) goes from whoever drives it
-// to the others in NODE_VEHSTATE (vehstate.h), and their copies apply it.
-// vimp.ini: veh_state=0 turns the whole node off, veh_look=0 the preset. Included by vimp.cpp inside its namespace,
-// after pendingguard.h; log lines start "veh state:" and "veh look:".
+// A vehicle's look and state the same in every game: its preset (variant, paint and fitted parts), its doors, tyres,
+// windows and health, and whether it burns out go from whoever drives it to the others in NODE_VEHSTATE
+// (vehstate.h), and their copies apply what differs.
+// vimp.ini: veh_state=0 turns the whole node off; veh_look the preset, veh_parts the doors, tyres, windows and
+// health, veh_burnout the burnout. Included by vimp.cpp inside its namespace, after pendingguard.h; log lines start
+// "veh state:" and "veh look:".
 //
 // Ported from ReVIved-MP (https://github.com/ReVIvedMP/ReVIved-MP, commit 60ea182), client/src/game/dedicated.rs
-// (veh_look_comp, veh_preset, veh_preset_tick), GPL-3.0-or-later, Copyright (c) the ReVIvedMP contributors.
-// Changed: written in C++ for VI:MP's client; the preset goes in a state node of the vehicle entity; a car handed
-// over keeps the preset its maker said.
+// (veh_look_comp, veh_preset, veh_preset_tick, VehNatives and veh_status_tick), GPL-3.0-or-later, Copyright (c) the
+// ReVIvedMP contributors.
+// Changed: written in C++ for VI:MP's client; preset and state go in one state node of the vehicle entity; a car
+// handed over keeps the preset its maker said; a repair is told by a broken part becoming whole (not only by the
+// whole car reading as new); doors are left alone on a copy while someone gets in or out; burnout is added.
 #pragma once
 
 namespace vsync {
@@ -28,6 +32,8 @@ struct Known {
     vehstate::State st;
     uint16_t version = 0;  // of the node: the next one we send is newer
     bool any = false;
+    uint64_t sentAt = 0, saidAt = 0;
+    Vehicle read;          // ours: the handle whose first reading was logged
 };
 std::map<uint16_t, Known> g_known;
 // A copy of someone else's vehicle, and what we did to it.
@@ -38,8 +44,18 @@ struct Copy {
     int tries = 0;
     uint64_t triedAt = 0;
     bool said = false;  // applied or refused, once
+    // What we last put on it (read from it first).
+    vehstate::State have;
+    bool haveRead = false, burnout = false;
+    uint64_t partsAfter = 0;  // not before: it was just made or dressed
+    // Someone getting in or out: its doors are left alone until then.
+    uint64_t busyUntil = 0, saidAt = 0;
+    Entity seats[4] = {};
+    bool seatsRead = false, weIn = false;
 };
 std::map<uint16_t, Copy> g_copies;
+std::map<uint16_t, uint16_t> g_playerCar;  // remote player -> the vehicle its VEHICLE node last named (0: none)
+std::map<uint16_t, uint16_t> g_playerLeft;  // and the one it last got out of
 uint64_t g_lastStep = 0;
 
 bool on() {
@@ -52,7 +68,7 @@ bool on() {
         return false;
     }
     g_on = 1;
-    logf("veh state: on (node %u)", vehstate::NODE_VEHSTATE);
+    logf("veh state: on (node %u; parts %d, burnout %d)", vehstate::NODE_VEHSTATE, (int)g_cfg.vehParts, (int)g_cfg.vehBurnout);
     g_look = 0;
     g_base = reinterpret_cast<uintptr_t>(getGameBase());
     if (!g_cfg.vehLook) logf("veh look: off: veh_look=0");
@@ -93,6 +109,111 @@ bool applyPreset(Vehicle v, uint32_t preset) {
     }
 }
 
+// ---- the parts ---------------------------------------------------------------------------------
+// The title's own queries and setters (bit = door, wheel or window index). Guarded: one that fails turns them off.
+bool g_partsBroken = false, g_burnoutBroken = false;
+
+bool askParts(Vehicle v, uint8_t (&b)[vehstate::kParts]) {
+    __try {
+        for (int k = 0; k < vehstate::kBody; ++k) b[k] = 0;
+        for (int i = 0; i < 6; ++i) {
+            uint8_t bit = static_cast<uint8_t>(1 << i);
+            if (vh::invoke<BOOL>(0xC3856EF8851E6EEBull, v, i)) b[vehstate::kDoorsOpen] |= bit;    // IS_VEHICLE_DOOR_FULLY_OPEN
+            if (vh::invoke<BOOL>(0xFD52CBFD168644A9ull, v, i)) b[vehstate::kDoorsBroken] |= bit;  // IS_VEHICLE_DOOR_BROKEN
+            if (vh::invoke<BOOL>(0x0522993D57192214ull, v, i, FALSE)) b[vehstate::kTyres] |= bit;  // IS_VEHICLE_TYRE_BURST
+            if (!vh::invoke<BOOL>(0xC1FA4ED3F186EF59ull, v, i)) b[vehstate::kWindows] |= bit;      // IS_VEHICLE_WINDOW_INTACT
+        }
+        b[vehstate::kBody] = vehstate::health(vh::invoke<float>(0x81CC3E91BDEEC47Aull, v));    // GET_VEHICLE_BODY_HEALTH
+        b[vehstate::kEngine] = vehstate::health(vh::invoke<float>(0xBC4DDF7E6F240053ull, v));  // GET_VEHICLE_ENGINE_HEALTH
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool readParts(Vehicle v, uint8_t (&b)[vehstate::kParts]) {
+    if (!g_cfg.vehParts || g_partsBroken) return false;
+    if (askParts(v, b)) return true;
+    g_partsBroken = true;
+    logf("veh state: parts off: a vehicle query failed (guarded)");
+    return false;
+}
+
+// What differs between `have` and `want` is put on `v`. Returns the calls made, -1 when one failed.
+int putParts(Vehicle v, const uint8_t (&have0)[vehstate::kParts], const uint8_t (&want)[vehstate::kParts]) {
+    __try {
+        uint8_t have[vehstate::kParts];
+        std::memcpy(have, have0, sizeof have);
+        int calls = 0;
+        if (vehstate::needsRepair(have, want)) {
+            vh::invoke<void>(0x562E51A9867EED7Dull, v);  // SET_VEHICLE_FIXED
+            ++calls;
+            std::memcpy(have, vehstate::State{}.parts, sizeof have);
+        }
+        if (std::abs(want[vehstate::kBody] - have[vehstate::kBody]) >= 8) {
+            vh::invoke<void>(0x0D73985FAA33551Bull, v, want[vehstate::kBody] / 250.f);  // SET_VEHICLE_BODY_HEALTH
+            ++calls;
+        }
+        if (std::abs(want[vehstate::kEngine] - have[vehstate::kEngine]) >= 8) {
+            vh::invoke<void>(0x74B9AB107423A466ull, v, want[vehstate::kEngine] / 250.f);  // SET_VEHICLE_ENGINE_HEALTH
+            ++calls;
+        }
+        for (int i = 0; i < 6; ++i) {
+            uint8_t bit = static_cast<uint8_t>(1 << i);
+            bool broken = (want[vehstate::kDoorsBroken] & bit) != 0;
+            if (broken && !(have[vehstate::kDoorsBroken] & bit)) {
+                vh::invoke<void>(0x5E39287F699930DFull, v, i, TRUE);  // SET_VEHICLE_DOOR_BROKEN
+                ++calls;
+            } else if (!broken && ((want[vehstate::kDoorsOpen] ^ have[vehstate::kDoorsOpen]) & bit)) {
+                if (want[vehstate::kDoorsOpen] & bit) vh::invoke<void>(0x5B98DBEDAAF31C6Dull, v, i, FALSE, FALSE);  // SET_VEHICLE_DOOR_OPEN
+                else vh::invoke<void>(0xE02F15F695C3DB46ull, v, i, FALSE);  // SET_VEHICLE_DOOR_SHUT
+                ++calls;
+            }
+            if ((want[vehstate::kTyres] & bit) && !(have[vehstate::kTyres] & bit)) {
+                vh::invoke<void>(0x7EBEF0D1E7E88C8Dull, v, i, FALSE, 1000.f);  // SET_VEHICLE_TYRE_BURST
+                ++calls;
+            }
+            if ((want[vehstate::kWindows] & bit) && !(have[vehstate::kWindows] & bit)) {
+                vh::invoke<void>(0xEA0D220E8BA0EA5Dull, v, i);  // REMOVE_VEHICLE_WINDOW
+                ++calls;
+            }
+        }
+        return calls;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+bool askBurnout(Vehicle v, bool& on) {
+    __try {
+        on = vh::invoke<BOOL>(0x03F9F3B7C0AFD657ull, v) != 0;  // IS_VEHICLE_IN_BURNOUT
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool putBurnout(Vehicle v, bool on) {
+    __try {
+        vh::invoke<void>(0x59D3075D3CDA5945ull, v, on ? TRUE : FALSE);  // SET_VEHICLE_BURNOUT
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void burnoutFailed() {
+    g_burnoutBroken = true;
+    logf("veh state: burnout off: IS_VEHICLE_IN_BURNOUT or SET_VEHICLE_BURNOUT failed (guarded)");
+}
+
+std::string partsText(const vehstate::State& s) {
+    char b[160];
+    std::snprintf(b, sizeof b, "doors open 0x%02X broken 0x%02X, tyres 0x%02X, windows gone 0x%02X, body %u engine %u%s",
+                  s.parts[0], s.parts[1], s.parts[2], s.parts[3], s.parts[4], s.parts[5], (s.flags & vehstate::kBurnout) ? ", burnout" : "");
+    return b;
+}
+
 // ---- the node ------------------------------------------------------------------------------------
 // A vehicle entity under this id is announced: what we knew of the id was another's (its nodes follow).
 void forget(uint16_t net) {
@@ -104,6 +225,8 @@ void forget(uint16_t net) {
 void reset() {
     g_known.clear();
     g_copies.clear();
+    g_playerCar.clear();
+    g_playerLeft.clear();
 }
 
 void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d) {
@@ -119,6 +242,7 @@ void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d) {
 void send(uint16_t net, Known& k, const vehstate::State& st) {
     k.st = st;
     k.any = true;
+    k.sentAt = nowMs();
     Item it;
     it.kind = ITEM_NODE;
     it.net = net;
@@ -129,9 +253,9 @@ void send(uint16_t net, Known& k, const vehstate::State& st) {
     g_relSend.push(it);
 }
 
-// The vehicles whose pose we report: the one we are in, and those of ours within 30 m (the one just left).
+// The vehicles whose pose we report: the one we are in, and those of ours within 30 m (the one just left). Sent
+// when it changes, and every 15 s while it is not intact.
 void ours(Ped me, uint64_t now) {
-    (void)now;
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     for (auto& [local, mv] : g_myVehicles) {
         if (!mv.net || !ENTITY::DOES_ENTITY_EXIST(mv.veh)) continue;
@@ -139,13 +263,30 @@ void ours(Ped me, uint64_t now) {
         float dx = c.x - at.x, dy = c.y - at.y, dz = c.z - at.z;
         if (dx * dx + dy * dy + dz * dz > 30.f * 30.f && !PED::IS_PED_IN_VEHICLE(me, mv.veh, FALSE, FALSE, FALSE)) continue;
         Known& k = g_known[mv.net];
-        vehstate::State st = k.st;
+        vehstate::State st = k.st;  // what a part that is off or unreadable keeps
         uint32_t preset = 0;
         // A car handed to us keeps the preset it came with: our copy of it may not have taken it.
         if (readPreset(mv.veh, preset) && preset && !(mv.handed && st.preset)) st.preset = preset;
-        if (st == k.st) continue;
+        uint8_t parts[vehstate::kParts];
+        if (readParts(mv.veh, parts)) std::memcpy(st.parts, parts, sizeof st.parts);
+        bool burning = false;
+        if (g_cfg.vehBurnout && !g_burnoutBroken) {
+            if (!askBurnout(mv.veh, burning)) burnoutFailed();
+        }
+        st.flags = burning ? vehstate::kBurnout : 0;
+        if (!(k.read == mv.veh)) {
+            k.read = mv.veh;
+            logf("veh state: ours (vehicle %u) first reading: %s, preset 0x%08X", mv.net, partsText(st).c_str(), st.preset);
+        }
+        bool changed = vehstate::differs(st, k.st);  // k.st starts intact, with no preset
+        bool again = !vehstate::intact(k.st) && k.sentAt && now - k.sentAt >= 15000;
+        if (!changed && !again) continue;
         if (st.preset != k.st.preset) logf("veh look: ours (vehicle %u) preset 0x%08X sent", mv.net, st.preset);
-        send(mv.net, k, st);
+        if (changed && now - k.saidAt >= 1000) {
+            k.saidAt = now;
+            logf("veh state: ours (vehicle %u) sent: %s", mv.net, partsText(st).c_str());
+        }
+        send(mv.net, k, changed ? st : k.st);
     }
 }
 
@@ -172,6 +313,9 @@ void dress(uint16_t net, Copy& c, uint32_t want, uint64_t now) {
     }
     ++c.tries;
     c.triedAt = now;
+    // A preset may put parts back: they are read and put on again after it.
+    c.haveRead = false;
+    c.partsAfter = now + 500;
     logf("veh look: vehicle %u has preset 0x%08X: applying 0x%08X (try %d)", net, have, want, c.tries);
     if (!applyPreset(c.v, want)) {
         g_look = 0;
@@ -179,7 +323,86 @@ void dress(uint16_t net, Copy& c, uint32_t want, uint64_t now) {
     }
 }
 
-void copies(uint64_t now) {
+// Who gets in or out, for each copy: its doors are the animation's until 3 s after.
+void watchBoarding(Ped me, uint64_t now) {
+    auto busy = [now](uint16_t net) {
+        auto f = g_copies.find(net);
+        if (f != g_copies.end()) f->second.busyUntil = now + 3000;
+    };
+    for (auto& [pid, pr] : g_remotes) {
+        if (pr.kind != ENTITY_PLAYER) continue;
+        uint16_t& last = g_playerCar[pid];
+        if (last != pr.vehNet) {
+            if (last) g_playerLeft[pid] = last;
+            busy(last);
+            busy(pr.vehNet);
+            last = pr.vehNet;
+        }
+        if (pr.board.phase == anim::P_BOARDING) busy(pr.board.veh);
+        if (pr.board.phase == anim::P_LEAVING) busy(g_playerLeft[pid]);
+        if (pr.haveMotion && now - pr.motionAt < 3000 && (pr.motion.bits & anim::MB_ENTERING)) busy(pr.motion.enterNet);
+    }
+    Vehicle ourTry;
+    int seat = -3;
+    if (!guardedEntering(me, ourTry, seat)) ourTry = Vehicle{};
+    for (auto& [net, c] : g_copies) {
+        if (!ENTITY::DOES_ENTITY_EXIST(c.v)) continue;
+        bool weIn = PED::IS_PED_IN_VEHICLE(me, c.v, FALSE, FALSE, FALSE) != FALSE;
+        bool moved = c.seatsRead && weIn != c.weIn;
+        c.weIn = weIn;
+        for (int s = -1; s < 3; ++s) {
+            Entity sits = pedInSeat(c.v, s);
+            if (c.seatsRead && !(sits == c.seats[s + 1])) moved = true;
+            c.seats[s + 1] = sits;
+        }
+        c.seatsRead = true;
+        if (moved || (ourTry.valid() && ourTry == c.v)) c.busyUntil = now + 3000;
+    }
+}
+
+// The parts and the burnout on a copy: only what differs from what we last put on it.
+void repairAndBreak(uint16_t net, Copy& c, const vehstate::State& want, uint64_t now) {
+    if (now - c.since < 1500 || now < c.partsAfter) return;
+    if (g_cfg.vehParts && !g_partsBroken) {
+        if (!c.haveRead) {
+            if (!readParts(c.v, c.have.parts)) return;
+            c.haveRead = true;
+        }
+        uint8_t to[vehstate::kParts];
+        std::memcpy(to, want.parts, sizeof to);
+        bool busy = now < c.busyUntil;
+        if (busy) {  // a repair shuts the doors too: it waits as they do
+            to[vehstate::kDoorsOpen] = c.have.parts[vehstate::kDoorsOpen];
+            if (vehstate::needsRepair(c.have.parts, to)) std::memcpy(to, c.have.parts, sizeof to);
+        }
+        if (std::memcmp(to, c.have.parts, sizeof to) != 0) {
+            int calls = putParts(c.v, c.have.parts, to);
+            if (calls < 0) {
+                g_partsBroken = true;
+                logf("veh state: parts off: a vehicle setter failed (guarded)");
+                return;
+            }
+            std::memcpy(c.have.parts, to, sizeof to);
+            if (calls && now - c.saidAt >= 1000) {
+                c.saidAt = now;
+                logf("veh state: vehicle %u applied (%d calls): %s%s", net, calls, partsText(want).c_str(),
+                     busy ? " (doors left: someone gets in or out)" : "");
+            }
+        }
+    }
+    if (g_cfg.vehBurnout && !g_burnoutBroken) {
+        // A car no one drives (the server keeps it) burns nothing out, whatever its last driver said.
+        auto info = g_vehInfo.find(net);
+        bool on = (want.flags & vehstate::kBurnout) && !(info != g_vehInfo.end() && info->second.owner == 0);
+        if (on != c.burnout) {
+            if (!putBurnout(c.v, on)) return burnoutFailed();
+            c.burnout = on;
+            logf("veh state: vehicle %u burnout %s", net, on ? "on" : "off");
+        }
+    }
+}
+
+void copies(Ped me, uint64_t now) {
     for (auto& [net, rm] : g_remotes) {
         if (rm.kind != ENTITY_VEHICLE || !rm.spawned || net >= 0xFF00 || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
         Copy& c = g_copies[net];
@@ -188,9 +411,24 @@ void copies(uint64_t now) {
             c.v = rm.ped;
             c.since = now;
         }
+    }
+    // A copy that became ours (handed over) stops burning out with us at its wheel.
+    for (auto& [net, c] : g_copies) {
+        if (!c.burnout) continue;
+        auto f = g_remotes.find(net);
+        if (f != g_remotes.end() && f->second.spawned && f->second.ped == c.v) continue;
+        if (ENTITY::DOES_ENTITY_EXIST(c.v)) putBurnout(c.v, false);
+        c.burnout = false;
+        logf("veh state: vehicle %u burnout off (no longer a copy)", net);
+    }
+    watchBoarding(me, now);
+    for (auto& [net, c] : g_copies) {
+        auto f = g_remotes.find(net);
+        if (f == g_remotes.end() || !f->second.spawned || !(f->second.ped == c.v) || !ENTITY::DOES_ENTITY_EXIST(c.v)) continue;
         auto k = g_known.find(net);
         if (k == g_known.end() || !k->second.any) continue;
         if (g_look == 1) dress(net, c, k->second.st.preset, now);
+        repairAndBreak(net, c, k->second.st, now);
     }
 }
 
@@ -199,7 +437,7 @@ void step(Ped me, uint64_t now) {
     if (g_myId < 0 || !me.valid() || now - g_lastStep < 250 || !on()) return;
     g_lastStep = now;
     ours(me, now);
-    copies(now);
+    copies(me, now);
 }
 
 }  // namespace vsync
