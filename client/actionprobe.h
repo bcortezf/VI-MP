@@ -62,9 +62,10 @@ bool guardedRead2(uint64_t hash, Entity p, int arg, int& out) {
 }
 bool guardedWeapon(Entity p, uint32_t& out) {
     __try {
-        uint64_t h = 0;
-        vh::invoke<int>(0x465FE2ABC5781BB4ull, p, reinterpret_cast<Any>(&h), TRUE);  // GET_CURRENT_PED_WEAPON
-        out = static_cast<uint32_t>(h);
+        // This build's GET_CURRENT_PED_WEAPON takes (ped, out, int, BOOL), as currentWeapon() in vimp.cpp calls it.
+        alignas(16) uint64_t h[4] = {0, 0, 0, 0};
+        vh::invoke<int>(0x465FE2ABC5781BB4ull, p, reinterpret_cast<Any>(h), 0, TRUE);
+        out = static_cast<uint32_t>(h[0]);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
