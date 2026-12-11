@@ -489,6 +489,52 @@ fn weapon_shots_and_health() {
     }
 }
 
+/// Animation sync, with 30 % loss: a player's MOTION node (getting into a car), its car's CONTROLS node and its
+/// MELEE events reach the others as they were sent (the server passes node and event kinds it does not know as
+/// they are, so a 0.2.x server does the same); a player who comes later gets the newest MOTION and CONTROLS.
+#[test]
+fn motion_controls_and_melee_reach_the_others() {
+    use vimp_proto::{controls, melee, motion, read_controls, read_melee, read_motion, EVENT_MELEE, MB_ENTERING, MOTION_RUN,
+        MOTION_VEHICLE, NODE_CONTROLS, NODE_MOTION};
+    for seed in 1..=3 {
+        let mut w = World::new(Conditions::bad(0.30), seed);
+        let (a, b) = (w.add("Ana"), w.add("Beto"));
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.run(1000, |w| w.walk(a, at(0.0)));
+        w.cl[a].set_node(ida, NODE_MOTION, motion(MOTION_RUN, MB_ENTERING, 42, -1));
+        let l = w.local(a);
+        w.cl[a].event(ida, EVENT_MELEE, melee(1, idb, 7, [1.0, 2.0, 3.0]), l);
+        w.run(2000, |w| w.walk(a, at(0.0)));
+        let l = w.local(a);
+        w.cl[a].event(ida, EVENT_MELEE, melee(0, idb, 7, [1.0, 2.0, 3.0]), l);
+        w.cl[a].set_node(ida, NODE_MOTION, motion(MOTION_VEHICLE, 0, 0, 0));
+        w.run(3000, |w| w.walk(a, at(0.0)));
+        let r = &w.cl[b].remotes[&ida];
+        assert_eq!(read_motion(&r.nodes[&NODE_MOTION].1), Some((MOTION_VEHICLE, 0, 0, 0)), "seed {seed}: the newest motion");
+        let fights: Vec<u8> =
+            w.cl[b].events.iter().filter(|e| e.0 == ida && e.2 == EVENT_MELEE).filter_map(|e| read_melee(&e.3)).map(|m| m.0).collect();
+        assert_eq!(fights, vec![1, 0], "seed {seed}: both melee events, once, in order");
+        // A car of A's with its controls.
+        w.cl[a].claim(1, ENTITY_VEHICLE);
+        w.run(3000, |w| w.walk(a, at(0.0)));
+        let car = w.cl[a].mine[&1];
+        w.cl[a].set_node(car, NODE_CONTROLS, controls(-0.5, 1.0, 0.0, 0.0));
+        w.run(3000, |w| {
+            if w.now % 50 == 0 {
+                let l = w.local(a);
+                w.cl[a].send_move(car, at(5.0), l);
+            }
+            w.walk(a, at(0.0));
+        });
+        let got = read_controls(&w.cl[b].remotes[&car].nodes[&NODE_CONTROLS].1).unwrap();
+        assert!((got[0] + 0.5).abs() < 0.01 && got[1] == 1.0, "seed {seed}: {got:?}");
+        let c = w.add("Ceci");
+        w.run(4000, |w| w.walk(a, at(0.0)));
+        assert_eq!(read_motion(&w.cl[c].remotes[&ida].nodes[&NODE_MOTION].1), Some((MOTION_VEHICLE, 0, 0, 0)));
+        assert!(w.cl[c].remotes[&car].nodes.contains_key(&NODE_CONTROLS));
+    }
+}
+
 /// Resources: a client that runs scripts gets every client file and then the start, in order, over
 /// a lossy network; events go both ways; a client that does not run scripts is never sent a blob.
 #[test]

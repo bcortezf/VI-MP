@@ -54,7 +54,7 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 | 1 | ENTITY | u16 net, u16 owner, u8 kind, u16 local | server: this entity is in your range (kind 1 player, 2 vehicle, 3 ped). `local` echoes the owner's CLAIM, only to the owner |
 | 2 | GONE | u16 net | server: it left, or is out of your range. Client: I drop this entity of mine |
 | 3 | NODE | u16 net, u8 node, u16 version, data | a state node of the entity (below). The server keeps the newest version of each and gives them all to whoever starts to see the entity |
-| 4 | EVENT | u16 net, u32 t, u8 event, data | something that happened at `t`: 1 jump, 2 enter vehicle, 3 leave vehicle, 4 shoot |
+| 4 | EVENT | u16 net, u32 t, u8 event, data | something that happened at `t`: 1 jump, 2 enter vehicle, 3 leave vehicle, 4 shoot, 5 melee |
 | 5 | CLAIM | u16 local, u8 kind | client: give me a network id for an entity of mine |
 | 6 | BLOB | u8 kind, u8 more, data | a piece of a blob (below); `more` 1: further pieces follow |
 
@@ -67,9 +67,19 @@ Nodes:
 | 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming) | the owner, when it changes |
 | 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
 | 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
+| 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
+| 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second; `car_controls`) |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
-SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit).
+SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit); MELEE u8 phase (1 fights or changes
+target, 0 stops), u16 the target's net id (0: no one), u64 weapon, f32 x, y, z (where the fighter is).
+
+MOTION (animation sync, client/anim.h) is one state, beside the pose flags (which stay as they were): 0 idle,
+1 walk, 2 run, 3 sprint, 4 jump, 5 fall, 6 swim, 7 climb, 8 ragdoll, 9 cover (this build has no native for it:
+never sent yet), 10 in a vehicle, 11 dead. Bits: 0 ducking, 1 getting into vehicle `net` (0: one without an id),
+seat `seat`. A copy walks into that vehicle with the animation when it is near (`enter_anim`).
+Nodes 6-7 and event 5 are new in 0.2.5: the server passes every node and event kind on as it is, and an older
+client ignores the kinds it does not know, so 0.2.x servers and clients keep working with them.
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone
