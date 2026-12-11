@@ -2186,6 +2186,7 @@ dependencies = [
 name = "vimp-bot"
 version = "0.2.5"
 dependencies = [
+ "embed-resource",
  "vimp-proto",
 ]
 
@@ -2197,6 +2198,7 @@ version = "0.2.5"
 name = "vimp-server"
 version = "0.2.5"
 dependencies = [
+ "embed-resource",
  "mlua",
  "vimp-proto",
 ]

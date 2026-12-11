@@ -82,13 +82,21 @@ server here; the spawn point is where freeroam players start.
 
 A release of VI:MP updates itself from this repo's [GitHub releases](https://github.com/bcortezf/VI-MP/releases).
 When the window opens it asks for the latest release; if it is newer, it downloads its `*-windows-x64.zip`
-(checking GitHub's SHA-256), puts the new files beside `vimp.exe` and restarts. Your `config.ini`, the
+(checking its SHA-256 against GitHub's digest and the release's `SHA256SUMS.txt`), puts the new files beside `vimp.exe` and restarts. Your `config.ini`, the
 client's `vimp.ini` and the files already in the `server` folder (`server.cfg`, resources) are never
 replaced. Settings > Updates (or `vimp config auto_update auto|notify|off`) picks whether it installs on
 its own, only tells you, or never checks, and the channel: Stable (releases from `main`) or Beta (pre-releases
 from `develop`, for testers; see [docs/UPDATES.md](docs/UPDATES.md)). "Check for updates" in the footer asks at any time. From a terminal:
 `vimp update --check` says if there is a new one, `vimp update` installs it. A `vimp.exe` built from the
-repo (`target\release`) does not update itself. It uses Windows' own `curl.exe`, `tar.exe` and `certutil.exe`.
+repo (`target\release`) does not update itself. It downloads with Windows' own `curl.exe` (HTTPS, only from this
+repo's releases) and unzips with `tar.exe`; it checks the SHA-256 itself and installs nothing that does not match.
+
+## Security and trust
+
+What VI:MP does on your PC (files, network, processes, how it loads into the game, updates), what it never does
+(no administrator rights, drivers, registry changes or telemetry), why SmartScreen or an antivirus may warn, how to
+check a download (`SHA256SUMS.txt`, `gh attestation verify`) and how to report a vulnerability:
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ## Test on one PC
 

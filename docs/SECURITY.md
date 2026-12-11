@@ -1,0 +1,186 @@
+# Security and trust
+
+VI:MP is a game mod: a launcher (`vimp.exe`) puts a plugin into a game, and the game then talks to a server over
+the network. Antivirus programs and Windows SmartScreen are suspicious of exactly that kind of program, so this page
+says what VI:MP does on your PC, what it never does, why a warning may still appear, and how to check that the
+files you downloaded are the ones built from this repository.
+
+Everything below is checked against the source; file references are to this repository.
+
+## What VI:MP does on your PC
+
+### Programs that run
+
+| Program | Started by | Window | Why |
+|---|---|---|---|
+| `vimp.exe` (the window) | you | yes (WebView2) | server list, settings, hosting, updates (`cli/src/window.rs`) |
+| `vimp.exe play` | the window, or you in a terminal | no (from the window) | puts the client into the game layer's `mods` folder and starts the layer (`cli/src/main.rs`) |
+| `vimp.exe mods-guard` | `vimp play` | no | waits until the game closes, then takes the client back out of `mods` and puts back any file it replaced; then exits. `vimp play` prints its pid and log path; it writes `mods-guard.log` beside `config.ini` (`cli/src/modguard.rs`) |
+| the game layer (`larp.exe`, `vodka.exe`, `victory.exe`...) | `vimp play` | its own | the program that runs the game; VI:MP starts it the way its own launcher would (`cli/src/runtime.rs`) |
+| `vimp.exe nui` | `vimp.asi`, inside the game | a transparent page over the game | shows a server resource's HTML page (WebView2), talking to the game over a local-only socket (`cli/src/nui.rs`, `client/nui.cpp`) |
+| `vimp-server.exe` | the window's Host server screen, `vimp host`, or you | no (from the window) | the server you host; it stops when the window closes; output in `server.log` (`cli/src/window.rs`) |
+| `curl.exe`, `tar.exe` (Windows' own, from System32) | the updater | no | download a release over HTTPS and unzip it; they run for seconds (`cli/src/update.rs`) |
+
+Every program VI:MP starts is one of these, started with ordinary user rights.
+
+### Files it writes
+
+- **`%APPDATA%\ViMP\`** (or beside `vimp.exe` if a `config.ini` is there, a portable copy): `config.ini` (your
+  settings), `mods-installed.txt` (what `vimp play` put into a game, so it can be taken out), `mods-guard.log`, and
+  `server\` (the Host server screen's `server.cfg`, its `resources\` and `server.log`).
+- **`%LOCALAPPDATA%\ViMP\`**: `webview\` and `nui\` (WebView2's own data for the window and the resource pages), and
+  for VIctory-family layers a `<family>\...\data` folder, made once from the layer's, because VIctory refuses data
+  inside its own folder.
+- **The game layer's folder**, only while a game started by VI:MP runs: `ViceHook.dll` and `vimp.asi` in its
+  `mods` folder (a file already there under the same name is kept as `<name>.vimp-saved` and put back afterwards),
+  `vimp.ini` there once (your in-game settings; never replaced), and for a layer with no mods loader of its own,
+  ViceHook's loader as `xinput1_4.dll` beside the layer's program. A foreign `xinput1_4.dll` is never overwritten:
+  VI:MP refuses to start instead. `vimp-play-<name>.log` (the layer's output) goes in the layer's folder;
+  `vimp.log` (the client's) in `mods`.
+- **`%TEMP%\vimp-update\`**: an update's download, deleted after installing or when the check fails.
+- **The folder `vimp.exe` is in**: an update replaces the release files there (the running ones are renamed to
+  `<name>.old` and deleted at the next start). `config.ini`, `vimp.ini` and files already in `server\` are never
+  replaced.
+
+### Network
+
+- **Server list** (the window, `vimp servers`): small UDP "info" requests from a random local port to your saved
+  servers, to ports 7700-7999 and 17900-17999 on `127.0.0.1`, and one broadcast on your local network to port 7788.
+- **Playing**: the game (`vimp.asi`) talks UDP to the one server you connect to, voice chat included.
+- **Hosting**: `vimp-server` listens on UDP and TCP (the TCP side answers FiveM-style `info.json`/`players.json`)
+  on `127.0.0.1:7788` by default, which only this PC can reach. It listens on `0.0.0.0` (every network) only when you
+  choose "Who can join: Network and internet" on the Host server screen, pass `vimp host --lan`, or give an address with
+  `--bind` / `endpoint_add_udp` in `server.cfg`. Windows Defender Firewall may then ask whether to allow it.
+- **Resource pages**: `vimp.asi` listens on a random port on `127.0.0.1` only, for its own `vimp nui` window
+  (`client/nui.cpp`). The launcher window serves its page from inside `vimp.exe` (`http://vimp.localhost`), not from
+  a port.
+- **Updates**: `https://api.github.com/repos/bcortezf/VI-MP/releases...` to ask for the latest release, then the
+  release's files from `https://github.com/bcortezf/VI-MP/releases/download/...` (GitHub redirects to its own
+  download host). The request says `VI-MP-updater/<version>` as its user agent.
+
+#### Public server list (masterlist)
+
+This part applies only to versions that include the public server list (the Servers > Public tab and `sv_master`
+in `server.cfg`); versions without it never contact the masterlist.
+
+- **The launcher window** downloads the list with an HTTPS `GET https://masterlist.vimp.app/servers`, through
+  Windows' own `curl.exe`, with `VI-MP-launcher/<version>` as its user agent and nothing else in the request
+  (`cli/src/masterlist.rs`). It does so whenever the window is open, whichever tab is shown: once when it opens,
+  then again when the last try is a minute old, and on Refresh (at most every 5 seconds) (`fetch_public` in
+  `cli/src/window.rs`). Like any web server, the masterlist sees the IP address the request comes from.
+- It then asks every listed server (up to 500, IPv4 only) itself for its ping and player count, with the same small
+  UDP "info" requests as for your saved servers, every few seconds while the window is open (the same loop that
+  refreshes the whole list). Those servers, run by other people, see your IP address too.
+- `masterlist` in `config.ini` changes the address: another `https://` list, or a `file://` one, which keeps the
+  window off the Internet for this.
+- **A server you host** contacts the masterlist only with `sv_master 1` in `server.cfg`, which is off by default
+  (`server/src/master.rs`). It then posts, at start and about once a minute (sooner, but no more than every
+  15 seconds, if the masterlist asks for it), `https://masterlist.vimp.app/heartbeat` with exactly six fields:
+  `name`, `port`, `players`, `max_players`, `version` and `locked` (whether it asks for a password), with
+  `VI-MP-server/<version>` as its user agent. No user name, path or e-mail. The masterlist sees the server's public
+  IP address and lists it, with those fields, for anyone to see. `sv_masterUrl` in `server.cfg` sends it to another
+  `http(s)://` address instead.
+
+Nothing else is contacted: no analytics, no telemetry, no crash reporting, no accounts.
+
+### Mod loading into the game
+
+VI:MP does not inject code into a running process. It drops files where the game layer looks for plugins:
+`vimp.asi` and `ViceHook.dll` in the layer's `mods` folder, which larp and VODKA load themselves, and for layers
+without a loader, ViceHook's `xinput1_4.dll` beside the layer's program, which Windows loads in place of its own
+(a "proxy DLL"; ViceHook's loader then loads ViceHook, which loads `vimp.asi`). There is no `CreateRemoteThread`,
+`WriteProcessMemory` or `VirtualAllocEx` anywhere in VI:MP. Inside the game, ViceHook (ACDevkit/vicehook, built from
+source at a pinned commit in the release workflow) hooks game functions, and `vimp.asi` patches one import of the
+game (`GetAsyncKeyState`, `client/phone.h`) so the game does not see the keys that would open its phone
+(`phone_key` in `vimp.ini`).
+
+Server resources can send Lua scripts and HTML pages to the players' games, as in FiveM. Client scripts run in a
+Lua sandbox: no `io`, no `package`, no binary chunks, and `os` reduced to the clock (`client/scripts.cpp`). Pages run
+in WebView2 (`cli/src/nui.rs`). Only join servers you trust, as with any game that runs server-provided scripts.
+Server-side resources are code the server's owner chose to run, with the server's rights.
+
+The microphone is opened only for voice chat (`voice=0` in `vimp.ini` turns it off) and by the Settings screen's
+level meter.
+
+### Updates
+
+`auto_update` in `config.ini` (Settings > Updates): `auto` (default: install when the window opens), `notify` (only
+tell you) or `off`. An update:
+
+1. asks GitHub for the latest release of your channel (Stable or Beta, `docs/UPDATES.md`);
+2. refuses any download address outside `https://github.com/bcortezf/VI-MP/releases/download/`, and makes `curl.exe`
+   use HTTPS for redirects too;
+3. downloads the zip and the release's `SHA256SUMS.txt`, works out the zip's SHA-256 itself and compares it with
+   GitHub's digest of the asset and with `SHA256SUMS.txt`. If the two published values disagree, if neither exists,
+   or if the file does not match, nothing is installed and the download is deleted;
+4. unzips it with `tar.exe` and copies the files beside `vimp.exe`; if one cannot be written, the ones already copied
+   are put back;
+5. in the window, starts the new `vimp.exe` and closes the old one (`vimp update` in a terminal only installs).
+
+It never runs anything from the download other than the new `vimp.exe` it just installed and checked.
+
+## What VI:MP never does
+
+- **No administrator rights.** Every program carries a manifest with `requestedExecutionLevel asInvoker`
+  (`packaging/winres.rs`), and nothing calls for elevation (`runas`). If Windows asks for administrator rights for
+  VI:MP, something else is going on: do not accept.
+- **No drivers, no services, no scheduled tasks, no start-up entries.**
+- **No registry writes, no changes to `PATH`, no firewall rules.**
+- **No writes to `Program Files` or Windows' folders** (unless your game layer itself is installed there).
+- **No telemetry**: the only Internet addresses it contacts by itself are GitHub, for updates (turn them off with
+  `auto_update off`), and, in versions with the public server list, `masterlist.vimp.app` and the servers it lists
+  (see [Public server list](#public-server-list-masterlist)).
+- **No packers.** The programs are plain Rust and C++ builds (no UPX or other compression or obfuscation), with a
+  version resource you can see in Properties > Details.
+
+## Why SmartScreen or an antivirus may still warn
+
+- **The programs are not code-signed yet.** SmartScreen shows "Windows protected your PC" / "unknown publisher" for
+  unsigned programs downloaded from the Internet until a file has built up reputation, and every release is a new
+  file. The release workflow has a place for signing (`.github/workflows/release.yml`) for when a certificate is
+  chosen.
+- **What a mod loader does looks like malware to heuristics**: a DLL named like a Windows one (`xinput1_4.dll`)
+  placed beside another program, plugins loaded into a game, windowless helper processes, and a program that
+  replaces its own `.exe` when it updates.
+- **It is new and has few users.** Reputation-based engines flag rare files.
+
+If your antivirus quarantines a file, check the download (below) before allowing it, and report the false positive
+to the antivirus vendor. Never turn your antivirus off for VI:MP.
+
+## How to check a download
+
+Releases are built by GitHub Actions from this repository (`.github/workflows/release.yml`), never on a personal PC.
+
+1. **SHA-256.** Each release has `SHA256SUMS.txt` (also pasted at the end of its notes): the zip's hash on the first
+   line, then every file inside it. In PowerShell:
+
+   ```
+   Get-FileHash .\VI-MP-v0.2.5-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\vimp.exe -Algorithm SHA256
+   ```
+
+   The hash must equal the one listed for that file name.
+2. **Build provenance.** Releases made after this page was added carry a GitHub artifact attestation, which proves
+   that the release workflow of `bcortezf/VI-MP` built that exact file from a given commit. With the GitHub CLI:
+
+   ```
+   gh attestation verify .\VI-MP-v0.2.5-windows-x64.zip --repo bcortezf/VI-MP
+   gh attestation verify .\vimp.exe --repo bcortezf/VI-MP
+   ```
+3. **Version resource.** Right-click `vimp.exe` > Properties > Details: product "VI:MP", the release's version,
+   "GPL-3.0-or-later".
+
+## Build it yourself
+
+Everything shipped is built from this repository plus ViceHook (at the commit pinned in
+`.github/workflows/release.yml`, with `third_party/vicehook-patches`) and libopus 1.5.2 (`tools/fetch-opus.ps1`
+checks its SHA-256). See the README's "Build and install": `tools\build.cmd <ViceHook folder>`, then
+`tools\package-release.ps1 -Version <version> -ViceHook <ViceHook folder>` makes the same zip and its
+`SHA256SUMS.txt`. A `vimp.exe` built from the repository (`target\release`) never updates itself.
+
+## Reporting a vulnerability
+
+Please report security problems privately, not in a public issue: use **Report a vulnerability** on the repository's
+Security tab (GitHub private vulnerability reporting). If that is not available, open an issue that only asks for a
+private contact, without details. Say what is affected (version, file), how to reproduce it, and what an attacker
+gains. Fixes go into the next beta and stable release; the release notes credit the reporter if they want.
