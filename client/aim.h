@@ -31,6 +31,8 @@ constexpr float kRetaskTurn = 0.05f;           // the aim order is given again w
 constexpr uint64_t kRetaskEveryMs = 3000;      // ... or after this long
 constexpr uint64_t kRetaskMinMs = 300;         // ... and never sooner than this
 constexpr uint64_t kAimFreshMs = 1000;         // an aim point older than this no longer counts (5 a second come)
+constexpr uint64_t kAimLingerMs = 600;         // the weapon stays up this long after its player stops aiming: the
+                                               // sender's "aiming" flickers (7 ups and downs in 2 s, 2026-12-11)
 constexpr uint64_t kShotAimMs = 800;           // a copy keeps its weapon up this long after a shot
 constexpr size_t kBlockSize = 0x70;            // the game reads 0x68 bytes
 
@@ -93,7 +95,7 @@ struct Input {
 // its last shot for a moment (a shot from the hip, or a bot that sends no aim point).
 inline bool wants(const Input& in, uint64_t now, float at[3]) {
     if (!in.armed) return false;
-    bool aimFresh = in.aiming && in.aimAtWhen && now - in.aimAtWhen < kAimFreshMs;
+    bool aimFresh = in.aimAtWhen && now - in.aimAtWhen < (in.aiming ? kAimFreshMs : kAimLingerMs);
     bool shotFresh = in.shotAtWhen && now - in.shotAtWhen < kShotAimMs;
     if (!aimFresh && !shotFresh) return false;
     // The newer of the two.

@@ -69,7 +69,8 @@ int main() {
         check(wants(in, 5000, at) && at[0] == 7, "wants: aiming with a fresh point");
         check(!wants(in, 6000, at), "wants: the point is 1.2 s old: weapon down");
         in.aiming = false;
-        check(!wants(in, 5000, at), "wants: no longer aiming: weapon down at once");
+        check(wants(in, 5000, at) && at[0] == 7, "wants: no longer aiming for 0.2 s: the weapon stays up (the flag flickers)");
+        check(!wants(in, 5500, at), "wants: ... and comes down 0.6 s after the last aim point");
         in.shotAt[0] = 9;
         in.shotAtWhen = 4900;
         check(wants(in, 5000, at) && at[0] == 9, "wants: a shot from the hip keeps the weapon up at it");
