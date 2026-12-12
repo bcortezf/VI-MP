@@ -97,7 +97,8 @@ alone while someone gets in or out and for 3 s after.
 
 A copy is given the weapon in WEAPON (`weapon_give`, client/weaponsync.h): into its inventory with 120 rounds, drawn once it is
 there (or given up after 5 s), and put away for 0 or WEAPON_UNARMED; a weapon the receiver's game does not define is
-logged and left alone. Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
+logged and left alone. When the inventory refuses it or it does not show up, `weapon_give_internal` gives it once more
+with the inner steps of the game's give-weapon function (the same item hash: joaat of its `WEAPONSPEC_*` name). Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
 
 OUTFIT (client/outfit.h, client/outfitsync.h) is what a player wears: the item and variant pairs of the game's outfit
 capture of its ped, read once a second and sent when they change. A node holds 200 bytes, so the list goes in up to
@@ -191,7 +192,9 @@ rule, and from then on takes this client's HITs and sends it HURTs. An older cli
 blobs: shots stay shown, nothing is hurt. Health and damage are in the game's own points (a player has about 200).
 
 - The shooter's game sees its bullet or blow take health from another player's copy, puts the copy's health back
-  (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it).
+  (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it). Which
+  drops are its own is the shooter's `damage_by_me` (default 1: a drop of 2 or more that the game's damage record puts
+  on its ped or car, or that one of its shots passed by; elaaabozak's VI-MP filter).
 - The server drops a HIT on oneself, on a player that did not say HELLO_COMBAT, with damage 0, between players
   more than 1000 m apart, or past 20 a second (burst 30); damage over 250 is cut to 250. Then the PvP rule: with
   `vimp_pvp off` no hit goes; a passive player can't hurt or be hurt; on a `teams` server teammates can't. With

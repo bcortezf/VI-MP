@@ -164,6 +164,7 @@ struct Settings {
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
     // The weapon in a copy's hand (weaponsync.h).
     bool weaponGive = true;                  // weapon_give=0: a copy is only told SET_CURRENT_PED_WEAPON
+    bool weaponGiveInternal = true;          // weapon_give_internal=0: no second way of giving (the game's give steps)
     // What a player wears, between games (outfitsync.h).
     bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
     int outfitBody = 1;                      // outfit_body: 1 the copy's body first, items with a slot; 2 also fit; 0 all
@@ -171,6 +172,7 @@ struct Settings {
     // PvP (combatsync.h).
     bool copyTarget = true;                  // copy_target=0: copies stay invincible and in their own group
     bool damageSync = true;                  // damage_sync=0: no hits sent, no hurts taken
+    int damageByMe = 1;                      // damage_by_me: 1 the damage record or our shot's line, 2 the record only, 0 as before
     int hurtApply = 1;                       // hurt_apply: 1 APPLY_DAMAGE_TO_PED, then set if it did not take; 0 set
     bool shotSync = true;                    // shot_sync=0: the others' shots are only logged, not fired from their copy
     bool deathSync = true;                   // death_sync=0: a copy neither dies with its player nor is made again
@@ -497,11 +499,13 @@ void loadSettings() {
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
     g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
+    g_cfg.weaponGiveInternal = iniString("weapon_give_internal", "1") != "0";
     g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.outfitBody = std::clamp(std::atoi(iniString("outfit_body", "1").c_str()), 0, 2);
     g_cfg.outfitAllow = iniString("outfit_allow", "1") != "0";
     g_cfg.copyTarget = iniString("copy_target", "1") != "0";
     g_cfg.damageSync = iniString("damage_sync", "1") != "0";
+    g_cfg.damageByMe = std::clamp(std::atoi(iniString("damage_by_me", "1").c_str()), 0, 2);
     g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
     g_cfg.shotSync = iniString("shot_sync", "1") != "0";
     g_cfg.deathSync = iniString("death_sync", "1") != "0";
@@ -546,12 +550,13 @@ void loadSettings() {
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
-         "weapon_give %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
+         "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
          (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
+         (int)g_cfg.weaponGiveInternal,
          (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
-    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d", (int)g_cfg.copyTarget,
-         (int)g_cfg.damageSync, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
+    logf("pvp options: copy_target %d, damage_sync %d, damage_by_me %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d",
+         (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.damageByMe, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
 }
 
 // ---- network ------------------------------------------------------------------------------------

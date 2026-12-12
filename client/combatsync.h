@@ -7,7 +7,8 @@
 // - copy_target=1: every player copy joins the civilians' relationship group (a story character's model comes up as
 //   our ally, and the game will not let us aim at it), and can be hurt while the server's rule is not off.
 // - damage_sync=1: a copy's health that drops to our shot, blow or car goes to the server as HIT (combat.h decides
-//   whose drop it is) and is put back; a copy's health follows its player's (NODE_HEALTH). A HURT from the server is
+//   whose drop it is; damage_by_me=1, the default: only drops of 2 or more that the game's damage record puts on us, or
+//   on our shot's line; 2: the record only; 0: as before) and is put back; a copy's health follows its player's (NODE_HEALTH). A HURT from the server is
 //   given to our own ped with APPLY_DAMAGE_TO_PED, and set (SET_ENTITY_HEALTH) if it did not take (hurt_apply=0: set
 //   at once, as ReVIved does).
 // - Before reading a copy's damage record or setting its health, the ped's damage or health part is looked up with
@@ -59,7 +60,7 @@ Track& track(uint16_t id, Ped ped) {
 }
 combat::Blame g_blame;
 combat::HurtCheck g_hurt;
-struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0; } g_n;
+struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0, underMin = 0, unconfirmed = 0; } g_n;
 constexpr uint64_t kRespawnMs = 1500;  // a copy dead here while its player lives is made again after this (gecko-vimp)
 bool g_deathSaid = false;
 
@@ -138,8 +139,12 @@ void hello() {
     g_hurt = combat::HurtCheck{};
     if (!g_said) {
         g_said = true;
-        logf("pvp: copy_target %d, damage_sync %d, hurt_apply %d (copies stay invincible until the server says its rule)",
-             (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.hurtApply);
+        logf("pvp: copy_target %d, damage_sync %d, damage_by_me %d (%s), hurt_apply %d (copies stay invincible until the server says its rule)",
+             (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.damageByMe,
+             g_cfg.damageByMe == 2 ? "only drops of 2+ the game's damage record puts on us"
+             : g_cfg.damageByMe == 1 ? "drops of 2+ the damage record puts on us, or on our shot's line"
+                                     : "the record, our shot's line, a punch in reach or a car we drove past",
+             g_cfg.hurtApply);
     }
     if (g_cfg.copyTarget || g_cfg.damageSync) sendBlob(KIND_HELLO_COMBAT, {});
 }
@@ -272,6 +277,7 @@ void step(Ped me, uint64_t now) {
     cfg.report = cfg.mirror = report;
     cfg.death = g_cfg.deathSync;
     cfg.respawnMs = kRespawnMs;
+    cfg.byMe = g_cfg.damageByMe;
     for (auto& [id, rm] : g_remotes) {
         if (id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
         Track& t = track(id, rm.ped);
@@ -307,6 +313,14 @@ void step(Ped me, uint64_t now) {
             g_tracks.erase(id);
             continue;
         }
+        // Drops the rule from before would have sent, left out by damage_by_me (elaaabozak's VI-MP filter).
+        if (o.underMin > 0 && often(++g_n.underMin))
+            logf("combat: player %u (%s): its copy lost %d here, near us: NOT counted as our hit (under 2; damage_by_me=%d; %u so far)", id,
+                 rm.name.c_str(), o.underMin, g_cfg.damageByMe, g_n.underMin);
+        if (o.unconfirmed > 0 && often(++g_n.unconfirmed))
+            logf("combat: player %u (%s): its copy lost %d here, near us: NOT counted as our hit (the game's damage record did not name "
+                 "us%s; damage_by_me=%d; %u so far)", id, rm.name.c_str(), o.unconfirmed, g_cfg.damageByMe == 1 ? " and no shot of ours passed by" : "",
+                 g_cfg.damageByMe, g_n.unconfirmed);
         if (o.unheld && often(++g_n.unheld))
             logf("combat: player %u (%s): its health %d did not hold on the copy (%u so far)", id, rm.name.c_str(), owner, g_n.unheld);
         if (o.damage > 0) {

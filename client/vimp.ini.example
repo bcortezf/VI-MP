@@ -161,6 +161,10 @@ veh_lights=1
 ; game does not define is logged and left alone. Yours goes out as its item hash. 0: the copy is only told
 ; SET_CURRENT_PED_WEAPON, which works only if it already has the weapon. No shots or damage from it. [weapon:]
 weapon_give=1
+; weapon_give_internal=1: when the inventory refuses that weapon, or it never shows up in 5 s, it is given a second way,
+; with the inner steps of the game's own give-weapon function (from elaaabozak's VI-MP and nanoeray's trainer; only
+; when those functions are what our dump has). 0: only the first way.
+weapon_give_internal=1
 
 ; outfit_sync=1: what you wear is read once a second and sent when it changes; another player's copy here is dressed
 ; in theirs (the game's own outfit commands, checked against the dump first), one copy at a time, read back and dressed
@@ -184,6 +188,11 @@ copy_target=1
 ; damage_sync=1: health a copy loses to our shot, blow or car goes to its player (it is put back here: a copy only
 ; dies when its player does), and a copy's health follows its player's; a hit on us from another player is taken.
 damage_sync=1
+; damage_by_me=1: which of a copy's drops are ours (from elaaabozak's VI-MP): only one of 2 or more that the game's
+; damage record puts on our ped or our car, or that one of our shots passed by (the record misses many shots); a
+; punch or a ram needs the record. 2: the record only. 0: as before (also a punch in reach or a car we drove past,
+; any drop). Drops left out are logged ("combat: ... NOT counted").
+damage_by_me=1
 ; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
 ; take within 0.3 s. 0: our health is set at once.
 hurt_apply=1

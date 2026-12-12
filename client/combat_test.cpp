@@ -185,6 +185,7 @@ void unheldOnce() {
     combat::Blame b;
     b.note(0, me());
     combat::Config cfg;
+    cfg.byMe = 0;  // a ram the damage record does not name: the rule from before
     combat::HealthTrack t;
     t.update(g, cfg, b, 200, false, 0);
     g.refuseSet = true;
@@ -215,6 +216,7 @@ void ramsAndPunches() {
     g.at[0] = 20;
     combat::Blame b;
     combat::Config cfg;
+    cfg.byMe = 0;  // rams and punches the damage record does not name: the rule from before (byMeFilter has the rest)
     combat::HealthTrack t;
     t.update(g, cfg, b, 200, false, 0);
     struct At { uint64_t ms; float x; };
@@ -259,6 +261,78 @@ void ramsAndPunches() {
           "not with a gun in hand, from far, or with no ped");
 }
 
+// damage_by_me (elaaabozak's VI-MP): only drops the game's damage record puts on us (mode 1: or our shot's line), never
+// under kMinDrop.
+void byMeFilter() {
+    // A copy next to us, fists in hand, that loses health on its own (no record, no shot).
+    combat::Config one;  // the default, 1
+    check(one.byMe == 1, "damage_by_me is 1 by default");
+    {
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, me(0));
+        combat::HealthTrack t;
+        t.update(g, one, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, one, b, 200, false, 50);
+        o.damage += t.update(g, one, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0 && o.unconfirmed == 25, "a drop in reach the record does not name is not sent (and is counted as left out)");
+        check(g.hp == 200, "it is put back all the same");
+        g.hurt(25, true);
+        t.update(g, one, b, 200, false, 500);
+        check(t.update(g, one, b, 200, false, 500 + combat::kHitSumMs).damage == 25, "a punch the record names is ours");
+        g.hurt(1, true);
+        combat::Outcome s = t.update(g, one, b, 200, false, 1000);
+        s.damage += t.update(g, one, b, 200, false, 1000 + combat::kHitSumMs).damage;
+        check(s.damage == 0 && s.underMin == 1 && g.hp == 200, "a drop of 1 is never ours, even named; it is put back");
+        // A copy that chips 1 point many times: nothing adds up to a kill.
+        int sent = 0;
+        for (uint64_t ms = 2000; ms < 4000; ms += 100) {
+            g.hurt(1, true);
+            sent += t.update(g, one, b, 200, false, ms).damage;
+        }
+        check(sent == 0, "twenty drops of 1 send nothing");
+    }
+    {
+        // Our shot passed by it, the record says nothing: ours in mode 1, not in mode 2.
+        combat::Config two;
+        two.byMe = 2;
+        for (int mode : {1, 2}) {
+            combat::Config cfg = mode == 1 ? one : two;
+            Stub g;
+            combat::Blame b;
+            b.note(0, me());
+            combat::HealthTrack t;
+            t.update(g, cfg, b, 200, false, 0);
+            b.note(100, shotAt(5, 0, 0.5f));
+            g.hurt(30);
+            t.update(g, cfg, b, 200, false, 150);
+            int d = t.update(g, cfg, b, 200, false, 150 + combat::kHitSumMs).damage;
+            check(mode == 1 ? d == 30 : d == 0, mode == 1 ? "mode 1: a drop on our shot's line is ours without the record"
+                                                          : "mode 2: not without the record");
+        }
+        // A ram the record names (our car): ours, sent as a car's; one it does not name: not ours.
+        Stub g;
+        g.at[0] = 20;
+        combat::Blame b;
+        combat::Me m = me(kPistol, 18);
+        m.inVehicle = m.driving = true;
+        m.carPos[0] = 18;
+        m.carSpeed = 12;
+        b.note(0, m);
+        combat::HealthTrack t;
+        t.update(g, two, b, 200, false, 0);
+        g.hurt(60, false, true);
+        t.update(g, two, b, 200, false, 100);
+        combat::Outcome o = t.update(g, two, b, 200, false, 100 + combat::kHitSumMs);
+        check(o.damage == 60 && o.byCar && o.recorded, "a ram the record names is ours, by car");
+        g.hurt(60);
+        t.update(g, two, b, 200, false, 400);
+        check(t.update(g, two, b, 200, false, 400 + combat::kHitSumMs).damage == 0, "one it does not name is not");
+    }
+}
+
 void hurts() {
     combat::HurtCheck h;
     h.given(180, 40, 1000);
@@ -283,6 +357,7 @@ int main() {
     deaths();
     unheldOnce();
     ramsAndPunches();
+    byMeFilter();
     hurts();
     if (fails) {
         printf("%d FAILED\n", fails);

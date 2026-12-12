@@ -4,6 +4,9 @@
 // not one (the weapon's info hash, as the HUD reads it).
 // vimp.ini: weapon_give=1 (default); 0: the copy is only told SET_CURRENT_PED_WEAPON, as before. Included by
 // vimp.cpp inside its namespace, after vehsync.h; log lines start "weapon:".
+// weapon_give_internal=1 (default): a second way of giving, as a backup (`giveInternal`): when the inventory refuses
+// the weapon with rounds, with -1 and with 0, or it never shows up in 5 s, the two inner steps of the game's own
+// give-weapon script function are called (parse the request, give it) under the inventory's lock.
 //
 // Ported from ReVIved-MP (https://github.com/ReVIvedMP/ReVIved-MP, commit 60ea182), client/src/game/dedicated.rs
 // (`arm`, `put_away`, `held_item`, `item_of_info`, notes A78 and A98), GPL-3.0-or-later, Copyright (c) the
@@ -14,6 +17,15 @@
 // Changed: written in C++ for VI:MP's client; every function is checked against the dump (its first 16 bytes) before
 // it is called and every call and read is guarded; the copy is reached by its script reference (resolveEntity, the
 // id at +0x9C); the info-to-item map looks only at the ped's own inventory.
+//
+// `giveInternal` is ported from elaaabozak's VI-MP (https://github.com/elaaabozak/VI-MP, commit 6a80b04,
+// plugin/vimp_admin.inc, `GiveWeaponGuarded` and `GiveWeapon`), GPL-3.0-or-later, Copyright (c) elaaabozak and the
+// VI-MP contributors, which takes it from nanoeray's ScriptHookVI trainer (https://github.com/nanoeray/ScriptHookVI),
+// MIT, Copyright (c) 2026 nanoeray and ScriptHookVI contributors (third_party/licenses/ScriptHookVI-LICENSE.txt): the
+// four addresses, the request blocks and their offsets. Changed: the four functions' first 16 bytes are checked
+// against our dump (where theirs checked 19 and 12 bytes of two of them), the blocks are zeroed on every call, the
+// weapon is the item hash our WEAPON node carries (joaat of its WEAPONSPEC_* name, the same value), and it is given to
+// a copy, not to our own ped.
 #pragma once
 
 namespace wsync {
@@ -53,12 +65,30 @@ constexpr uint32_t kEquipTarget = 0x10;
 // Weapon manager: weapons allowed (bit 0x20 at +0x1454) and the equip mode byte (+0x49).
 constexpr uint32_t kMgrEnabled = 0x1454, kMgrEquipMode = 0x49;
 constexpr uint8_t kMgrEnabledBit = 0x20;
+// The second way of giving (elaaabozak's VI-MP / nanoeray's trainer; the dump has these bytes, checked 2026-12-12):
+// the inventory's lock (enter, leave, the lock at kGiveLock) and the two steps of the give-weapon script function.
+const GameFn kGiveLockEnter = {
+    0x4B40, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48}, "give lock enter"};
+const GameFn kGiveLockLeave = {
+    0x4D9DAB0, {0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF}, "give lock leave"};
+const GameFn kGiveParse = {
+    0x192DA80, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28}, "give-weapon parse"};
+const GameFn kGiveCall = {
+    0x192D2A0, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00, 0x48, 0x89, 0xCB, 0x48}, "give-weapon give"};
+constexpr uint32_t kGiveLock = 0xAAD44E0;  // in .data
+// The request blocks: the weapon at +0x10 of the options, the mode (1) at +0x18 and the rounds at +0x1C; the parsed
+// request's tag at +0x78 (the slot "none", as kSlotNone); its first byte and 0x5B bytes from +0x28 make the give.
+constexpr uint32_t kOptWeapon = 0x10, kOptMode = 0x18, kOptAmmo = 0x1C, kOutTag = 0x78, kReqCopy = 0x28, kReqCopyLen = 0x5B;
+constexpr uint64_t kOutTagValue = 0xA1212100ull;
+
 // _HIDE_PED_WEAPONS(ped, 2, true): what puts a drawn weapon away (ReVIved's c93-86 note).
 constexpr uint64_t kHidePedWeapons = 0x21C39C1303337791ull;
 
 int g_on = -1;  // -1 not checked, 0 off, 1 on
 uintptr_t g_base = 0;
 bool g_hide = false;
+int g_internal = -1;  // the second way of giving: -1 not checked, 0 off (weapon_give_internal=0 or not this build), 1 on
+int g_internalGiven = 0, g_internalFailed = 0;
 int g_given = 0, g_drawn = 0, g_away = 0, g_unknown = 0, g_gaveUp = 0, g_redrawn = 0, g_retried = 0, g_lostHand = 0, g_lostItem = 0;
 
 // At most 30 event lines a minute; the rest are counted and said once the minute is over.
@@ -110,6 +140,98 @@ bool on() {
     logf("weapon: on (11 functions match the dump; a copy is given its player's weapon (%u rounds), draws it and puts "
          "it away; _HIDE_PED_WEAPONS %s)", arm::kAmmo, g_hide ? "found" : "not in this game: put away by SET_CURRENT_PED_WEAPON only");
     return true;
+}
+
+// The second way of giving: on with weapon_give_internal=1 and the four functions as the dump has them.
+bool internalOn() {
+    if (g_internal >= 0) return g_internal == 1;
+    g_internal = 0;
+    if (!g_cfg.weaponGiveInternal) {
+        logf("weapon: the second way of giving is off (weapon_give_internal=0)");
+        return false;
+    }
+    if (!g_base) return false;
+    for (const GameFn* f : {&kGiveLockEnter, &kGiveLockLeave, &kGiveParse, &kGiveCall})
+        if (!headMatches(g_base, *f)) {
+            logf("weapon: the second way of giving is off: the %s at +0x%X is not what the dump has (%s)", f->what, f->rva,
+                 headText(g_base, f->rva).c_str());
+            return false;
+        }
+    g_internal = 1;
+    logf("weapon: the second way of giving is on (weapon_give_internal=1; its 4 functions match the dump): used when the "
+         "inventory refuses a weapon or it does not show up");
+    return true;
+}
+
+// Gives `item` with `ammo` to `p` by the game's give-weapon steps (elaaabozak's VI-MP, from nanoeray's trainer). Returns
+// the game's request id (> 0), or: -11 the request was refused, -12 the parsed request says no, -13 the give returned
+// none, -20 a fault, -100 off or not this build.
+int giveInternal(const Ped& p, uint32_t item, int32_t ammo) {
+    if (!internalOn()) return -100;
+    struct alignas(32) Block { uint8_t raw[0x140]; };
+    static Block opts, out, req, res, who;
+    std::memset(&opts, 0, sizeof opts);
+    std::memset(&out, 0, sizeof out);
+    std::memset(&req, 0, sizeof req);
+    std::memset(&res, 0, sizeof res);
+    std::memset(&who, 0, sizeof who);
+    static_assert(sizeof(Ped) == 16, "a script reference is 16 bytes");
+    std::memcpy(who.raw, &p, 16);
+    std::memcpy(opts.raw + kOptWeapon, &item, 4);
+    int32_t mode = 1;
+    std::memcpy(opts.raw + kOptMode, &mode, 4);
+    std::memcpy(opts.raw + kOptAmmo, &ammo, 4);
+    std::memcpy(out.raw + kOutTag, &kOutTagValue, 8);
+    auto lockEnter = reinterpret_cast<void (*)(void*)>(g_base + kGiveLockEnter.rva);
+    auto lockLeave = reinterpret_cast<void (*)(void*)>(g_base + kGiveLockLeave.rva);
+    auto parse = reinterpret_cast<bool (*)(void*, void*, void*)>(g_base + kGiveParse.rva);
+    auto give = reinterpret_cast<void (*)(void*, void*, int*, void*)>(g_base + kGiveCall.rva);
+    void* lock = reinterpret_cast<void*>(g_base + kGiveLock);
+    int result = -1, other = -1;
+    __try {
+        lockEnter(lock);
+        if (!parse(who.raw, opts.raw, out.raw)) {
+            result = -11;
+        } else if (out.raw[0] == 1) {
+            result = -12;
+        } else {
+            req.raw[0] = out.raw[0];
+            std::memcpy(req.raw + kReqCopy, out.raw + kReqCopy, kReqCopyLen);
+            int32_t none = -1;
+            std::memcpy(res.raw, &none, 4);
+            give(res.raw, who.raw, &other, req.raw);
+            std::memcpy(&result, res.raw, 4);
+            if (result <= 0) result = -13;
+        }
+        lockLeave(lock);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        result = -20;
+    }
+    return result;
+}
+
+// giveInternal with the rounds, then -1 and 0 while the request is refused (an item with no ammo). >0: given.
+int giveInternalAny(const Ped& p, uint32_t item, int* asked) {
+    int r = -100;
+    for (int i = 0; i < 3; ++i) {
+        r = giveInternal(p, item, static_cast<int32_t>(arm::kGiveAmmo[i]));
+        if (asked) *asked = i;
+        if (r != -11) break;
+    }
+    if (r > 0) ++g_internalGiven;
+    else if (r != -100) ++g_internalFailed;
+    return r;
+}
+
+const char* internalWhy(int r) {
+    switch (r) {
+    case -11: return "the request was refused";
+    case -12: return "the parsed request said no";
+    case -13: return "the give returned no request";
+    case -20: return "it faulted";
+    case -100: return "off";
+    default: return "?";
+    }
 }
 
 // ---- guarded calls ----------------------------------------------------------------------------------------
@@ -371,6 +493,15 @@ bool apply(uint16_t id, Remote& rm, uint64_t now) {
             }
         }
     }
+    // Given up on: the second way of giving, once for this weapon; if it took, looked for again in 1 s.
+    if (rm.arm.backupDue() && internalOn()) {
+        int asked = 0, r = giveInternalAny(rm.ped, rm.arm.shown, &asked);
+        rm.arm.backupGiven(r > 0);
+        if (g_rate.ok(now, "weapon:"))
+            logf("weapon: player %u (%s): 0x%08X never showed up: given the second way (game's give-weapon steps, rounds %d): %s%s%d "
+                 "(%d given, %d failed so far)", id, rm.name.c_str(), rm.arm.shown, static_cast<int32_t>(arm::kGiveAmmo[asked]),
+                 r > 0 ? "took it, request " : internalWhy(r), r > 0 ? "" : ", code ", r, g_internalGiven, g_internalFailed);
+    }
     if (rm.arm.retry(want, now)) {
         ++g_retried;
         if (g_rate.ok(now, "weapon:"))
@@ -400,6 +531,14 @@ bool apply(uint16_t id, Remote& rm, uint64_t now) {
         for (int i = 0; i < 3 && took < 0; ++i)
             if (addWeaponItem(inv, want, arm::kGiveAmmo[i])) took = i;
         ++g_given;
+        // Refused every way: the second way of giving at once (once for this weapon).
+        if (took < 0 && internalOn()) {
+            int asked = 0, r = giveInternalAny(rm.ped, want, &asked);
+            rm.arm.backupGiven(r > 0);
+            if (g_rate.ok(now, "weapon:"))
+                logf("weapon: player %u (%s): 0x%08X refused by the inventory: given the second way (rounds %d): %s%s%d", id, rm.name.c_str(),
+                     want, static_cast<int32_t>(arm::kGiveAmmo[asked]), r > 0 ? "took it, request " : internalWhy(r), r > 0 ? "" : ", code ", r);
+        }
         if (g_rate.ok(now, "weapon:"))
             logf("weapon: player %u (%s) holds 0x%08X: given to its copy (%s%s)", id, rm.name.c_str(), want,
                  took >= 0 ? "the inventory took it " : "the inventory refused it with rounds, with -1 and with 0: waiting 5 s anyway",

@@ -12,6 +12,13 @@
 // Copyright (c) the ReVIvedMP contributors.
 // Changed: written in C++; only player copies (peds) are tracked, not vehicles or other entities; the game is asked
 // through `CopyView`; the HURT check (`HurtCheck`) is VI:MP's own.
+//
+// The "done by me" filter (`Config::byMe`, `kMinDrop`; vimp.ini damage_by_me) follows the `Fight` function of
+// elaaabozak's VI-MP (https://github.com/elaaabozak/VI-MP, commit 6a80b04, plugin/vimp_sync.cpp), GPL-3.0-or-later,
+// Copyright (c) elaaabozak and the VI-MP contributors: a copy's drop counts only when the game's damage record names our
+// ped (HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY) and it is at least 2 (the copy loses a point now and then on its own: falls,
+// being placed; those added up to a kill). Changed: our shot's line still blames a drop in mode 1 (A79: the record
+// misses many shots), the record naming our car counts too, and mode 0 keeps the rule from before.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -32,6 +39,8 @@ constexpr float kRamRangeM = 6.0f, kRamMinSpeed = 2.0f;
 constexpr float kMeleeReachM = 2.5f;
 // Hits on one copy are summed this long before they go (one HIT, not one per pellet).
 constexpr uint64_t kHitSumMs = 200;
+// damage_by_me 1 or 2: a drop smaller than this is not ours (elaaabozak's VI-MP: the copy chips 1 point on its own).
+constexpr int kMinDrop = 2;
 // A copy whose health does not follow its player's is set again this often.
 constexpr uint64_t kMirrorRetryMs = 500;
 
@@ -187,6 +196,10 @@ struct Config {
     bool mirror = true;   // a copy's health follows its player's
     bool death = false;   // death_sync: dead there, killed here; dead here while its player lives, remade
     uint64_t respawnMs = 1500;
+    // damage_by_me: which drops are ours. 0: the game's damage record, our shot's line, a punch in reach or a car we
+    // drove past (as before). 1: the record (our ped or our car) or our shot's line; a punch or a ram needs the record;
+    // under kMinDrop never. 2: the record only, under kMinDrop never (elaaabozak's VI-MP).
+    int byMe = 1;
 };
 
 // What became of a copy this frame.
@@ -197,6 +210,9 @@ struct Outcome {
     bool unheld = false;     // its player's health was set on it and did not hold
     bool killed = false;     // its player is dead: health 0 was set on it this frame
     bool respawn = false;    // dead here kRespawnMs while its player lives: make it again
+    // A drop the rule from before (damage_by_me=0) would have called ours, left out this frame by damage_by_me:
+    int underMin = 0;        // under kMinDrop
+    int unconfirmed = 0;     // the game's damage record did not name us (nor, in mode 1, did our shot pass by it)
 };
 
 // A copy's health as we last left it, and its player's.
@@ -227,6 +243,21 @@ struct HealthTrack {
             bool close = haveAt && me.withinReach(at);
             bool weapon = shot || byPed || close;
             bool rammed = !weapon && (byCar || (haveAt && me.rammed(at, now)));
+            if (cfg.byMe > 0 && (weapon || rammed)) {
+                // Only what the game says we did (and, in mode 1, our shots), never a point or so.
+                bool sure = byPed || (cfg.byMe == 1 && shot);
+                bool sureCar = !sure && byCar;
+                if (expected - here < kMinDrop) {
+                    if (cfg.report) out.underMin += expected - here;
+                    weapon = rammed = false;
+                } else if (!sure && !sureCar) {
+                    if (cfg.report) out.unconfirmed += expected - here;
+                    weapon = rammed = false;
+                } else {
+                    weapon = sure;
+                    rammed = sureCar;
+                }
+            }
             if ((weapon || rammed) && cfg.report) {
                 uint32_t d = static_cast<uint32_t>(std::max(1, expected - here));
                 owed += d;

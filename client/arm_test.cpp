@@ -2,6 +2,7 @@
 #include <cstdio>
 
 #include "arm.h"
+#include "speclists.h"
 
 namespace {
 
@@ -123,6 +124,40 @@ int main() {
         n.step(0xDEADBEEFu, 0, facts(false, true, false));
         check(n.wrong() && !n.verifyDue(99999) && !n.retry(0xDEADBEEFu, 99999), "an unknown weapon is wrong and left alone");
     }
+    {
+        // weapon_give_internal: once given up on, the second way of giving is due once per weapon; if it took, the
+        // weapon is looked for again in 1 s, not 10.
+        State s;
+        s.step(kPistol, 0, facts(true, true, false));
+        check(!s.backupDue(), "not while the first give is waited for");
+        check(s.step(kPistol, 5200, facts(true, true, false)) == GAVE_UP && s.backupDue(), "given up: the second way is due");
+        s.backupGiven(true);
+        check(!s.backupDue(), "once");
+        check(!s.retry(kPistol, 5200 + kBackupLook - 1) && s.retry(kPistol, 5200 + kBackupLook), "it took: looked for again in 1 s");
+        check(s.retries == 0, "and that is not counted as a retry");
+        check(s.step(kPistol, 6300, facts(true, true, true)) == WAIT && s.step(kPistol, 6316, facts(true, true, true)) == DRAW,
+              "it is there: drawn");
+        State r;
+        r.step(kPistol, 0, facts(true, true, false));
+        r.step(kPistol, 5200, facts(true, true, false));
+        r.backupGiven(false);
+        check(!r.retry(kPistol, 5200 + kBackupLook) && r.retry(kPistol, 5200 + kRetryEvery), "it did not take: the usual 10 s");
+        r.step(kPistol, 15200, facts(true, true, false));
+        check(r.step(kPistol, 15200 + kGiveWait + 1, facts(true, true, false)) == GAVE_UP && !r.backupDue(),
+              "given up again: not tried the second way again for the same weapon");
+        r.step(kRifle, 30000, facts(true, true, false));
+        check(r.step(kRifle, 30000 + kGiveWait + 1, facts(true, true, false)) == GAVE_UP && r.backupDue(), "but for the next weapon, yes");
+        State g;
+        g.step(kPistol, 0, facts(true, true, false));
+        g.backupGiven(true);  // at a give the inventory refused: nothing given up on, so no quick look
+        check(!g.lookSoon && !g.backupDue(), "tried at the give itself: no quick look, not tried again after a give-up");
+    }
+    // The spec lists (speclists.h): a weapon's item hash is joaat of its spec name, as the WEAPON node carries it.
+    check(speclists::kVehicleCount == 319 && speclists::kWeaponCount == 96, "319 vehicle and 96 weapon specs");
+    check(speclists::itemOf("weaponspec_pistol_military_default") == kPistol &&
+              speclists::itemOf("WEAPONSPEC_PISTOL_MILITARY_DEFAULT") == kPistol,
+          "a weapon spec's item hash is joaat of its name, upper or lower case");
+    check(speclists::weaponOfItem(kPistol) != nullptr && speclists::weaponOfItem(0xDEADBEEFu) == nullptr, "and found back from it");
     check(kGiveAmmo[0] == kAmmo && kGiveAmmo[1] == 0xFFFFFFFFu && kGiveAmmo[2] == 0, "a give asks for rounds, then none, then 0");
     printf("%s\n", fails ? "arm_test: FAILED" : "arm_test: all passed");
     return fails ? 1 : 0;
