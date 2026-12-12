@@ -236,6 +236,13 @@ damage_sync=1
 ; punch or a ram needs the record. 2: the record only. 0: as before (also a punch in reach or a car we drove past,
 ; any drop). Drops left out are logged ("combat: ... NOT counted").
 damage_by_me=1
+; melee_blame=1 (with damage_by_me=1): a copy within reach that loses 2 or more while you fight in melee (fists or a
+; melee weapon) was hit by you, even when the game's damage record does not say so (it misses many punches, as it
+; misses many shots). 0: a punch needs the record, as before 0.2.7.
+melee_blame=1
+; melee_react=1: a blow another player lands on you is felt: a cry of pain and a small push away from them. 0: only the
+; health goes.
+melee_react=1
 ; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
 ; take within 0.3 s. 0: our health is set at once.
 hurt_apply=1

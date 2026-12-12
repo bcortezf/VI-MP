@@ -333,6 +333,88 @@ void byMeFilter() {
     }
 }
 
+// melee_blame: a punch the record misses is ours while we fight in melee, in reach, for kMeleeBlameMs.
+void meleeFights() {
+    auto fighting = [](uint32_t weapon, float x) {
+        combat::Me m = me(weapon, x);
+        m.melee = true;
+        return m;
+    };
+    combat::Config cfg;  // damage_by_me=1, melee_blame on
+    {
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, cfg, b, 200, false, 0);
+        g.hurt(25);
+        t.update(g, cfg, b, 200, false, 50);
+        combat::Outcome o = t.update(g, cfg, b, 200, false, 50 + combat::kHitSumMs);
+        check(o.damage == 25 && o.melee && !o.recorded, "a punch in a melee fight the record misses is ours, as a blow");
+        check(g.hp == 200, "and the copy is put back");
+        g.hurt(1);
+        combat::Outcome s = t.update(g, cfg, b, 200, false, 600);
+        s.damage += t.update(g, cfg, b, 200, false, 600 + combat::kHitSumMs).damage;
+        check(s.damage == 0 && s.underMin == 1, "a drop of 1 is still not ours");
+        g.hurt(25);
+        uint64_t late = combat::kMeleeBlameMs + 500;
+        combat::Outcome l = t.update(g, cfg, b, 200, false, late);
+        l.damage += t.update(g, cfg, b, 200, false, late + combat::kHitSumMs).damage;
+        check(l.damage == 0 && l.unconfirmed == 25, "a drop well after the fight is not ours");
+    }
+    {
+        combat::Config off = cfg;
+        off.meleeBlame = false;
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, off, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, off, b, 200, false, 50);
+        o.damage += t.update(g, off, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0 && o.unconfirmed == 25, "melee_blame=0: the record is needed, as before");
+    }
+    {
+        Stub g;
+        g.at[0] = 4.0f;  // out of reach
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, cfg, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, cfg, b, 200, false, 50);
+        o.damage += t.update(g, cfg, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0, "a copy out of reach is not our blow");
+        combat::Blame gun;
+        gun.note(0, fighting(kPistol, 0));
+        float near[3] = {1.5f, 0, 0};
+        check(!gun.meleeHit(near, 10), "nor with a gun in hand");
+        combat::Blame car;
+        combat::Me m = fighting(0, 0);
+        m.inVehicle = true;
+        car.note(0, m);
+        check(!car.meleeHit(near, 10), "nor from a car");
+    }
+    {
+        // Mode 2 (the record only) never takes the fight's word.
+        combat::Config two = cfg;
+        two.byMe = 2;
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, two, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, two, b, 200, false, 50);
+        o.damage += t.update(g, two, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0, "damage_by_me=2: the record only");
+    }
+}
+
 void hurts() {
     combat::HurtCheck h;
     h.given(180, 40, 1000);
@@ -358,6 +440,7 @@ int main() {
     unheldOnce();
     ramsAndPunches();
     byMeFilter();
+    meleeFights();
     hurts();
     if (fails) {
         printf("%d FAILED\n", fails);

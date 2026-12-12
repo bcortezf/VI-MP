@@ -199,6 +199,9 @@ struct Settings {
     int connLostAfterMs = 3000;              // conn_lost_after: seconds of silence before the box shows (0: never)
     int connLostSeconds = 15;                // conn_lost_countdown: seconds the box counts down before we disconnect
     bool connLostQuit = false;               // conn_lost_quit=1: the game closes at 0, as elaaabozak's VI-MP does
+    // Blows that hurt (combat.h, combatsync.h).
+    bool meleeBlame = true;                  // melee_blame=0: a punch needs the game's damage record, as before
+    int meleeReact = 1;                      // melee_react=1: a blow taken is felt (a cry, a small push); 0 nothing
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -517,6 +520,8 @@ void loadSettings() {
     g_cfg.connLostAfterMs = std::max(0, std::min(60, std::atoi(iniString("conn_lost_after", "3").c_str()))) * 1000;
     g_cfg.connLostSeconds = std::max(1, std::min(300, std::atoi(iniString("conn_lost_countdown", "15").c_str())));
     g_cfg.connLostQuit = iniString("conn_lost_quit", "0") == "1";
+    g_cfg.meleeBlame = iniString("melee_blame", "1") != "0";
+    g_cfg.meleeReact = iniString("melee_react", "1") == "0" ? 0 : 1;
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;

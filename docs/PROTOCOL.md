@@ -200,7 +200,9 @@ blobs: shots stay shown, nothing is hurt. Health and damage are in the game's ow
 - The shooter's game sees its bullet or blow take health from another player's copy, puts the copy's health back
   (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it). Which
   drops are its own is the shooter's `damage_by_me` (default 1: a drop of 2 or more that the game's damage record puts
-  on its ped or car, or that one of its shots passed by; elaaabozak's VI-MP filter).
+  on its ped or car, or that one of its shots passed by; elaaabozak's VI-MP filter; since 0.2.7, with `melee_blame=1`,
+  also one on a copy within reach while its ped fights in melee). A blow with bare fists goes with the unarmed hash
+  0xA2719263 (not 0), so the victim's game takes it as a blow (`melee_react`: a cry and a small push).
 - The server drops a HIT on oneself, on a player that did not say HELLO_COMBAT, with damage 0, between players
   more than 1000 m apart, or past 20 a second (burst 30); damage over 250 is cut to 250. Then the PvP rule: with
   `vimp_pvp off` no hit goes; a passive player can't hurt or be hurt; on a `teams` server teammates can't. With
