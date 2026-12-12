@@ -222,6 +222,9 @@ hurt_apply=1
 ; if it has none) to where theirs went (flash, sound, tracer, impacts here). It hurts nobody: their hits come as
 ; damage_sync. 0: only logged.
 shot_sync=1
+; shot_vehicle=1: a remote player's shots from a car (drive-bys) are shown too, passing through its own car's copy.
+; 0: skipped, as before 0.2.7-beta.5. [shot: ... fires from its car]
+shot_vehicle=1
 ; aim_sync=1: while another player aims, and for a moment after each of their shots, their copy raises its weapon at
 ; that point: the game's weapon task while it stands, the walk-while-aiming task (in place of the walk order, toward
 ; the same goal) while it walks. 0: the copy is only turned to the aim and its weapon stays down.

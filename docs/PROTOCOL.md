@@ -69,7 +69,7 @@ Nodes:
 | 2 | APPEARANCE | u64 model key, u64 outfit (0: unknown) | the owner, when it changes |
 | 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming); while aiming also f32 x, y, z (where it aims) | the owner, when it changes; the weapon is the game's item hash (low 32 bits; `weapon_give` maps an info hash back to its item and sends empty hands as 0) |
 | 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
-| 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
+| 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second; a death or a respawn at once) |
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
 | 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second) and once a second besides; versioned per vehicle (`car_controls_send`; what a receiver does with them: `car_controls`) |
 | 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (see below), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
@@ -204,6 +204,7 @@ blobs: shots stay shown, nothing is hurt. Health and damage are in the game's ow
   resources running, the scripts' `weaponDamageEvent` (source the attacker; arguments the sender and a table with
   `hitGlobalId`, `hitGlobalIds`, `weaponType`, `weaponDamage`, `damageType` 3 and `willKill` false) can cancel
   it with CancelEvent. What is left goes to the victim alone as HURT, and its game takes the health off its player.
+- When a player's HEALTH node says they died, the server says so in the chat to everyone (`vimp_death_messages`, on by default): "A killed B" for the last player whose hit reached them within 10 s, "A ran over B" when that hit came with no weapon (a car), else "B died".
 - The victim's HEALTH node then tells everyone; a copy whose player is dead is killed and stays down until its
   player is alive again, and is then made again where they are (`death_sync`). A copy that died here of something
   else while its player lives is made again too.

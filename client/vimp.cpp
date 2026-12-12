@@ -156,7 +156,8 @@ struct Settings {
     float duckHeight = 0.70f;                // duck_height: duck_detect=height, crouched below this height above the ground
     bool meleeSync = true;                   // melee_sync: a remote's punches are played (TASK_COMBAT_PED: real AI); 0 off
     bool duckMoving = false;                 // duck_moving=slide: a crouched copy stays ducked moving too, slid along
-    bool copyHitGuard = true;                // copy_hit_guard: what a copy's own blows or car take from us is given back
+    bool copyHitGuard = true;
+    bool shotVehicle = true;                 // shot_vehicle: a remote's shots from a car are shown (0: skipped, as before)                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
     std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
@@ -530,6 +531,7 @@ void loadSettings() {
     g_cfg.damageSync = iniString("damage_sync", "1") != "0";
     g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
     g_cfg.shotSync = iniString("shot_sync", "1") != "0";
+    g_cfg.shotVehicle = iniString("shot_vehicle", "1") != "0";
     g_cfg.deathSync = iniString("death_sync", "1") != "0";
     g_cfg.aimSync = iniString("aim_sync", "1") != "0";
     g_cfg.shotTask = iniString("shot_task", "0") == "1";
@@ -4283,11 +4285,13 @@ void sendStage2(Ped me, uint64_t now) {
 
     syncrep::frame(now, connected);  // what we sent and drew, to the server every 5 s and to the log
 
-    // Health, at most 4 times a second.
+    // Health, at most 4 times a second (a death or a respawn at once).
     int hp = ENTITY::GET_ENTITY_HEALTH(me);
     bool dead = ENTITY::IS_ENTITY_DEAD(me);
     int32_t packedH = (hp & 0xFFFF) | (dead ? 1 << 16 : 0);
-    if (connected && packedH != g_sentHealth && now - g_lastHealthSent >= 250) {
+    // Dying or coming back goes at once (it waited up to 250 ms with the rest): the others' copy falls when we do.
+    bool deathChanged = (packedH >> 16) != (g_sentHealth >> 16);
+    if (connected && packedH != g_sentHealth && (now - g_lastHealthSent >= 250 || deathChanged)) {
         int16_t h16 = static_cast<int16_t>(hp);
         std::vector<uint8_t> d(3);
         std::memcpy(d.data(), &h16, 2);

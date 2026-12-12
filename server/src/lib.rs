@@ -30,7 +30,7 @@ use vimp_proto::{blob, latent};
 use vimp_proto::{
     newer16, read_info_request, read_shot, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
     DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
-    NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
+    NODE_HEALTH, NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -115,7 +115,13 @@ pub struct Config {
     /// PER_PACKET poses), not one per pose. With 32 players a client got ~640 datagrams a second, the server ~20 000;
     /// 10 ms: at most ~100 a second per client, and no wait at all with a few players. 0: each at once.
     pub relay_batch_ms: u64,
+    /// vimp_death_messages: a chat line to everyone when a player dies: who killed them (the last player whose hit
+    /// reached them, within KILL_CREDIT_MS) or that they died. Off: no line.
+    pub death_messages: bool,
 }
+
+/// A death is put down to the last player who hurt the victim this long before it, at most.
+pub const KILL_CREDIT_MS: u64 = 10_000;
 
 impl Default for Config {
     fn default() -> Self {
@@ -131,6 +137,7 @@ impl Default for Config {
             jacking: true,
             relay_instant: true,
             relay_batch_ms: 10,
+            death_messages: true,
         }
     }
 }
@@ -200,6 +207,10 @@ struct Player {
     /// Its SHOOT events and HITs, rate limited (`combat`).
     shots: combat::Bucket,
     hits: combat::Bucket,
+    /// Dead, as its HEALTH node last said (`death_messages`).
+    dead: bool,
+    /// The last player whose hit reached it: who, when, with what (0: their car).
+    last_hurt: Option<(u16, u64, u64)>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -1038,6 +1049,8 @@ impl Core {
                 combat: false,
                 shots: combat::Bucket::new(combat::SHOT_BURST),
                 hits: combat::Bucket::new(combat::HIT_BURST),
+                dead: false,
+                last_hurt: None,
             },
         );
         let key = self.pvp_key(id);
@@ -1085,8 +1098,12 @@ impl Core {
                     self.log.push(if w == 0 { format!("weapon: {name} (id {id}) holds nothing") } else { format!("weapon: {name} (id {id}) holds 0x{w:08X}") });
                 }
                 let player_vehicle = node == NODE_VEHICLE && net == id && e.kind == ENTITY_PLAYER;
+                let player_health = node == NODE_HEALTH && net == id && e.kind == ENTITY_PLAYER;
                 if player_vehicle {
                     self.on_vehicle_node(id, &data);
+                }
+                if player_health && data.len() >= 3 {
+                    self.on_health_node(id, data[2] != 0);
                 }
                 self.to_seers(net, Item::Node { net, node, version, data });
             }
@@ -1286,7 +1303,38 @@ impl Core {
         let key = self.pvp_key(from);
         self.pvp.hurt_someone(&key, self.now);
         self.combat.hits_delivered += 1;
+        let now = self.now;
+        if let Some(p) = self.players.get_mut(&target) {
+            p.last_hurt = Some((from, now, weapon));
+        }
         self.blob_to(target, blob::KIND_HURT, &blob::hurt(from, damage.min(combat::DAMAGE_CAP), weapon));
+    }
+
+    /// A player's HEALTH node: when it says they died, the chat line (`death_messages`) and the console's.
+    fn on_health_node(&mut self, id: u16, dead: bool) {
+        let now = self.now;
+        let Some(p) = self.players.get_mut(&id) else { return };
+        let was = std::mem::replace(&mut p.dead, dead);
+        if !dead {
+            if was {
+                p.last_hurt = None;  // alive again: an old hit kills no one
+            }
+            return;
+        }
+        if was {
+            return;
+        }
+        let victim = p.name.clone();
+        let by = p.last_hurt.take().filter(|&(k, at, _)| k != id && now.saturating_sub(at) <= KILL_CREDIT_MS);
+        let line = match by.and_then(|(k, _, w)| self.players.get(&k).map(|kp| (kp.name.clone(), w))) {
+            Some((killer, 0)) => format!("{killer} ran over {victim}"),
+            Some((killer, _)) => format!("{killer} killed {victim}"),
+            None => format!("{victim} died"),
+        };
+        self.log.push(format!("death: {line}"));
+        if self.cfg.death_messages {
+            self.say(&line);
+        }
     }
 
     /// A hit a weaponDamageEvent handler cancelled.
