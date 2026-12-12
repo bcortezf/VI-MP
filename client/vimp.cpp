@@ -170,6 +170,8 @@ struct Settings {
     bool vehParts = true;                    // veh_parts=0: doors, tyres, windows and health are left alone
     bool vehLights = true;                   // veh_lights=0: headlights and high beams are not read or put on
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
+    bool vehPaint = true;                    // veh_paint=0: custom paint item hashes are not synced (Kerosene)
+    bool vehSiren = false;                   // veh_siren=1: copy gets police siren parts (Kerosene #70)
     // The weapon in a copy's hand (weaponsync.h).
     bool weaponGive = true;                  // weapon_give=0: a copy is only told SET_CURRENT_PED_WEAPON
     bool weaponGiveInternal = true;          // weapon_give_internal=0: no second way of giving (the game's give steps)
@@ -177,6 +179,7 @@ struct Settings {
     bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
     int outfitBody = 1;                      // outfit_body: 1 the copy's body first, items with a slot; 2 also fit; 0 all
     bool outfitAllow = true;                 // outfit_allow=0: the game's list of allowed bodies is left alone
+    int outfitMode = 0;                      // outfit_mode: 0 pool, 1 metaped (Kerosene), 2 auto pool then metaped
     // PvP (combatsync.h).
     bool copyTarget = true;                  // copy_target=0: copies stay invincible and in their own group
     bool damageSync = true;                  // damage_sync=0: no hits sent, no hurts taken
@@ -522,11 +525,14 @@ void loadSettings() {
     g_cfg.vehParts = iniString("veh_parts", "1") != "0";
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
+    g_cfg.vehPaint = iniString("veh_paint", "1") != "0";
+    g_cfg.vehSiren = iniString("veh_siren", "0") == "1";
     g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
     g_cfg.weaponGiveInternal = iniString("weapon_give_internal", "1") != "0";
     g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.outfitBody = std::clamp(std::atoi(iniString("outfit_body", "1").c_str()), 0, 2);
     g_cfg.outfitAllow = iniString("outfit_allow", "1") != "0";
+    g_cfg.outfitMode = std::clamp(std::atoi(iniString("outfit_mode", "0").c_str()), 0, 2);
     g_cfg.copyTarget = iniString("copy_target", "1") != "0";
     g_cfg.damageSync = iniString("damage_sync", "1") != "0";
     g_cfg.damageByMe = std::clamp(std::atoi(iniString("damage_by_me", "1").c_str()), 0, 2);
@@ -576,12 +582,13 @@ void loadSettings() {
     logf("jack options: jack_sync %d, jacked_leave %d", (int)g_cfg.jackSync, g_cfg.jackedLeave);
     logf("duck options: duck_detect %s, duck_height %.2f",
          g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight);
-    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
-         "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, veh_paint %d, veh_siren %d, car_controls_send %d, "
+         "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d, outfit_mode %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.vehPaint, (int)g_cfg.vehSiren,
+         (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
          (int)g_cfg.weaponGiveInternal,
-         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
+         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow, g_cfg.outfitMode);
     logf("pvp options: copy_target %d, damage_sync %d, damage_by_me %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d",
          (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.damageByMe, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
 }
@@ -647,6 +654,7 @@ struct SyncCounts {
     uint32_t got = 0, shown = 0, skipped = 0, fromHand = 0;  // its SHOOT events: arrived, shown, not shown, shown from the gun hand
     uint32_t skipWhy[SKIP_N] = {};
     uint32_t gotNew = 0, shownNew = 0, skippedNew = 0;
+    uint32_t outfitWant = 0, outfitHave = 0, outfitMiss = 0;  // last outfit verify (Kerosene-style 1:1)
     uint32_t shotT = 0, lastShotT = 0;                        // the shot being played and the last one shown (their player's clock)
     uint32_t aimOrders = 0, aimFailed = 0, aimEnds = 0, gunMisses = 0;
     uint32_t aimFailedNew = 0;
@@ -3086,6 +3094,7 @@ namespace {
 #include "aimsync.h"
 #include "combatsync.h"
 #include "syncreport.h"
+#include "outfitdiag.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {

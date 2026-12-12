@@ -73,7 +73,7 @@ Nodes:
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
 | 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second) and once a second besides; versioned per vehicle (`car_controls_send`; what a receiver does with them: `car_controls`) |
 | 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (see below), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
-| 9, 10, 11 | OUTFIT | u8 format (1), u8 parts (1 to 3), u8 items in all (at most 64), u8 0, u32 fold of the whole list; then up to 24 items of u32 hash, u32 variant: node 9 has items 0-23, 10 items 24-47, 11 items 48-63 | a player, about itself, when what it wears changes (`outfit_sync`); see below |
+| 9, 10, 11 | OUTFIT | u8 format (1 or 2), u8 parts (1 to 3), u8 items in all (at most 64), u8 0 or item byte size (12 for format 2), u32 fold; then items: format 1 — up to 24× (u32 hash, u32 variant); format 2 — up to 15× (hash, variant, u32 MetaPed category) per part | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
 SHOOT f32 x, y, z (where the shot went: the copy fires a bullet of 0 damage there, `shot_sync`, and keeps its weapon up at it for a moment, `aim_sync`; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
@@ -115,9 +115,9 @@ applied once
 loaded (given up after 10 s, 3 attempts 2 s apart), kept 8 s and released; 1.5 s after the apply what the copy wears
 is read back and the copy is dressed again while items are missing and each pass helps (at most 4 passes).
 
-VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (reserved), bits 4 and 5 left and
-right indicators (reserved), bit 6 the sender could read the lights (without it bits 1 and 2 say nothing and a copy's
-lights are left alone). A copy compares them with its own reading and sets what differs (`veh_lights`).
+VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (`veh_siren`), bits 4 and 5 left and
+right indicators (reserved), bit 6 the sender could read the lights, bit 7 paint items follow (u32 PAINT1 item, u32 PAINT2 item).
+Without bit 6 bits 1 and 2 say nothing and a copy's lights are left alone. A copy compares them with its own reading and sets what differs (`veh_lights`).
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone

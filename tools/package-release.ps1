@@ -79,6 +79,14 @@ foreach ($resource in 'hello', 'sessionmanager', 'spawnmanager', 'hardcap', 'pla
   }
 }
 
+# Fingerprints for the client files the launcher copies into a game (cli/src/client_digest.rs).
+$digestLines = @('# VI:MP: SHA-256 of client files beside vimp.exe. Checked before Connect; do not edit.')
+foreach ($rel in @('vimp.asi', 'ViceHook.dll')) {
+  $digestLines += "$((Get-FileHash (Join-Path $dir $rel) -Algorithm SHA256).Hash.ToLower())`t$rel"
+}
+$digestLines += "$((Get-FileHash (Join-Path $dir 'loader\xinput1_4.dll') -Algorithm SHA256).Hash.ToLower())`tloader/xinput1_4.dll"
+[IO.File]::WriteAllLines((Join-Path $dir 'client.sha256'), $digestLines)
+
 # Zip with the folder at its root (tar.exe makes standard zips with forward slashes)
 Push-Location $Out
 try { tar.exe -a -c -f "$name.zip" $name; if ($LASTEXITCODE) { throw "tar failed" } } finally { Pop-Location }

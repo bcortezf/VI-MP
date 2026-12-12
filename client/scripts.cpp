@@ -1216,7 +1216,12 @@ int h_register_command(lua_State* L) { g_commands[luaL_checkstring(L, 1)] = vmOf
 int h_execute(lua_State* L) { runCommand(luaL_checkstring(L, 1)); return 0; }
 
 int h_get_convar(lua_State* L) {
-    auto f = g_convars.find(luaL_checkstring(L, 1));
+    const char* name = luaL_checkstring(L, 1);
+    if (g_env.clientConvar && !std::strncmp(name, "vimp_client_", 12)) {
+        std::string v = g_env.clientConvar(name);
+        if (!v.empty()) { lua_pushstring(L, v.c_str()); return 1; }
+    }
+    auto f = g_convars.find(name);
     if (f == g_convars.end()) lua_pushnil(L);
     else lua_pushstring(L, f->second.c_str());
     return 1;

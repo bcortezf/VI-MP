@@ -2128,3 +2128,147 @@ fn a_resource_command_typed_in_the_chat_is_not_shown_to_the_others() {
     assert!(w.core.take_script_in().is_empty());
     assert!(w.cl[b].blobs.iter().any(|(kind, _)| *kind == blob::KIND_CHAT), "an unknown word is a chat line, as before");
 }
+
+/// Weapons on the ground: one player drops, everyone who takes part sees it, the first near enough to ask gets it and
+/// everyone sees it go; a player who joins late is sent what lies there; an older client is sent none of it.
+#[test]
+fn a_dropped_weapon_is_seen_by_all_and_taken_once_with_20_percent_loss() {
+    use vimp_proto::blob;
+    const PISTOL: u64 = 0x1B06_D571;
+    let mut w = World::new(Conditions::bad(0.20), 31);
+    let a = w.add("Ana");
+    let b = w.add("Bruno");
+    let c = w.add("Carla");
+    let old = w.add("Viejo");
+    for i in [a, b, c] {
+        w.cl[i].send_blob(blob::KIND_HELLO_DROPS, &[]);
+    }
+    let pos = |x: f32| Pose { pos: [x, 0.0, 0.0], ..Pose::default() };
+    w.run(2_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let dropped = |cl: &Client| -> Vec<blob::Dropped> {
+        cl.blobs.iter().filter(|(k, _)| *k == blob::KIND_DROPPED).filter_map(|(_, b)| blob::read_dropped(b)).collect()
+    };
+    let picked = |cl: &Client| -> Vec<(u32, u16)> {
+        cl.blobs.iter().filter(|(k, _)| *k == blob::KIND_PICKED).filter_map(|(_, b)| blob::read_picked(b)).collect()
+    };
+    for i in [a, b, c] {
+        assert!(w.cl[i].blobs.iter().any(|(k, _)| *k == blob::KIND_HELLO_DROPS), "the server says it takes drops");
+    }
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 60, [1.0, 0.0, 0.0]));
+    // A drop far from its player is refused.
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 60, [500.0, 0.0, 0.0]));
+    w.run(2_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let seen = dropped(&w.cl[b]);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let d = seen[0];
+    assert_eq!((d.by, d.weapon, d.ammo, d.pos), (w.id(a), PISTOL, 60, [1.0, 0.0, 0.0]));
+    assert_eq!(dropped(&w.cl[a]), vec![d], "the dropper sees it too");
+    assert_eq!(dropped(&w.cl[c]), vec![d]);
+    // Both ask; whoever's PICKUP comes first gets it, and everyone is told the same taker.
+    w.cl[b].send_blob(blob::KIND_PICKUP, &blob::pickup(d.id));
+    w.cl[c].send_blob(blob::KIND_PICKUP, &blob::pickup(d.id));
+    w.run(3_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let taker = picked(&w.cl[a]);
+    assert_eq!(taker.len(), 1, "{taker:?}");
+    assert_eq!(taker[0].0, d.id);
+    assert!(taker[0].1 == w.id(b) || taker[0].1 == w.id(c));
+    for i in [b, c] {
+        assert!(picked(&w.cl[i]).contains(&taker[0]), "everyone hears who took it");
+    }
+    assert!(w.core.drops.is_empty());
+    // A second drop lies there when someone joins late: they are sent it.
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 0, [0.5, 0.0, 0.0]));
+    w.run(1_500, |w| w.walk(a, pos(0.0)));
+    let late = w.add("Tarde");
+    w.cl[late].send_blob(blob::KIND_HELLO_DROPS, &[]);
+    w.run(2_000, |_| {});
+    let got = dropped(&w.cl[late]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].pos, [0.5, 0.0, 0.0]);
+    // It lies 5 minutes, then everyone is told it is gone (taken by no one).
+    w.run(vimp_server::drops::TTL_MS + 1_000, |_| {});
+    assert!(picked(&w.cl[late]).contains(&(got[0].id, 0)));
+    assert!(w.core.drops.is_empty());
+    // A client that never said HELLO_DROPS gets none of these blobs.
+    assert!(w.cl[old].blobs.iter().all(|(k, _)| ![blob::KIND_DROPPED, blob::KIND_PICKED, blob::KIND_HELLO_DROPS].contains(k)));
+}
+
+#[test]
+fn player_scope_events_fire_when_players_enter_and_leave_range() {
+    use vimp_server::ScriptIn;
+    let mut core = Core::new(Config::default());
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    core.on_datagram(addr(2), &Msg::Hello { version: vimp_proto::VERSION, name: "Bob".into() }.encode(), 0);
+    let ids = core.player_ids();
+    let ida = ids[0];
+    let idb = ids[1];
+    core.take_script_in();
+    let here = Pose { pos: [0.0, 0.0, 0.0], ..Default::default() };
+    let far = Pose { pos: [500.0, 0.0, 0.0], ..Default::default() };
+    let near = Pose { pos: [5.0, 0.0, 0.0], ..Default::default() };
+    core.on_datagram(addr(1), &Msg::Move { net: ida, seq: 1, t: 100, pose: here }.encode(), 100);
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 1, t: 100, pose: far }.encode(), 100);
+    for t in (0..10).map(|i| 200 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 2, t: 500, pose: far }.encode(), 500);
+    for t in (0..10).map(|i| 600 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 3, t: 900, pose: near }.encode(), 900);
+    for t in (0..10).map(|i| 1000 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 4, t: 1200, pose: far }.encode(), 1200);
+    for t in (0..15).map(|i| 1300 + i * 50) {
+        core.step(t);
+    }
+    let ins = core.take_script_in();
+    let entered = ins
+        .iter()
+        .filter(|i| matches!(i, ScriptIn::PlayerScope { for_player, other, entered: true } if *for_player == ida && *other == idb))
+        .count();
+    let left = ins
+        .iter()
+        .filter(|i| matches!(i, ScriptIn::PlayerScope { for_player, other, entered: false } if *for_player == ida && *other == idb))
+        .count();
+    assert!(entered >= 1, "scope in: {ins:?}");
+    assert!(left >= 1, "scope out: {ins:?}");
+}
+
+#[test]
+fn routing_buckets_hide_players_in_other_worlds() {
+    let mut core = Core::new(Config::default());
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    core.on_datagram(addr(2), &Msg::Hello { version: vimp_proto::VERSION, name: "Bob".into() }.encode(), 0);
+    let ids = core.player_ids();
+    let (ida, idb) = (ids[0], ids[1]);
+    assert!(core.set_player_routing_bucket(idb, 3));
+    let pose = Pose { pos: [0.0, 0.0, 0.0], ..Default::default() };
+    core.on_datagram(addr(1), &Msg::Move { net: ida, seq: 1, t: 1, pose }.encode(), 1);
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 1, t: 1, pose }.encode(), 1);
+    core.step(50);
+    let mut sees = |id: u16| {
+        core.take_out()
+            .into_iter()
+            .filter(|(a, _)| *a == if id == ida { addr(1) } else { addr(2) })
+            .flat_map(|(_, m)| match Msg::decode(&m) {
+                Some(Msg::Snapshot { moved, .. }) => moved.into_iter().map(|x| x.net).collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(sees(ida).is_empty(), "Ana must not see Bob in bucket 3");
+}

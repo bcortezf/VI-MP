@@ -68,9 +68,22 @@ int main() {
         auto d = pack(list(3))[0];
         check(readPart(d, p) && p.items.size() == 3 && p.total == 3, "a part reads back");
         auto bad = d;
-        bad[0] = 2;
+        bad[0] = 99;
         check(!readPart(bad, p), "a later format is not read");
-        bad = d;
+    }
+    {
+        List l = list(3);
+        for (size_t i = 0; i < l.size(); ++i) l[i].cat = 0x1B3E549Cu;
+        roundTrip(l, static_cast<size_t>((l.size() + outfit::kPerPartKeys - 1) / outfit::kPerPartKeys), "format 2 with categories");
+        Part p;
+        auto packed = pack(l)[0];
+        check(packed[0] == outfit::kFormatKeys, "format 2 header");
+        check(readPart(packed, p) && p.items.size() == l.size() && p.items[0].cat == l[0].cat, "format 2 reads category");
+    }
+    {
+        Part p;
+        auto d = pack(list(3))[0];
+        auto bad = d;
         bad.pop_back();
         check(!readPart(bad, p), "a part cut short is refused");
         bad = d;

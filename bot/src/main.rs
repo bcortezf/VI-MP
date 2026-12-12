@@ -61,6 +61,9 @@ struct Cfg {
     /// --latent name:bytes[:rate]: once in, send that script event as a latent one, with one string of that
     /// many bytes as its argument.
     latents: Vec<(String, usize, i64)>,
+    /// --drops: weapons on the ground (blobs 20-24): the bots take turns dropping --gun every 15 s where they
+    /// walk, and ask for any other's drop they pass within 4 m of.
+    drops: bool,
 }
 
 fn usage() -> ! {
@@ -70,6 +73,7 @@ fn usage() -> ! {
          \x20        [--activities [--car-model 0xAB8A9425D879B1C4] [--gun 0x362C337E]]   (walk, jump, sprint, shoot, drive)\n\
          \x20        [--degrees]   (headings in degrees, as before; radians by default, as the game reads them)\n\
          \x20        [--scripts] [--event name:hex] [--latent name:bytes[:rate]]\n\
+         \x20        [--drops [--gun 0x362C337E]]   (drop a weapon every 15 s, pick up the others')\n\
          \x20        [--ghost <player name> [--delay 3] [--offset 1.5,0]]   (one bot that repeats that player)
 \n                  [--replay vimp-rec-<name>.csv [--offset 1.5,0]]   (one bot that plays a recording, in a loop)"
     );
@@ -100,6 +104,7 @@ fn cfg() -> Cfg {
         car_model: 0xAB8A_9425_D879_B1C4,
         gun: 0x362C_337E,
         latents: Vec::new(),
+        drops: false,
     };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
@@ -117,6 +122,10 @@ fn cfg() -> Cfg {
         }
         if k == "--activities" {
             c.activities = true;
+            continue;
+        }
+        if k == "--drops" {
+            c.drops = true;
             continue;
         }
         if k == "--degrees" {
@@ -227,6 +236,10 @@ struct Bot {
     said: usize,
     /// --activities: what this bot is doing, once there is a centre.
     acts: Option<activities::Acts>,
+    /// --drops: what lies on the ground (id -> place, who dropped it), what this bot asked for, its last drop turn.
+    ground: std::collections::BTreeMap<u32, ([f32; 3], u16)>,
+    asked: std::collections::BTreeSet<u32>,
+    drop_turn: u64,
 }
 
 /// The gait flags a client sends (bits 0-1: 1 walk, 2 run, 3 sprint).
@@ -275,6 +288,9 @@ fn main() {
                 last_show: 0,
                 said: usize::MAX,
                 acts: None,
+                ground: Default::default(),
+                asked: Default::default(),
+                drop_turn: u64::MAX,
             }
         })
         .collect();
@@ -354,6 +370,9 @@ fn main() {
                         b.cl.send_blob(blob::KIND_EVENT, &blob::event(name, args));
                     }
                 }
+                if c.drops {
+                    b.cl.send_blob(blob::KIND_HELLO_DROPS, &[]);
+                }
             }
             // Latent events wait for the server to say it puts them together.
             if b.cl.latent && !b.latent_sent {
@@ -396,7 +415,47 @@ fn main() {
                             println!("{}: convar {n} = {v}", b.cl.name);
                         }
                     }
+                    blob::KIND_HELLO_DROPS => println!("{}: the server keeps weapons on the ground", b.cl.name),
+                    blob::KIND_DROPPED => {
+                        if let Some(d) = blob::read_dropped(&body) {
+                            println!(
+                                "{}: DROPPED #{} weapon 0x{:08X} by {} at {:.1} {:.1} {:.1}",
+                                b.cl.name, d.id, d.weapon, d.by, d.pos[0], d.pos[1], d.pos[2]
+                            );
+                            b.ground.insert(d.id, (d.pos, d.by));
+                        }
+                    }
+                    blob::KIND_PICKED => {
+                        if let Some((d, by)) = blob::read_picked(&body) {
+                            let who = if by == 0 { "gone".to_string() } else if Some(by) == b.cl.id { "us".to_string() } else { format!("player {by}") };
+                            println!("{}: PICKED #{d} -> {who}", b.cl.name);
+                            b.ground.remove(&d);
+                        }
+                    }
                     k => println!("{}: blob kind {k}, {} bytes", b.cl.name, body.len()),
+                }
+            }
+            if let (true, Some(at)) = (c.drops, b.prev) {
+                // Turns of 15 s: bot (turn % count) drops the gun where it is.
+                let turn = now / 15_000;
+                if turn > 0 && turn as usize % n_bots == bi && b.drop_turn != turn {
+                    b.drop_turn = turn;
+                    b.cl.send_blob(blob::KIND_DROP, &blob::drop(c.gun, 0, at));
+                    println!("{}: DROP 0x{:08X} at {:.1} {:.1} {:.1}", b.cl.name, c.gun, at[0], at[1], at[2]);
+                }
+                let me = b.cl.id;
+                let near: Vec<u32> = b
+                    .ground
+                    .iter()
+                    .filter(|(k, (p, by))| {
+                        Some(*by) != me && !b.asked.contains(k) && (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) <= 3.5 * 3.5
+                    })
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in near {
+                    b.asked.insert(k);
+                    b.cl.send_blob(blob::KIND_PICKUP, &blob::pickup(k));
+                    println!("{}: PICKUP #{k}", b.cl.name);
                 }
             }
             if c.showcase && now - b.last_show >= 250 {

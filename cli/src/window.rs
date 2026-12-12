@@ -429,6 +429,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
                 let (_, w, fixable) = st[i];
                 match (w, fixable) {
                     ("other version", _) => "other version, updates on Connect".into(),
+                    ("not from this release", _) => "changed, not from this release (Update or restore the zip)".into(),
                     ("missing", true) => "missing, installs on Connect".into(),
                     ("missing", false) => "missing: not beside vimp.exe".into(),
                     (w, _) => w.into(),
@@ -1552,6 +1553,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
     let updated_from = std::env::var("VIMP_UPDATED_FROM").ok();
     std::env::remove_var("VIMP_UPDATED_FROM");
     std::env::remove_var("VIMP_WAIT_PID");
+    let _client_hold = crate::client_digest::hold_client_files(&exe_dir());
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()

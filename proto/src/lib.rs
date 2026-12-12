@@ -119,6 +119,8 @@ pub const EVENT_LEAVE_VEHICLE: u8 = 3;
 pub const EVENT_SHOOT: u8 = 4;
 /// u8 phase (1 fights, 0 stops), u16 target net id (0: no one), u64 weapon, f32 x y z.
 pub const EVENT_MELEE: u8 = 5;
+/// Reserved: scenario / emote hash replay on copies (design: docs/EMOTES-SYNC.md). Not sent by clients yet.
+pub const EVENT_SCENARIO: u8 = 6;
 
 // MOTION node: one exclusive state (the pose flags stay as they were).
 pub const MOTION_IDLE: u8 = 0;

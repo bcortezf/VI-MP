@@ -31,6 +31,8 @@
 #sets tags "freeroam, english"
 
 # ---------------------------------------------------------------- Gameplay
+# World on each client: empty (default, players only + empty map sphere) or local (the game's own NPCs/traffic).
+#set vimp_world_mode "empty"
 # Who may hurt whom: on, opt-in, teams or off. Default: on.
 #   on = everyone can shoot everyone; opt-in = only players who typed /pvp;
 #   teams = /team N groups players and friendly fire is off; off = nobody gets hurt.
@@ -39,6 +41,9 @@
 # Whether a player may pull another player out of a car seat and take it (as in the game): on or off.
 # Off: that seat is refused, and the player is sent to a free seat. Default: on.
 #set vimp_jacking "on"
+# Weapons dropped by players lie on the ground for everyone and the first to pick one up gets it: on or off.
+# Default: on.
+#set vimp_weapon_drops "on"
 # Where freeroam players start: x,y,z or x,y,z,heading. Default: the game's own start.
 #set vimp_spawn "0.0,0.0,0.0,0.0"
 # Metres within which players see each other. 50 to 1000. Default: 300.

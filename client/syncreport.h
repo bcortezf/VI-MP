@@ -96,6 +96,11 @@ void summary() {
         if (!s.compared)
             std::snprintf(weapon, sizeof weapon, "its player holds 0x%08X, copy not compared (%s)", want,
                           !rm.spawned ? "no copy" : rm.vehNet ? "in a vehicle" : rm.dead ? "dead" : "being armed");
+        else if (s.outfitWant && s.outfitMiss)
+            std::snprintf(weapon, sizeof weapon,
+                          "its player holds 0x%08X, its copy 0x%08X: %s; outfit %u/%u items (%u missing)", want, s.held,
+                          !wrongWeapon ? "ok" : rm.arm.wrong() ? "WRONG (could not be given or drawn)" : "WRONG", s.outfitHave, s.outfitWant,
+                          s.outfitMiss);
         else
             std::snprintf(weapon, sizeof weapon, "its player holds 0x%08X, its copy 0x%08X: %s", want, s.held,
                           !wrongWeapon ? "ok" : rm.arm.wrong() ? "WRONG (could not be given or drawn)" : "WRONG");

@@ -24,16 +24,20 @@ namespace outfit {
 // after it. A client or a server that does not know them ignores or passes them on.
 constexpr uint8_t NODE_OUTFIT = 9;
 constexpr int kParts = 3, kPerPart = 24, kMax = 64;
-constexpr uint8_t kFormat = 1;
-constexpr size_t kHeader = 8;  // u8 format, u8 parts, u8 items in all, u8 0, u32 fold of the whole list
+constexpr uint8_t kFormat = 1, kFormatKeys = 2;
+constexpr size_t kHeader = 8;    // format 1: u8 format, u8 parts, u8 items, u8 0, u32 fold
+constexpr size_t kHeader2 = 8; // format 2: u8 format, u8 parts, u8 items, u8 itemBytes (12), u32 fold
+constexpr int kPerPartKeys = 15;  // (200 - 8) / 12
+constexpr size_t kItemBytes1 = 8, kItemBytes2 = 12;
 
 inline bool isNode(uint8_t node) { return node >= NODE_OUTFIT && node < NODE_OUTFIT + kParts; }
 
 struct Item {
-    uint32_t hash = 0, variant = 0;
+    uint32_t hash = 0, variant = 0, cat = 0;  // cat: MetaPed category (format 2); 0 on the wire in format 1
     uint64_t key() const { return hash | static_cast<uint64_t>(variant) << 32; }  // what OUTFIT_ADD_ITEM takes
-    bool operator==(const Item& o) const { return hash == o.hash && variant == o.variant; }
+    bool operator==(const Item& o) const { return hash == o.hash && variant == o.variant && cat == o.cat; }
     bool operator!=(const Item& o) const { return !(*this == o); }
+    bool samePiece(const Item& o) const { return hash == o.hash && variant == o.variant; }
 };
 using List = std::vector<Item>;
 
@@ -54,20 +58,34 @@ inline uint32_t fold(const List& l) {
     return h ? h : 1;
 }
 
+inline bool wantsKeyFormat(const List& l) {
+    for (const Item& it : l)
+        if (it.cat) return true;
+    return false;
+}
+
+inline int perPartFor(uint8_t fmt) { return fmt == kFormatKeys ? kPerPartKeys : kPerPart; }
+inline size_t itemBytesFor(uint8_t fmt) { return fmt == kFormatKeys ? kItemBytes2 : kItemBytes1; }
+
 // The list as node data: one entry per part (node NODE_OUTFIT + index); at least one, even for an empty list.
 inline std::vector<std::vector<uint8_t>> pack(List l) {
     if (l.size() > static_cast<size_t>(kMax)) l.resize(kMax);
     uint32_t f = fold(l);
-    int parts = l.empty() ? 1 : static_cast<int>((l.size() + kPerPart - 1) / kPerPart);
+    const uint8_t fmt = wantsKeyFormat(l) ? kFormatKeys : kFormat;
+    const int per = perPartFor(fmt);
+    const size_t ib = itemBytesFor(fmt);
+    int parts = l.empty() ? 1 : static_cast<int>((l.size() + per - 1) / per);
     std::vector<std::vector<uint8_t>> out;
     for (int p = 0; p < parts; ++p) {
-        std::vector<uint8_t> d = {kFormat, static_cast<uint8_t>(parts), static_cast<uint8_t>(l.size()), 0};
+        std::vector<uint8_t> d = {fmt, static_cast<uint8_t>(parts), static_cast<uint8_t>(l.size()),
+                                  static_cast<uint8_t>(fmt == kFormatKeys ? kItemBytes2 : 0)};
         for (int i = 0; i < 4; ++i) d.push_back(static_cast<uint8_t>(f >> (8 * i)));
-        for (size_t i = static_cast<size_t>(p) * kPerPart; i < l.size() && i < static_cast<size_t>(p + 1) * kPerPart; ++i) {
-            uint8_t b[8];
+        for (size_t i = static_cast<size_t>(p) * per; i < l.size() && i < static_cast<size_t>(p + 1) * per; ++i) {
+            uint8_t b[12] = {};
             std::memcpy(b, &l[i].hash, 4);
             std::memcpy(b + 4, &l[i].variant, 4);
-            d.insert(d.end(), b, b + 8);
+            if (fmt == kFormatKeys) std::memcpy(b + 8, &l[i].cat, 4);
+            d.insert(d.end(), b, b + ib);
         }
         out.push_back(std::move(d));
     }
@@ -80,18 +98,26 @@ struct Part {
     List items;
 };
 
-// A later format is not read; a part that does not add up is refused.
+// Format 1 and 2; a later format is not read; a part that does not add up is refused.
 inline bool readPart(const std::vector<uint8_t>& d, Part& p) {
-    if (d.size() < kHeader || d[0] != kFormat || d[1] < 1 || d[1] > kParts || d[2] > kMax) return false;
-    size_t n = (d.size() - kHeader) / 8;
-    if ((d.size() - kHeader) % 8 || n > static_cast<size_t>(kPerPart)) return false;
+    if (d.size() < kHeader || d[1] < 1 || d[1] > kParts || d[2] > kMax) return false;
+    const uint8_t fmt = d[0];
+    if (fmt != kFormat && fmt != kFormatKeys) return false;
+    const size_t hdr = kHeader;
+    const size_t ib = itemBytesFor(fmt);
+    size_t n = (d.size() - hdr) / ib;
+    if ((d.size() - hdr) % ib || n > static_cast<size_t>(perPartFor(fmt))) return false;
+    if (fmt == kFormatKeys && d[3] != kItemBytes2) return false;
     p.parts = d[1];
     p.total = d[2];
     std::memcpy(&p.fold, d.data() + 4, 4);
     p.items.resize(n);
     for (size_t i = 0; i < n; ++i) {
-        std::memcpy(&p.items[i].hash, d.data() + kHeader + 8 * i, 4);
-        std::memcpy(&p.items[i].variant, d.data() + kHeader + 8 * i + 4, 4);
+        const uint8_t* at = d.data() + hdr + ib * i;
+        std::memcpy(&p.items[i].hash, at, 4);
+        std::memcpy(&p.items[i].variant, at + 4, 4);
+        p.items[i].cat = fmt == kFormatKeys ? 0 : 0;
+        if (fmt == kFormatKeys) std::memcpy(&p.items[i].cat, at + 8, 4);
     }
     return true;
 }
@@ -126,6 +152,22 @@ struct Assembler {
 
 // How many items of `want` `worn` lacks (an item with another variant counts as lacking).
 inline int missing(const List& want, const List& worn) {
+    int n = 0;
+    for (const Item& w : want) {
+        bool found = false;
+        for (const Item& x : worn)
+            if (x.samePiece(w)) {
+                found = true;
+                break;
+            }
+        if (!found) ++n;
+    }
+    return n;
+}
+
+// 1:1 check when categories were sent (Kerosene-style); falls back to missing().
+inline int missingStrict(const List& want, const List& worn) {
+    if (!wantsKeyFormat(want)) return missing(want, worn);
     int n = 0;
     for (const Item& w : want) {
         bool found = false;

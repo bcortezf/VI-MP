@@ -22,6 +22,10 @@
 // on us set on our health), GPL-3.0-or-later, Copyright (c) the ReVIvedMP contributors.
 // Changed: written in C++ for VI:MP's client; hits go through the server as blobs (docs/PROTOCOL.md, PvP) with its
 // rule; only player copies are tracked.
+// A blow taken is felt (`blowFelt`, melee_react): the cry and the push are taken from Cookie Trainer
+// (https://github.com/sn7d/Cookie-Trainer, commit 4dc049c, src/animals.cpp, `hit`: PLAY_PAIN and APPLY_FORCE_TO_ENTITY
+// with its arguments), MIT, Copyright (c) 2026 Cookiecodes (third_party/licenses/Cookie-Trainer-LICENSE.txt).
+// Changed: on our own ped when another player's blow comes as a HURT, away from their copy, with a smaller force.
 #pragma once
 
 void aimPoint(float out[3]);
@@ -153,6 +157,42 @@ void hello() {
     if (g_cfg.copyTarget || g_cfg.damageSync) sendBlob(KIND_HELLO_COMBAT, {});
 }
 
+// melee_react=1: a blow taken (fists or a melee weapon) is felt: a cry of pain and a small push away from who hit us, as
+// Cookie Trainer lands an animal's bite (PLAY_PAIN, APPLY_FORCE_TO_ENTITY). Both looked up first and guarded.
+constexpr uint64_t kPlayPain = 0xFC75A31343651E99ull, kApplyForce = 0xCCC0F63B0EA170A2ull;
+bool guardedPain(Ped me) {
+    __try {
+        vh::invoke<void>(kPlayPain, me, 1, 0.0f, FALSE, FALSE);  // PLAY_PAIN
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedPush(Ped me, Vector3 force) {
+    __try {
+        vh::invoke<void>(kApplyForce, me, 1, force, Vector3{}, 0, FALSE, TRUE, TRUE, FALSE, TRUE);  // APPLY_FORCE_TO_ENTITY
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void blowFelt(Ped me, Entity by, int dmg) {
+    static int pain = -1, push = -1;  // -1 not looked up, 0 off, 1 on
+    if (g_cfg.meleeReact <= 0) return;
+    if (pain < 0) pain = nativeExists(kPlayPain) ? 1 : 0;
+    if (push < 0) push = nativeExists(kApplyForce) ? 1 : 0;
+    if (pain == 1 && !guardedPain(me)) {
+        pain = 0;
+        logf("combat: PLAY_PAIN faulted (guarded): no cry on a blow from now on");
+    }
+    if (push != 1 || !by.valid() || PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) return;
+    Vector3 a = ENTITY::GET_ENTITY_COORDS(by, FALSE), b = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    float dx = b.x - a.x, dy = b.y - a.y, l = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+    float f = dmg >= 40 ? 8.0f : 4.0f;  // a hard blow pushes harder
+    Vector3 force{};
+    force.x = dx / l * f, force.y = dy / l * f, force.z = f * 0.25f;
+    if (!guardedPush(me, force)) {
+        push = 0;
+        logf("combat: APPLY_FORCE_TO_ENTITY faulted (guarded): no push on a blow from now on");
+    }
+}
+
 void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
     if (b.size() < 12) return;
     uint16_t from, dmg;
@@ -178,9 +218,13 @@ void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
         setHealth(me, before - dmg, by);
     }
     g_hurtSinceGuard += dmg;
+    uint32_t w32 = static_cast<uint32_t>(weapon & 0xFFFFFFFFull);
+    bool blow = w32 && combat::isMelee(arm::normalize(w32));
+    if (blow) blowFelt(me, by, dmg);
     if (often(g_n.hurts))
-        logf("combat: hurt by player %u (%s): %u damage, weapon 0x%llX, health %d before (%u so far)", from,
-             f != g_remotes.end() ? f->second.name.c_str() : "?", dmg, (unsigned long long)weapon, before, g_n.hurts);
+        logf("combat: hurt by player %u (%s): %u damage, weapon 0x%llX%s, health %d before (%u so far)", from,
+             f != g_remotes.end() ? f->second.name.c_str() : "?", dmg, (unsigned long long)weapon,
+             blow ? (g_cfg.meleeReact ? " (a blow: felt)" : " (a blow)") : "", before, g_n.hurts);
 }
 
 // Blobs 16 and 18; false: not one of these.
@@ -236,6 +280,7 @@ void noteMe(Ped me, uint64_t now) {
         m.pos[0] = c.x, m.pos[1] = c.y, m.pos[2] = c.z;
         m.weapon = arm::normalize(currentWeapon(me));
         m.inVehicle = PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) != 0;
+        m.melee = g_melee.on;  // animsync.h: IS_PED_IN_MELEE_COMBAT, checked 10 times a second
         if (PED::IS_PED_SHOOTING(me)) {
             m.shot = true;
             aimPoint(m.to);
@@ -324,6 +369,7 @@ void step(Ped me, uint64_t now) {
     cfg.death = g_cfg.deathSync;
     cfg.respawnMs = kRespawnMs;
     cfg.byMe = g_cfg.damageByMe;
+    cfg.meleeBlame = g_cfg.meleeBlame;
     for (auto& [id, rm] : g_remotes) {
         if (id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
         Track& t = track(id, rm.ped);
@@ -373,6 +419,7 @@ void step(Ped me, uint64_t now) {
             std::vector<uint8_t> body(12);
             uint16_t target = id, dmg = static_cast<uint16_t>(o.damage);
             uint64_t w = o.byCar ? 0 : weapon;
+            if (!w && o.melee) w = arm::kUnarmed;  // fists: the victim's game takes it as a blow (APPLY_DAMAGE_TO_PED, the flinch)
             std::memcpy(body.data(), &target, 2);
             std::memcpy(body.data() + 2, &dmg, 2);
             std::memcpy(body.data() + 4, &w, 8);
@@ -381,7 +428,7 @@ void step(Ped me, uint64_t now) {
             g_n.damage += dmg;
             if (often(g_n.hits))
                 logf("combat: hit player %u (%s): %d damage by %s (damage record named us: %s; %u hits, %u damage so far)", id,
-                     rm.name.c_str(), o.damage, o.byCar ? "our car" : "our weapon", o.recorded ? "yes" : "no", g_n.hits, g_n.damage);
+                     rm.name.c_str(), o.damage, o.byCar ? "our car" : o.melee ? "our blow" : "our weapon", o.recorded ? "yes" : "no", g_n.hits, g_n.damage);
         }
     }
 }

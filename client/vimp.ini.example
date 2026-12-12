@@ -182,6 +182,9 @@ veh_look=1
 veh_parts=1
 veh_burnout=1
 veh_lights=1
+; veh_paint=1: sync custom paint mod items (PAINT1/PAINT2; Kerosene vehcustom). veh_siren=1: send siren flag and fit police parts on copies.
+veh_paint=1
+veh_siren=0
 
 ; weapon_give=1: the weapon another player holds is given to their copy here (into its inventory, 120 rounds, with
 ; the game's own function, checked against the dump first), drawn, and put away when they hold none; a weapon this
@@ -206,6 +209,8 @@ outfit_body=1
 ; bodies (the game's own add, checked against the dump first). The game fills that list for its two lead characters
 ; only and drops every other such item: without it a copy wore 13 to 17 of its player's 33 items. 0: list left alone.
 outfit_allow=1
+; outfit_mode=0: dress copies with the outfit pool (default). 1: Kerosene MetaPed inventory dress. 2: pool first, metaped if still partial.
+outfit_mode=0
 
 ; PvP (docs/PROTOCOL.md, "PvP"). The server decides who may hurt whom (vimp_pvp in its server.cfg; /passive, /pvp).
 ; copy_target=1: copies of other players join the civilians' group, so they can be aimed at (a story character's
