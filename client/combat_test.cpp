@@ -119,7 +119,9 @@ void deaths() {
     check(o.killed && g.hp <= 0, "its player dies: the copy is killed here");
     check(!t.update(g, cfg, b, 0, true, 5000).respawn && !t.update(g, cfg, b, 0, true, 5000).killed, "and stays down while its player is dead");
     check(!t.update(g, cfg, b, 200, false, 6000).respawn, "its player alive again: not at once");
-    check(t.update(g, cfg, b, 200, false, 6000 + cfg.respawnMs).respawn, "but after a while: made again");
+    check(!t.update(g, cfg, b, 200, false, 6000 + cfg.respawnAfterDeathMs - 1).respawn, "nor before respawn_ms");
+    check(t.update(g, cfg, b, 200, false, 6000 + cfg.respawnAfterDeathMs).respawn, "but respawn_ms after its respawn: made again");
+    check(cfg.respawnAfterDeathMs < cfg.respawnMs, "a respawn comes back sooner than a copy that died here alone");
     // Dead here from something else (a car, an explosion) while its player lives: made again too.
     Stub h;
     combat::HealthTrack th;

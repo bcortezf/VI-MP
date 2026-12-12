@@ -453,7 +453,9 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
 // ---- 5. punches ---------------------------------------------------------------------------------
 // Ours: when we start or stop a melee fight (IS_PED_IN_MELEE_COMBAT) or change whom we fight, an EVENT_MELEE with
 // the target's net id (0: no one we know), our weapon and where we are. Checked 10 times a second.
-struct OurMelee { bool on = false; uint16_t target = 0; uint64_t last = 0; bool broken = false; int sent = 0; } g_melee;
+// While a fight lasts, it is said again every 4 s: a receiver ends a fight it heard nothing of for 8 s, and a hold of
+// 9 s was ended there before its real end came (12-12, 11:34).
+struct OurMelee { bool on = false; uint16_t target = 0; uint64_t last = 0; bool broken = false; int sent = 0; uint64_t saidAt = 0; } g_melee;
 
 bool guardedMelee(Ped me, bool& in, Entity& target) {
     __try {
@@ -484,7 +486,9 @@ void meleeOurs(Ped me, uint64_t now) {
         return;
     }
     uint16_t target = in ? netOfPed(t) : 0;
-    if (in == g_melee.on && (!in || target == g_melee.target)) return;
+    bool again = in && g_melee.on && target == g_melee.target && now - g_melee.saidAt >= 4000;
+    if (!again && in == g_melee.on && (!in || target == g_melee.target)) return;
+    g_melee.saidAt = now;
     anim::Melee m;
     m.phase = in ? 1 : 0;
     m.target = target;
@@ -495,6 +499,7 @@ void meleeOurs(Ped me, uint64_t now) {
     m.pos[2] = c.z;
     pushEvent(anim::EVENT_MELEE, anim::meleeData(m), now);
     ++g_melee.sent;
+    if (again) return;  // the same fight, said again: no log line
     logf("melee: ours %s, target %s (entity %s), weapon 0x%llX", in ? (g_melee.on ? "changes target" : "starts") : "ends",
          target ? ("#" + std::to_string(target)).c_str() : "none", t.valid() ? "known" : "none", (unsigned long long)m.weapon);
     g_melee.on = in;
@@ -505,6 +510,11 @@ void meleeOurs(Ped me, uint64_t now) {
 void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t now) {
     anim::Melee m;
     if (!anim::readMelee(d, m)) return;
+    if (rm.meleeOn && m.phase && m.target == rm.melee.target) {  // the same fight, said again (every 4 s): still on
+        rm.meleeAt = now;
+        return;
+    }
+    rm.meleeFacedSaid = false;
     logf("melee: player %u (%s) %s, target %s, weapon 0x%llX%s", id, rm.name.c_str(), m.phase ? "fights" : "stops fighting",
          m.target ? ("#" + std::to_string(m.target) + (m.target == g_myId ? " (us)" : "")).c_str() : "none",
          (unsigned long long)m.weapon, g_cfg.meleeSync ? "" : " (melee_sync=0: not played)");
@@ -545,6 +555,23 @@ bool meleeRemote(uint16_t id, Remote& rm, uint64_t now) {
         if (f != g_remotes.end() && f->second.kind == ENTITY_PLAYER && f->second.spawned) target = f->second.ped;
     }
     if (!target.valid() || !ENTITY::DOES_ENTITY_EXIST(target)) return false;
+    // melee_at_us=0 (default): a copy fighting us is not given the game's fighting AI. In a session of 12-12 (11:33)
+    // such an AI grabbed a player and killed him for real, while its player was only holding him; copy_hit_guard
+    // gives health back but cannot undo a death. Their real blows still come as HURT. The copy faces us and goes on
+    // following its pose. A fight between two copies is still played (it hurts no one real). 1: the AI, as before.
+    if (rm.melee.target == g_myId && !g_cfg.meleeAtUs) {
+        if (rm.meleeTasked && pedOrdersOk(rm.ped)) TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
+        rm.meleeTasked = 0;
+        Vector3 a = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE), b = ENTITY::GET_ENTITY_COORDS(target, FALSE);
+        if (std::hypot(b.x - a.x, b.y - a.y) < 4.0f)
+            ENTITY::SET_ENTITY_HEADING(rm.ped, std::atan2(-(b.x - a.x), b.y - a.y));  // radians in this build
+        if (!rm.meleeFacedSaid) {
+            rm.meleeFacedSaid = true;
+            logf("melee: player %u (%s) fights us: its copy faces us, no fighting AI here (melee_at_us=0); its hits come as HURT",
+                 id, rm.name.c_str());
+        }
+        return false;
+    }
     if (rm.meleeTasked && now - rm.meleeTasked < 2000) return true;
     if (!pedOrdersOk(rm.ped)) return false;
     bb(id, "combat", nullptr, static_cast<float>(rm.melee.target));
