@@ -18,10 +18,6 @@ model=auto
 fallback_model=32EDCFD0174003E8
 ; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
 move=lead
-; nudge (lead): each frame the copy slides this part of its gap per second toward where its player is, a few cm, the walk
-; animation still playing. The faster walk animation gave the copy no ground in the game (1.3 m behind at its player's
-; speed); 1.5 halves the gap in follow_test. 0: off, as before 0.2.7-beta.5. [moving: ... nudged N]
-nudge=1.5
 ; Name tags over remote players (1/0) and how high above their position.
 tags=1
 tag_height=1.0

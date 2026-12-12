@@ -144,7 +144,6 @@ struct Settings {
     int taskMs = 0;                          // task_ms: a new walk order this often (0: follow.h's 200 ms)
     float minRate = 0.8f;                    // min_rate: lead's slowest walk animation while ahead
     float retaskDeg = 0.0f;                  // retask_deg: lead gives a new walk order only past this turn (0: every 200 ms)
-    float nudge = 1.5f;                      // nudge: lead slides the ped this part of its gap per second (0 off, as before)
     float maxRate = 1.4f;                    // max_rate: lead's fastest walk animation while catching up (1.6 crashed the game while sprinting)
     bool blendAsSpeed = false;               // blend_as=speed (see drive)
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
@@ -520,9 +519,6 @@ void loadSettings() {
     }
     g_cfg.leadMs = std::atoi(iniString("lead_ms", "700").c_str());
     g_cfg.forceGait = iniString("force_gait", "0") == "1";
-    // 1.5 by default: the walk animation's rate gave the copy no ground (1.3 m behind at its sender's 1.9 m/s with the
-    // rate at 1.4). follow_test with a ped like that: 0.51 m off on average, 3.2 m at most; nudged 1.5: 0.19 and 1.1.
-    g_cfg.nudge = static_cast<float>(std::atof(iniString("nudge", "1.5").c_str()));
     g_cfg.retaskDeg = static_cast<float>(std::atof(iniString("retask_deg", "0").c_str()));
     g_cfg.minRate = static_cast<float>(std::atof(iniString("min_rate", "0.8").c_str()));
     g_cfg.taskMs = std::atoi(iniString("task_ms", "0").c_str());
@@ -830,7 +826,7 @@ struct Remote {
     // - ahead) and beside it, how often it was placed part of the way, and the walk animation's rate. Says whether
     // a copy that is "off" lags, runs ahead or cuts corners.
     struct MoveStats {
-        int n = 0, places = 0, rateN = 0, nudges = 0;
+        int n = 0, places = 0, rateN = 0;
         double behindSum = 0, besideSum = 0, rateSum = 0;
     } diagMove;
     bool keptIn = false;                  // enter_keep: seated before its sender, left in (logged once)
@@ -3471,7 +3467,6 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     fk.maxRate = g_cfg.maxRate;
     fk.minRate = g_cfg.minRate;
     if (g_cfg.taskMs > 0) fk.taskEveryMs = static_cast<uint32_t>(g_cfg.taskMs);
-    fk.nudgeRate = g_cfg.nudge;
     fk.retaskTurnDeg = g_cfg.retaskDeg;
     follow::Target tg{};
     for (int i = 0; i < 3; ++i) {
@@ -3491,8 +3486,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     float curA[3] = {cur.x, cur.y, cur.z}, curV[3] = {0, 0, zVel};
     follow::Step o = follow::step(g_cfg.move, fk, rm.follow, tg, curA, curV, now);
     if (o.place) {
-        if (o.nudged) ++rm.diagMove.nudges;
-        else ++rm.diagMove.places;
+        ++rm.diagMove.places;
         bool full = o.err > fk.teleportM || g_cfg.move == follow::SET;
         bool fromFar = o.err > fk.teleportM;
         if (fromFar && g_cfg.placeClear) {
@@ -4096,8 +4090,8 @@ uint32_t g_resentSeen = 0;
 std::string moveText(const Remote::MoveStats& m) {
     if (!m.n) return "";
     char b[160];
-    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, nudged %d, rate %.2f", m.behindSum / m.n,
-                  m.besideSum / m.n, m.places, m.nudges, m.rateN ? m.rateSum / m.rateN : 0.0);
+    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n,
+                  m.besideSum / m.n, m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
     return b;
 }
 
