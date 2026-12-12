@@ -363,14 +363,61 @@ fn a_claimed_vehicle_is_shared_and_goes_with_its_owner() {
     let ida = w.id(a);
     let r = &w.cl[b].remotes[&car];
     assert_eq!((r.owner, r.kind), (ida, ENTITY_VEHICLE));
-    // A leaves: both A and the car go.
-    for _ in 0..3 {
+    // A leaves: both A and the car go. (BYE is not resent: with 30 % loss, 3 of them all went missing 1 time in 37,
+    // and which ones depends on every datagram before; 8 make that about 1 in 15,000.)
+    for _ in 0..8 {
         let bye = w.cl[a].bye();
         w.net.send(w.now, a + 1, SERVER, bye);
     }
     w.dead[a] = true;
     w.run(5000, |_| {});
     assert!(w.cl[b].remotes.is_empty(), "{:?}", w.cl[b].remotes.keys().collect::<Vec<_>>());
+}
+
+/// How old, on average, the newest pose of A that B holds is, and how long A's events take to reach B (sender's
+/// clock to B's), over an internet-like network (25 ms each way, up to 20 ms of jitter, `loss`).
+fn freshness(instant: bool, loss: f64, seed: u64) -> (f64, f64) {
+    let cond = Conditions { loss, duplicate: 0.0, delay_ms: 25, jitter_ms: 20 };
+    let mut w = World::new(cond, seed);
+    w.core.cfg.relay_instant = instant;
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    w.run(3000, |w| w.walk(a, at(0.0)));
+    let ida = w.id(a);
+    let (mut age, mut n, mut ev, mut m, mut seen) = (0u64, 0u64, 0u64, 0u64, w.cl[b].events.len());
+    w.run(20_000, |w| {
+        w.walk(a, at(0.0));
+        if w.now % 170 == 0 {
+            let l = w.local(a);
+            w.cl[a].event(ida, EVENT_SHOOT, vec![0; 12], l);
+        }
+        let Some(st) = w.cl[b].server_now(w.local(b)) else { return };
+        if let Some(last) = w.cl[b].remotes.get(&ida).and_then(|r| r.timeline.last_t()) {
+            age += st.wrapping_sub(last) as u64;
+            n += 1;
+        }
+        for e in &w.cl[b].events[seen..] {
+            ev += st.wrapping_sub(e.1) as u64;
+            m += 1;
+        }
+        seen = w.cl[b].events.len();
+    });
+    (age as f64 / n.max(1) as f64, ev as f64 / m.max(1) as f64)
+}
+
+#[test]
+fn instant_relay_gets_poses_and_events_there_sooner() {
+    let (tick_pose, tick_ev) = freshness(false, 0.0, 11);
+    let (inst_pose, inst_ev) = freshness(true, 0.0, 11);
+    let (tick_pose_l, tick_ev_l) = freshness(false, 0.05, 12);
+    let (inst_pose_l, inst_ev_l) = freshness(true, 0.05, 12);
+    eprintln!(
+        "newest pose age / event delay, ms: tick {tick_pose:.0} / {tick_ev:.0}, instant {inst_pose:.0} / {inst_ev:.0}; \
+         with 5 % loss: tick {tick_pose_l:.0} / {tick_ev_l:.0}, instant {inst_pose_l:.0} / {inst_ev_l:.0}"
+    );
+    // The sim sends its poses on the tick's own 50 ms grid, so a pose waits less for the tick here than in a game.
+    assert!(inst_pose + 8.0 < tick_pose, "poses: instant {inst_pose:.0} ms, tick {tick_pose:.0} ms");
+    assert!(inst_ev + 15.0 < tick_ev, "events: instant {inst_ev:.0} ms, tick {tick_ev:.0} ms");
+    assert!(inst_ev_l + 30.0 < tick_ev_l, "events with loss: instant {inst_ev_l:.0} ms, tick {tick_ev_l:.0} ms");
 }
 
 /// A real recording (Larp 1, walking, running, a car) through the server, as B would draw it
@@ -1147,6 +1194,49 @@ mod handover {
         w.run(10_000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
         assert_eq!(w.core.seat_holder(car, 0), None);
         assert_eq!(w.cl[a].seats.get(&(car, 0)), None);
+    }
+
+    #[test]
+    fn a_jack_takes_the_seat_and_tells_the_one_pulled_out() {
+        let xs = [0.0, 4.0, 100.0];
+        let (mut w, ids, car) = setup(Conditions::bad(0.10), 8, &xs);
+        let (a, b, d) = (ids[0], ids[1], ids[2]);
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.core.seat_holder(car, -1), Some(ida), "A sits at the wheel");
+        w.cl[d].request_seat_jack(car, -1); // 100 m away: too far
+        w.cl[b].request_seat_jack(car, -1); // B pulls A out
+        // A's game names the wheel a while longer (its ped is still getting out): it does not take it back.
+        w.run(2000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.cl[d].refused_seats, vec![(car, -1, 0, blob::SEAT_TOO_FAR)]);
+        assert_eq!(w.cl[a].jacked, vec![(car, -1, idb)], "A is told who took its seat");
+        assert!(w.cl[b].refused_seats.is_empty());
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb));
+        assert_eq!(w.core.vehicle_owner(car).map(|o| o.0), Some(idb), "the new driver drives it");
+        assert!(w.cl[b].driving.contains_key(&car));
+        // A is out (no vehicle) and B sits there: B keeps it.
+        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
+        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(car, -1));
+        w.run(8000, |w| tick(w, &ids, &xs, car, 4.0, &[]));
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb));
+        assert_eq!(w.cl[a].seats.get(&(car, -1)), Some(&idb), "A sees B at the wheel");
+    }
+
+    #[test]
+    fn with_jacking_off_a_jack_is_refused_as_taken() {
+        let xs = [0.0, 4.0];
+        let (mut w, ids, car) = setup(Conditions::PERFECT, 9, &xs);
+        w.core.cfg.jacking = false;
+        let (a, b) = (ids[0], ids[1]);
+        let ida = w.id(a);
+        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        w.cl[b].request_seat_jack(car, -1);
+        w.cl[b].request_seat_jack(car, 0); // a free seat is simply given
+        w.run(1500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.cl[b].refused_seats, vec![(car, -1, ida, blob::SEAT_TAKEN)]);
+        assert!(w.cl[a].jacked.is_empty());
+        assert_eq!(w.core.seat_holder(car, -1), Some(ida));
+        assert_eq!(w.core.seat_holder(car, 0), Some(w.id(b)));
     }
 
     #[test]

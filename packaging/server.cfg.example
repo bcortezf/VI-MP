@@ -36,10 +36,16 @@
 #   teams = /team N groups players and friendly fire is off; off = nobody gets hurt.
 # Players change it with /passive, /pvp, /pvp status (and /team N).
 #set vimp_pvp "on"
+# Whether a player may pull another player out of a car seat and take it (as in the game): on or off.
+# Off: that seat is refused, and the player is sent to a free seat. Default: on.
+#set vimp_jacking "on"
 # Where freeroam players start: x,y,z or x,y,z,heading. Default: the game's own start.
 #set vimp_spawn "0.0,0.0,0.0,0.0"
 # Metres within which players see each other. 50 to 1000. Default: 300.
 #set vimp_range 300
+# How poses and events go on: instant (as they come, the least delay) or tick (with the next snapshot, up to
+# 50 ms later at 20 Hz; as before 0.2.7). Default: instant.
+#set vimp_relay "instant"
 # Snapshots a second the server sends. 10 to 30. Default: 20. (Clients send 20 a second.)
 #set vimp_tick_hz 20
 

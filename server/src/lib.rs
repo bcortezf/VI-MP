@@ -82,6 +82,9 @@ pub const OWNER_REACH: f32 = 150.0;
 pub const SEAT_REACH: f32 = 12.0;
 /// A seat given on request is held this long for the player's VEHICLE node to say they sit there.
 pub const SEAT_HOLD_MS: u64 = 10_000;
+/// After a jack, how long the player pulled out may still name that seat in its VEHICLE node (its game takes a
+/// moment to get its ped out) without taking it back.
+pub const JACK_HOLD_MS: u64 = 6_000;
 /// A vehicle the server keeps (its owner left, no one near could take it) goes after this long.
 pub const KEPT_MS: u64 = 300_000;
 
@@ -101,6 +104,12 @@ pub struct Config {
     pub password: Option<String>,
     /// vimp_pvp: who may hurt whom (`pvp`).
     pub pvp: pvp::Rule,
+    /// vimp_jacking: a player may take a seat from another player (blob::SEAT_REQUEST_JACK). Off: such a request
+    /// is refused as taken, as before.
+    pub jacking: bool,
+    /// vimp_relay instant (default): a pose goes on to the players who see its entity as it comes, and a reliable item
+    /// (an event, a node) as soon as it is queued, not at the next tick (up to 50 ms later at 20 Hz). tick: as before.
+    pub relay_instant: bool,
 }
 
 impl Default for Config {
@@ -114,6 +123,8 @@ impl Default for Config {
             spawn: None,
             password: None,
             pvp: pvp::Rule::default(),
+            jacking: true,
+            relay_instant: true,
         }
     }
 }
@@ -244,6 +255,8 @@ struct Entity {
     fresh: Vec<(u32, Pose)>,
     /// `pose` came after the last tick (it has not been in a snapshot yet).
     fresh_since_tick: bool,
+    /// relay_instant: `pose` already went on to the players who saw the entity when it came (the tick skips it for them).
+    relayed: bool,
     seq: u32,
     /// A MOVE from the owner came since it got the entity: `seq` is its own count.
     seq_known: bool,
@@ -257,6 +270,9 @@ struct Entity {
     /// Who sits where: seat (-1 the driver) -> (player, since when, said by its VEHICLE node rather than only
     /// asked for).
     seats: BTreeMap<i8, (u16, u64, bool)>,
+    /// Seats taken by a jack: seat -> (the player pulled out, until when its VEHICLE node naming that seat is not
+    /// taken as sitting there again; JACK_HOLD_MS).
+    jacked: BTreeMap<i8, (u16, u64)>,
     /// The server keeps it since then (owner 0).
     kept_since: Option<u64>,
 }
@@ -269,6 +285,7 @@ impl Entity {
             pose: None,
             fresh: Vec::new(),
             fresh_since_tick: false,
+            relayed: false,
             seq: 0,
             seq_known: false,
             nodes,
@@ -276,6 +293,7 @@ impl Entity {
             handed_at: None,
             skipped: Vec::new(),
             seats: BTreeMap::new(),
+            jacked: BTreeMap::new(),
             kept_since: None,
         }
     }
@@ -747,15 +765,19 @@ impl Core {
                 let reported = e.handed_at.take().is_some();
                 e.seq = seq;
                 e.seq_known = true;
-                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next.
-                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick) {
+                let instant = self.cfg.relay_instant;
+                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next
+                // (relay_instant: it already went on as it came).
+                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick && !e.relayed) {
                     e.fresh.push(prev);
                     if e.fresh.len() > FRESH_KEPT {
                         e.fresh.remove(0);
                     }
                 }
                 e.fresh_since_tick = true;
+                e.relayed = instant;
                 e.pose = Some((t, pose));
+
                 if reported {
                     e.skipped.clear();
                     let name = self.players[&id].name.clone();
@@ -765,6 +787,15 @@ impl Core {
                     let name = self.players[&id].name.clone();
                     self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
                 }
+                if instant {
+                    // On at once to everyone who sees it (a player who does not yet gets it, with the entity, at the tick).
+                    let to: Vec<SocketAddr> =
+                        self.players.iter().filter(|(&i, p)| i != id && p.sees.contains(&net)).map(|(_, p)| p.addr).collect();
+                    let m = Msg::Snapshot { tick: self.tick, moved: vec![Moved { net, t, pose }] };
+                    for a in to {
+                        self.send(a, &m);
+                    }
+                }
             }
             (Msg::Rel { seq, item }, Some(id)) => {
                 let items = self.players.get_mut(&id).unwrap().rx.on_rel(seq, item);
@@ -772,7 +803,7 @@ impl Core {
                     self.on_item(id, it);
                 }
             }
-            (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack(upto, mask),
+            (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack_at(upto, mask, now),
             (Msg::Bye, Some(id)) => self.drop_player(id, "left"),
             (Msg::VoiceState { channel, listens }, Some(id)) => {
                 let p = self.players.get_mut(&id).unwrap();
@@ -783,6 +814,28 @@ impl Core {
                 self.voice(id, now, seq, flags, range, &channels, &players, data)
             }
             _ => {}
+        }
+        if self.cfg.relay_instant {
+            self.flush_reliable(now, id);
+        }
+    }
+
+    /// relay_instant: the reliable items queued by this datagram (events, nodes, seats) go now, not at the next tick,
+    /// and its sender gets its ack now (its resend wait follows the round trip it measures).
+    fn flush_reliable(&mut self, now: u64, from: Option<u16>) {
+        let mut sends: Vec<(SocketAddr, Msg)> = Vec::new();
+        for (&i, p) in self.players.iter_mut() {
+            for m in p.tx.due(now, 64) {
+                sends.push((p.addr, m));
+            }
+            if Some(i) == from {
+                if let Some(a) = p.rx.take_ack() {
+                    sends.push((p.addr, a));
+                }
+            }
+        }
+        for (a, m) in sends {
+            self.send(a, &m);
         }
     }
 
@@ -1060,8 +1113,12 @@ impl Core {
                         }
                     }
                     blob::KIND_SEAT_REQUEST if p.vehicles => {
-                        if let Some((net, seat, take)) = blob::read_seat_request(&body) {
-                            self.on_seat_request(id, net, seat, take);
+                        if let Some((net, seat, mode)) = blob::read_seat_request_mode(&body) {
+                            if mode == blob::SEAT_REQUEST_JACK {
+                                self.on_jack_request(id, net, seat);
+                            } else {
+                                self.on_seat_request(id, net, seat, mode != blob::SEAT_REQUEST_LEAVE);
+                            }
                         }
                     }
                     blob::KIND_HELLO_COMBAT if !p.combat => {
@@ -1442,8 +1499,15 @@ impl Core {
     /// A player's VEHICLE node: the seats it held elsewhere go free, the one it names is its, and a driver who
     /// takes vehicles becomes the owner (an older client keeps its own vehicle).
     fn on_vehicle_node(&mut self, id: u16, data: &[u8]) {
-        let Some((vnet, seat)) = read_vehicle(data) else { return };
+        let Some((mut vnet, seat)) = read_vehicle(data) else { return };
         let now = self.now;
+        // Just pulled out of that seat by a jack: its game still names it until its ped is out.
+        if let Some(e) = self.entities.get_mut(&vnet) {
+            e.jacked.retain(|_, j| now < j.1);
+            if e.jacked.get(&seat).is_some_and(|j| j.0 == id) {
+                vnet = 0;
+            }
+        }
         let mut news = Vec::new();
         let mut left_driving = Vec::new();
         for (&net, e) in self.entities.iter_mut() {
@@ -1553,6 +1617,43 @@ impl Core {
         }
     }
 
+    /// A player asks to take a seat from the player in it (a jack). With vimp_jacking on and the asker within
+    /// SEAT_REACH, the seat is theirs: the one pulled out is told (blob::SEAT_JACKED, their game gets their ped out),
+    /// everyone who sees the vehicle is told who sits there now, and the wheel makes the asker its owner. A free
+    /// seat is simply given. Otherwise it is refused as an ordinary request would be.
+    fn on_jack_request(&mut self, id: u16, net: u16, seat: i8) {
+        let now = self.now;
+        let holder = self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE).and_then(|e| e.seats.get(&seat).copied());
+        let victim = match holder {
+            Some((h, since, said)) if h != id && self.players.contains_key(&h) && (said || now.saturating_sub(since) < SEAT_HOLD_MS) => h,
+            _ => return self.on_seat_request(id, net, seat, true),
+        };
+        if !self.cfg.jacking {
+            let name = self.who(id);
+            self.log.push(format!("vehicle {net}: seat {seat} refused to {name}: jacking is off (vimp_jacking)"));
+            self.blob_to(id, blob::KIND_SEAT, &blob::seat(net, seat, victim, blob::SEAT_TAKEN));
+            return;
+        }
+        let vp = self.entities.get(&net).and_then(|e| e.pose).map(|p| p.1.pos);
+        let near = match (vp, self.player_pos(id)) {
+            (Some(v), Some(me)) => (me[0] - v[0]).powi(2) + (me[1] - v[1]).powi(2) + (me[2] - v[2]).powi(2) <= SEAT_REACH * SEAT_REACH,
+            _ => false,
+        };
+        if !near {
+            return self.on_seat_request(id, net, seat, true); // refused: too far (or no such vehicle)
+        }
+        let e = self.entities.get_mut(&net).unwrap();
+        e.seats.insert(seat, (id, now, false));
+        e.jacked.insert(seat, (victim, now + JACK_HOLD_MS));
+        let (a, b) = (self.who(id), self.who(victim));
+        self.log.push(format!("vehicle {net}: {a} takes seat {seat} from {b} (a jack)"));
+        self.blob_to(victim, blob::KIND_SEAT, &blob::seat(net, seat, id, blob::SEAT_JACKED));
+        self.seat_news(net, seat, id);
+        if seat == -1 {
+            self.driver_takes(net, id);
+        }
+    }
+
     /// Each tick: hand-overs no one answered, seats asked for and never sat in, vehicles kept too long.
     fn vehicles_step(&mut self, now: u64) {
         let late: Vec<u16> = self
@@ -1628,12 +1729,16 @@ impl Core {
                     continue;
                 }
                 sees.insert(net);
+                // relay_instant: this tick's newest pose already reached the players who saw the entity.
+                let relayed = e.relayed && e.fresh_since_tick && p.sees.contains(&net);
                 // The poses that came since the last tick before the newest, oldest first (the receiver puts each in
                 // time order and ignores a repeat; an older client does the same).
-                for &(ft, fpose) in &e.fresh {
-                    moved.push(Moved { net, t: ft, pose: fpose });
+                if !relayed {
+                    for &(ft, fpose) in &e.fresh {
+                        moved.push(Moved { net, t: ft, pose: fpose });
+                    }
+                    moved.push(Moved { net, t, pose });
                 }
-                moved.push(Moved { net, t, pose });
                 if !p.sees.contains(&net) {
                     // Coming into range: the entity and everything known of it, in that order.
                     p.tx.push(Item::Entity { net, owner: e.owner, kind: e.kind, local: 0 });
@@ -1681,6 +1786,7 @@ impl Core {
         for e in self.entities.values_mut() {
             e.fresh.clear();
             e.fresh_since_tick = false;
+            e.relayed = false;
         }
     }
 }

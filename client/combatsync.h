@@ -60,7 +60,11 @@ Track& track(uint16_t id, Ped ped) {
 }
 combat::Blame g_blame;
 combat::HurtCheck g_hurt;
-struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0, underMin = 0, unconfirmed = 0; } g_n;
+// Damage the server's HURTs gave us since copyHitGuard last looked (APPLY_DAMAGE_TO_PED names the copy as the
+// attacker: that loss is real and stays).
+int g_hurtSinceGuard = 0;
+struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0, underMin = 0, unconfirmed = 0,
+                copyHitsUndone = 0; } g_n;
 constexpr uint64_t kRespawnMs = 1500;  // a copy dead here while its player lives is made again after this (gecko-vimp)
 bool g_deathSaid = false;
 
@@ -173,6 +177,7 @@ void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
     } else {
         setHealth(me, before - dmg, by);
     }
+    g_hurtSinceGuard += dmg;
     if (often(g_n.hurts))
         logf("combat: hurt by player %u (%s): %u damage, weapon 0x%llX, health %d before (%u so far)", from,
              f != g_remotes.end() ? f->second.name.c_str() : "?", dmg, (unsigned long long)weapon, before, g_n.hurts);
@@ -249,8 +254,49 @@ void noteMe(Ped me, uint64_t now) {
     g_blame.note(now, m);
 }
 
+// copy_hit_guard: what a copy's own blows or car take from us here is given back. Their player's game reports its
+// real hits (HIT, then the server's HURT); melee_sync's TASK_COMBAT_PED and a copy's car also hit our ped here, which
+// took it twice.
+void copyHitGuard(Ped me, uint64_t now) {
+    static int lastHp = -1;
+    static Ped lastMe{};
+    if (!g_cfg.copyHitGuard || !me.valid()) {
+        lastHp = -1;
+        return;
+    }
+    if (me != lastMe) {  // a new ped of ours (respawned): its health is its own
+        lastMe = me;
+        lastHp = -1;
+    }
+    int hp = ENTITY::GET_ENTITY_HEALTH(me);
+    bool dead = ENTITY::IS_ENTITY_DEAD(me) != 0;
+    int real = g_hurtSinceGuard;  // the server's hurts: real, kept
+    g_hurtSinceGuard = 0;
+    if (lastHp > 0 && hp < lastHp - real && !dead) {
+        for (auto& [id, rm] : g_remotes) {
+            if (id == kMirrorId || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
+            if (!ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(me, rm.ped, TRUE, TRUE)) continue;
+            int keep = lastHp - real;
+            setHealth(me, keep, Entity{});
+            ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(me);
+            if (often(++g_n.copyHitsUndone))
+                logf("combat: %s %u (%s) took %d health from us here: given back (its player's game reports its real hits; "
+                     "%u so far)", rm.kind == ENTITY_VEHICLE ? "the copy of car" : "the copy of player", id, rm.name.c_str(),
+                     keep - hp, g_n.copyHitsUndone);
+            hp = keep;
+            break;
+        }
+    }
+    // A server's HURT names the copy as the attacker (APPLY_DAMAGE_TO_PED): that record is cleared, or any later loss
+    // (a fall, the police) would read as the copy's and be given back.
+    if (real > 0) ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(me);
+    lastHp = dead ? -1 : hp;
+    (void)now;
+}
+
 // Once a frame.
 void step(Ped me, uint64_t now) {
+    copyHitGuard(me, now);
     // A HURT the game's damage did not take: set.
     if (me.valid()) {
         int want = g_hurt.due(ENTITY::GET_ENTITY_HEALTH(me), ENTITY::IS_ENTITY_DEAD(me) != 0, now);

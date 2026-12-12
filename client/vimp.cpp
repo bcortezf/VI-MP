@@ -63,7 +63,7 @@ struct Settings {
     follow::Mode move = follow::LEAD;        // move=lead (default, best in the autotest), blend, task, set
     bool tags = true;
     float tagHeight = 1.0f;
-    int delayMs = 120;                       // interpolation delay (with adaptive_delay: the least)
+    int delayMs = 70;                        // interpolation delay (with adaptive_delay: the least); 120 before 0.2.7-beta.5
     bool adaptiveDelay = true;               // adaptive_delay=1: each sender drawn as far behind as its poses need (jitter.h)
     int delayMaxMs = 400;                    // delay_max_ms: the most adaptive_delay goes to
     float teleportM = 8.0f;
@@ -91,6 +91,8 @@ struct Settings {
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
+    int carLeadMs = 80;                      // car_lead_ms: a remote car aims this far past the shown time (0: as before)
+    int carLeadPastMs = 60;                  // car_lead_past_ms: but at most this far past its newest pose
     float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
     float carSnapLiftMoving = 0.05f;         // car_snap_lift_moving: and moving (over 2 m/s); 0.3 as before lifted it off its wheels
     bool placeOffset = false;                // place_offset=1: remote peds placed with SET_ENTITY_COORDS (~1 m higher), as before
@@ -131,7 +133,7 @@ struct Settings {
     int taskMs = 0;                          // task_ms: a new walk order this often (0: follow.h's 200 ms)
     float minRate = 0.8f;                    // min_rate: lead's slowest walk animation while ahead
     float retaskDeg = 0.0f;                  // retask_deg: lead gives a new walk order only past this turn (0: every 200 ms)
-    float nudge = 0.0f;                      // nudge: lead slides the ped this part of its gap per second (0 off)
+    float nudge = 1.5f;                      // nudge: lead slides the ped this part of its gap per second (0 off, as before)
     float maxRate = 1.4f;                    // max_rate: lead's fastest walk animation while catching up (1.6 crashed the game while sprinting)
     bool blendAsSpeed = false;               // blend_as=speed (see drive)
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
@@ -149,11 +151,17 @@ struct Settings {
     float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
     int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
     bool downSync = false, duckSync = false, climbSync = false;  // stance_sync=1 (all) or down_sync, duck_sync, climb_sync
-    bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
+    int duckDetect = 0;                      // duck_detect: how we tell we crouch: 0 ducking (IS_PED_DUCKING), 1 crouch, 2 height
+    float duckHeight = 0.70f;                // duck_height: duck_detect=height, crouched below this height above the ground
+    bool meleeSync = true;                   // melee_sync: a remote's punches are played (TASK_COMBAT_PED: real AI); 0 off
+    bool duckMoving = false;                 // duck_moving=slide: a crouched copy stays ducked moving too, slid along
+    bool copyHitGuard = true;                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
     std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
+    bool jackSync = true;                    // jack_sync=0: the jack guard sends us to a free seat (the old way)
+    int jackedLeave = 0;                     // jacked_leave: TASK_LEAVE_VEHICLE's flags when another player takes our seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
     // A vehicle's state and look between games (vehsync.h).
@@ -418,6 +426,8 @@ void loadSettings() {
     g_cfg.carCommand = iniString("car_command", "1") != "0";
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
+    g_cfg.carLeadMs = std::clamp(std::atoi(iniString("car_lead_ms", "80").c_str()), 0, 250);
+    g_cfg.carLeadPastMs = std::clamp(std::atoi(iniString("car_lead_past_ms", "60").c_str()), 0, 250);
     g_cfg.carSnapLift = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift", "0.3").c_str())), 0.0f, 1.0f);
     g_cfg.carSnapLiftMoving = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift_moving", "0.05").c_str())), 0.0f, 1.0f);
     g_cfg.placeOffset = iniString("place_offset", "0") == "1";
@@ -447,7 +457,9 @@ void loadSettings() {
     }
     g_cfg.leadMs = std::atoi(iniString("lead_ms", "700").c_str());
     g_cfg.forceGait = iniString("force_gait", "0") == "1";
-    g_cfg.nudge = static_cast<float>(std::atof(iniString("nudge", "0").c_str()));
+    // 1.5 by default: the walk animation's rate gave the copy no ground (1.3 m behind at its sender's 1.9 m/s with the
+    // rate at 1.4). follow_test with a ped like that: 0.51 m off on average, 3.2 m at most; nudged 1.5: 0.19 and 1.1.
+    g_cfg.nudge = static_cast<float>(std::atof(iniString("nudge", "1.5").c_str()));
     g_cfg.retaskDeg = static_cast<float>(std::atof(iniString("retask_deg", "0").c_str()));
     g_cfg.minRate = static_cast<float>(std::atof(iniString("min_rate", "0.8").c_str()));
     g_cfg.taskMs = std::atoi(iniString("task_ms", "0").c_str());
@@ -478,10 +490,20 @@ void loadSettings() {
     {
         bool all = iniString("stance_sync", "0") == "1";
         g_cfg.downSync = iniString("down_sync", all ? "1" : "0") == "1";
-        g_cfg.duckSync = iniString("duck_sync", all ? "1" : "0") == "1";
+        g_cfg.duckSync = iniString("duck_sync", "1") == "1";
+        g_cfg.duckMoving = iniString("duck_moving", "0") == "slide";  // on by default now (a crouched sender's copy ducks)
+        (void)all;
         g_cfg.climbSync = iniString("climb_sync", all ? "1" : "0") == "1";
     }
-    g_cfg.meleeSync = iniString("melee_sync", "0") == "1";
+    // On by default since 0.2.7-beta.5 (punches were not shown at all), with copy_hit_guard: the copy's own blows
+    // take nothing from us, only its player's real hits (HURT) do.
+    g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
+    g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
+    {
+        std::string dd = iniString("duck_detect", "ducking");
+        g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
+        g_cfg.duckHeight = static_cast<float>(std::atof(iniString("duck_height", "0.70").c_str()));
+    }
     {
         std::string cc = iniString("car_controls", "0");
         g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
@@ -489,6 +511,8 @@ void loadSettings() {
     g_cfg.carControlsSend = iniString("car_controls_send", "1") != "0";
     g_cfg.pad = iniString("pad", "");
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
+    g_cfg.jackSync = iniString("jack_sync", "1") != "0";
+    g_cfg.jackedLeave = std::atoi(iniString("jacked_leave", "0").c_str());
     {
         std::string pg = iniString("pending_guard", "1");
         g_cfg.pendingGuard = pg == "0" ? 0 : pg == "watch" ? 2 : 1;
@@ -513,7 +537,7 @@ void loadSettings() {
     g_cfg.shotTask = iniString("shot_task", "0") == "1";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
-    g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
+    g_cfg.delayMs = std::atoi(iniString("delay_ms", "70").c_str());
     g_cfg.adaptiveDelay = iniString("adaptive_delay", "1") != "0";
     g_cfg.delayMaxMs = std::max(g_cfg.delayMs, std::atoi(iniString("delay_max_ms", "400").c_str()));
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
@@ -549,6 +573,9 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, (int)g_cfg.enterKeep, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
+    logf("jack options: jack_sync %d, jacked_leave %d", (int)g_cfg.jackSync, g_cfg.jackedLeave);
+    logf("duck options: duck_detect %s, duck_height %.2f",
+         g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
          "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
@@ -702,7 +729,7 @@ struct Remote {
     // - ahead) and beside it, how often it was placed part of the way, and the walk animation's rate. Says whether
     // a copy that is "off" lags, runs ahead or cuts corners.
     struct MoveStats {
-        int n = 0, places = 0, rateN = 0;
+        int n = 0, places = 0, rateN = 0, nudges = 0;
         double behindSum = 0, besideSum = 0, rateSum = 0;
     } diagMove;
     bool keptIn = false;                  // enter_keep: seated before its sender, left in (logged once)
@@ -964,7 +991,15 @@ struct SeatAsk {
     uint64_t at = 0;
     bool refused = false;      // to act on in the next frame (we need our ped)
     uint64_t refusedAt = 0;
+    bool jack = false;         // asked to take it from the player in it (jack_sync)
 } g_seatAsk;
+// jack_sync: we pull another player's copy out of a seat. Until `until` its VEHICLE node may still name that seat
+// (its game is getting it out): its copy is not put back in.
+struct JackHold { uint16_t net = 0; int8_t seat = 0; uint16_t victim = 0; uint64_t until = 0; } g_jackHold;
+// The jack guard's old way (a free seat) for this vehicle and seat until then: the server refused our jack.
+struct JackRefused { Vehicle veh; int seat = -3; uint64_t until = 0; } g_jackRefused;
+// Another player took our seat (KIND_SEAT, SEAT_JACKED): our ped gets out in the next frame.
+struct Jacked { uint16_t net = 0; int8_t seat = 0; uint16_t by = 0; bool due = false; } g_jacked;
 // The last time our own code stopped us getting into a car (seatStep on a refusal, the jack guard): for the line
 // "seat: enter cancelled ..." to say who did it.
 const char* g_enterStopBy = nullptr;
@@ -1172,6 +1207,14 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
 
 // The server says who sits in a seat, or refuses one we asked for.
 void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t now) {
+    if (result == 4) {  // SEAT_JACKED: `player` took our seat
+        g_jacked = Jacked{net, seat, player, true};
+        logf("seat: player %u took our seat %d of vehicle %u (a jack): we get out", player, seat, net);
+        auto it = g_remotes.find(player);
+        std::string who = it != g_remotes.end() ? it->second.name : "#" + std::to_string(player);
+        kit::chatLine("seat", (who + " took your seat").c_str(), kit::kSun);
+        return;
+    }
     if (result != 0) {
         const char* why = result == 1 ? "taken" : result == 2 ? "too far from it" : "no such vehicle";
         logf("seat: seat %d of vehicle %u refused: %s%s", seat, net, why,
@@ -1369,6 +1412,26 @@ void seatStep(Ped me, uint64_t now) {
         return;
     }
     enterWatch(me, now, v, seat, inCar);
+    if (g_jacked.due) {
+        g_jacked.due = false;
+        Vehicle mine = vehicleFor(g_jacked.net);
+        if (mine.valid() && PED::IS_PED_IN_VEHICLE(me, mine, FALSE, FALSE, FALSE)) {
+            TASK::TASK_LEAVE_VEHICLE(me, mine, g_cfg.jackedLeave, Entity{}, 0, 0);
+            noteEnterStop("seatStep: another player took our seat");
+            logf("seat: getting out of vehicle %u (seat %d taken by #%u), flags %d", g_jacked.net, g_jacked.seat, g_jacked.by,
+                 g_cfg.jackedLeave);
+        } else {
+            logf("seat: vehicle %u: seat %d taken by #%u, and we are not in it here", g_jacked.net, g_jacked.seat, g_jacked.by);
+        }
+    }
+    if (g_seatAsk.refused && g_seatAsk.jack) {
+        // Our jack was refused (jacking off, or an older server): the jack guard sends us to a free seat instead.
+        g_seatAsk.refused = false;
+        g_jackRefused = JackRefused{vehicleFor(g_seatAsk.net), g_seatAsk.seat, now + 5000};
+        g_jackHold = JackHold{};
+        logf("seat: our jack of seat %d of vehicle %u was refused: the jack guard's way (a free seat)", g_seatAsk.seat, g_seatAsk.net);
+        return;
+    }
     if (g_seatAsk.refused) {
         g_seatAsk.refused = false;
         Vehicle asked = vehicleFor(g_seatAsk.net);
@@ -1792,7 +1855,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     }
     case ACK: {
         uint32_t upto = r.get<uint32_t>(), mask = r.get<uint32_t>();
-        if (r.ok) g_relSend.onAck(upto, mask);
+        if (r.ok) g_relSend.onAck(upto, mask, now);
         break;
     }
     default:
@@ -1920,6 +1983,61 @@ std::string flagText(uint8_t f) {
     if (f & F_SWIM) s += "+nada";
     if (f & F_CLIMB) s += "+trepa";
     return s;
+}
+
+// ---- crouching: which native tells it in this build ------------------------------------------------------------
+// IS_PED_DUCKING's name is only inferred in the native table, and in a session (23:08) it never said we crouched.
+// Every change of it, of GET_PED_CROUCH_MOVEMENT (also inferred) and of our height above the ground goes to the log
+// ("crouch: ..."), so one crouch in a game shows which one moves. duck_detect picks what sets the ducking flag:
+// ducking (default, as before), crouch (also GET_PED_CROUCH_MOVEMENT not 0) or height (on foot, below duck_height).
+bool guardedCrouchMove(Ped me, int& out) {
+    __try {
+        out = vh::invoke<int>(0x294D59B6750719B8ull, me, 0);  // GET_PED_CROUCH_MOVEMENT
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedHeightAboveGround(Ped me, float& out) {
+    __try {
+        out = vh::invoke<float>(0x5F709C16F2C4A451ull, me, FALSE);  // GET_ENTITY_HEIGHT_ABOVE_GROUND
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint8_t duckWatch(Ped me, uint8_t f, uint64_t now) {
+    static bool crouchBroken = false, heightBroken = false;
+    static int lastDuck = -1, lastCrouch = -12345, lines = 0;
+    static float lastH = -1;
+    static uint64_t lastLine = 0;
+    int crouch = 0;
+    bool haveCrouch = false;
+    if (!crouchBroken) {
+        haveCrouch = guardedCrouchMove(me, crouch);
+        if (!haveCrouch) {
+            crouchBroken = true;
+            logf("crouch: GET_PED_CROUCH_MOVEMENT failed (guarded): not read again");
+        }
+    }
+    float h = -1;
+    if (!heightBroken && !guardedHeightAboveGround(me, h)) {
+        heightBroken = true;
+        h = -1;
+        logf("crouch: GET_ENTITY_HEIGHT_ABOVE_GROUND failed (guarded): not read again");
+    }
+    bool onFoot = !(f & (F_VEHICLE | F_JUMP | F_FALL | F_CLIMB | F_SWIM));
+    bool duck = (f & F_DUCK) != 0;
+    bool changed = static_cast<int>(duck) != lastDuck || (haveCrouch && crouch != lastCrouch) ||
+                   (onFoot && h > 0 && std::fabs(h - lastH) > 0.15f);
+    if (changed && lines < 80 && now - lastLine >= 200) {
+        ++lines;
+        lastLine = now;
+        logf("crouch: IS_PED_DUCKING %d, GET_PED_CROUCH_MOVEMENT %d%s, height above ground %.2f m, %s%s", (int)duck, crouch,
+             haveCrouch ? "" : " (not read)", h, flagText(f).c_str(), lines == 80 ? " (last crouch line)" : "");
+        lastDuck = duck;
+        lastCrouch = crouch;
+        lastH = h;
+    }
+    if (onFoot && g_cfg.duckDetect == 1 && haveCrouch && crouch != 0) f |= F_DUCK;
+    if (onFoot && g_cfg.duckDetect == 2 && h > 0.05f && h < g_cfg.duckHeight) f |= F_DUCK;
+    return f;
 }
 
 // Models the game would not make this session: spawnPed holds the script up to 300 frames
@@ -2361,6 +2479,18 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
 
 // A remote vehicle: placed on its timeline every frame (position, pitch, roll, heading), with its
 // velocity so it moves between placings.
+// car_lead_ms: a car is steered by its velocity and its physics smooths its way, so it needs no pose on both sides of
+// its moment: it aims car_lead_ms past the time the others are shown at, never more than car_lead_past_ms past its
+// newest pose (a car carried on by its velocity). At 30 m/s each 10 ms is 30 cm nearer where its driver is.
+uint32_t carTime(const Remote& rm, uint64_t now) {
+    uint32_t rt = renderTime(rm, now);
+    if (g_cfg.carLeadMs <= 0 || rm.localClock || rm.samples.empty()) return rt;
+    uint32_t t = rt + static_cast<uint32_t>(g_cfg.carLeadMs);
+    uint32_t cap = rm.samples.back().first + static_cast<uint32_t>(g_cfg.carLeadPastMs);
+    if (tdiff(t, cap) > 0) t = cap;
+    return tdiff(t, rt) > 0 ? t : rt;
+}
+
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         logf("vehicle %u: the game removed our copy; creating it again", id);
@@ -2370,7 +2500,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         return;
     }
     Pose p;
-    if (!poseAt(rm, renderTime(rm, now), p)) return;
+    if (!poseAt(rm, carTime(rm, now), p)) return;
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
     float err = std::sqrt(dx * dx + dy * dy + dz * dz), errH = std::sqrt(dx * dx + dy * dy);
@@ -2542,6 +2672,9 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
     }
     showAgain(id, rm);
     Entity in = pedInSeat(v, rm.seat);
+    // We are pulling it out of that seat (jack_sync): its VEHICLE node is late, it is not put back in.
+    if (g_jackHold.victim == id && g_jackHold.net == rm.vehNet && g_jackHold.seat == rm.seat && now < g_jackHold.until && in != rm.ped)
+        return true;
     if (in != rm.ped && now - rm.lastSeatTry > 1000) {
         bool first = rm.lastSeatTry == 0;
         rm.lastSeatTry = now;
@@ -2937,6 +3070,7 @@ void mirrorReport(uint64_t now) {
     m.since = now;
 }
 
+
 uint64_t currentWeapon(Ped me);
 void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
 void pushControls(uint16_t net, const std::vector<uint8_t>& data);
@@ -3184,7 +3318,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     float curA[3] = {cur.x, cur.y, cur.z}, curV[3] = {0, 0, zVel};
     follow::Step o = follow::step(g_cfg.move, fk, rm.follow, tg, curA, curV, now);
     if (o.place) {
-        ++rm.diagMove.places;
+        if (o.nudged) ++rm.diagMove.nudges;
+        else ++rm.diagMove.places;
         bool full = o.err > fk.teleportM || g_cfg.move == follow::SET;
         bool fromFar = o.err > fk.teleportM;
         if (fromFar && g_cfg.placeClear) {
@@ -3734,9 +3869,9 @@ uint32_t g_resentSeen = 0;
 // "moving: 1.20 m behind, 0.30 m beside, placed 2, rate 1.35": where a moving copy is against its pose this second.
 std::string moveText(const Remote::MoveStats& m) {
     if (!m.n) return "";
-    char b[128];
-    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n, m.besideSum / m.n,
-                  m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
+    char b[160];
+    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, nudged %d, rate %.2f", m.behindSum / m.n,
+                  m.besideSum / m.n, m.places, m.nudges, m.rateN ? m.rateSum / m.rateN : 0.0);
     return b;
 }
 
@@ -3792,9 +3927,9 @@ void diagFrame(Ped me, uint64_t now) {
         uint32_t resent = g_relSend.resent - g_resentSeen;
         g_resentSeen = g_relSend.resent;
         if (g_net.got || g_net.sent)
-            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again | ping %d ms | clock %s %lld ms",
+            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again, resend after %llu ms | ping %d ms | clock %s %lld ms",
                  g_net.sent, (unsigned long long)g_net.sentBytes, g_net.got, (unsigned long long)g_net.gotBytes,
-                 g_relSend.pending.size(), resent, g_clock.rttMs, g_clock.have ? "offset" : "not synced",
+                 g_relSend.pending.size(), resent, (unsigned long long)g_relSend.resendAfter(), g_clock.rttMs, g_clock.have ? "offset" : "not synced",
                  (long long)g_clock.offset);
         g_net = {};
     }
@@ -5182,7 +5317,7 @@ void tickBody() {
         }
         std::memcpy(g_prevPos, p.pos, sizeof g_prevPos);
         g_prevPosT = now;
-        p.flags = stateFlags(me);
+        p.flags = duckWatch(me, stateFlags(me), now);
         // The jump: IS_PED_JUMPING or rising fast on foot (jump_vz); the motion node goes from here too.
         bool jumped = false;
         p.flags = ourMotion(me, p.flags, p.vel[2], now, jumped);
