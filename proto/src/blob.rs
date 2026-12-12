@@ -68,6 +68,14 @@ pub const KIND_PICKUP: u8 = 23;
 /// Server to client: that weapon is gone from the ground, taken by a player (0: it lay too long, or the server
 /// took it) (see `picked`). The taker's game gives the weapon to its own player.
 pub const KIND_PICKED: u8 = 24;
+/// Both ways (empty). Client to server: we can send our log (vimp.ini log_upload=1). Server to client, the answer
+/// of a server that keeps its players' logs (vimp_client_logs on): send it, from its first line, as KIND_LOG.
+pub const KIND_HELLO_LOGS: u8 = 25;
+/// Client to server, after the server's KIND_HELLO_LOGS: the next whole lines of the client's log (UTF-8, `\n` after
+/// each), at most LOG_CHUNK bytes, in order. The server appends them to that player's file.
+pub const KIND_LOG: u8 = 26;
+/// The most a KIND_LOG carries: small, so that a lost piece holds back little of the reliable channel behind it.
+pub const LOG_CHUNK: usize = 1024;
 
 /// The PvP rule in the KIND_HELLO_COMBAT answer.
 pub const PVP_OFF: u8 = 0;

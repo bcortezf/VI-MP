@@ -2380,3 +2380,63 @@ fn routing_buckets_hide_players_in_other_worlds() {
     };
     assert!(sees(ida).is_empty(), "Ana must not see Bob in bucket 3");
 }
+
+/// vimp_client_logs: a game that offers its log is asked for it, and what it sends comes out for its file in order,
+/// with 20 % loss; a game that does not offer it, or a server with it off, gets no ask; over the rate is cut and said.
+#[test]
+fn client_logs_reach_their_file_in_order_with_20_percent_loss() {
+    use vimp_proto::blob;
+    let mut cfg = Config::default();
+    cfg.client_logs = true;
+    let mut w = World::with(cfg, Conditions::bad(0.20), 41);
+    let a = w.add("Ana Ñ/..");
+    let quiet = w.add("Callado");
+    w.cl[a].send_blob(blob::KIND_HELLO_LOGS, &[]);
+    w.run(2_000, |_| {});
+    assert!(w.cl[a].blobs.iter().any(|(k, _)| *k == blob::KIND_HELLO_LOGS), "the server asks for the log");
+    assert!(w.cl[quiet].blobs.iter().all(|(k, _)| *k != blob::KIND_HELLO_LOGS), "nor asks a game that did not offer it");
+    let mut sent = String::new();
+    for i in 0..200 {
+        let chunk = format!("[12:00:{:02}.000] line {i}\x01\n", i % 60);
+        sent.push_str(&chunk.replace('\x01', "?"));
+        w.cl[a].send_blob(blob::KIND_LOG, chunk.as_bytes());
+        w.run(20, |_| {});
+    }
+    w.run(3_000, |_| {});
+    let out = w.core.take_client_logs();
+    let file = &out[0].0;
+    assert!(out.iter().all(|(f, _)| f == file), "one file for the visit");
+    assert!(file.ends_with(&format!("-Ana_____-id{}.log", w.id(a))) && file.matches('/').count() == 1, "{file}");
+    let head = String::from_utf8(out[0].1.clone()).unwrap();
+    assert!(head.starts_with("# VI:MP client log of Ana Ñ/.."), "{head}");
+    let body: String = out[1..].iter().map(|(_, t)| String::from_utf8(t.clone()).unwrap()).collect();
+    assert_eq!(body, sent, "every line, in order, control characters made '?'");
+    // More than CLIENT_LOG_RATE in one second: the rest is dropped, and the next piece says how much.
+    let big = vec![b'x'; blob::LOG_CHUNK];
+    for _ in 0..(vimp_server::CLIENT_LOG_RATE / blob::LOG_CHUNK * 4) {
+        w.cl[a].send_blob(blob::KIND_LOG, &big);
+    }
+    w.run(1_500, |_| {});
+    w.cl[a].send_blob(blob::KIND_LOG, b"after\n");
+    w.run(1_500, |_| {});
+    let text: String = w.core.take_client_logs().iter().map(|(_, t)| String::from_utf8_lossy(t).into_owned()).collect();
+    assert!(text.contains("bytes of this log dropped") && text.ends_with("after\n"), "{}", &text[text.len().saturating_sub(200)..]);
+    // Off (the default): no ask, nothing kept.
+    let mut w = World::new(Conditions::bad(0.0), 42);
+    let b = w.add("Bruno");
+    w.cl[b].send_blob(blob::KIND_HELLO_LOGS, &[]);
+    w.run(1_000, |_| {});
+    w.cl[b].send_blob(blob::KIND_LOG, b"nothing\n");
+    w.run(1_000, |_| {});
+    assert!(w.cl[b].blobs.iter().all(|(k, _)| *k != blob::KIND_HELLO_LOGS));
+    assert!(w.core.take_client_logs().is_empty());
+}
+
+#[test]
+fn utc_dates_and_file_safe_names() {
+    assert_eq!(vimp_server::utc(0), (1970, 1, 1, 0, 0, 0));
+    assert_eq!(vimp_server::utc(1_798_000_000), (2026, 12, 23, 4, 26, 40));
+    assert_eq!(vimp_server::utc(951_782_400), (2000, 2, 29, 0, 0, 0));
+    assert_eq!(vimp_server::file_safe("a b/c\\d..e"), "a_b_c_d__e");
+    assert_eq!(vimp_server::file_safe(""), "player");
+}
