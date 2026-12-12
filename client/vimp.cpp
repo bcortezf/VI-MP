@@ -604,7 +604,28 @@ void sendMsg(const Writer& w) {
 
 // ---- state --------------------------------------------------------------------------------------
 
+// Why another player's shot was not shown here (combatsync.h), counted per copy.
+enum ShotSkip : uint8_t { SKIP_OFF, SKIP_NO_COPY, SKIP_DEAD, SKIP_VEHICLE, SKIP_BAD, SKIP_TOO_SOON, SKIP_LATE, SKIP_N };
+const char* const kShotSkipName[SKIP_N] = {"shot_sync off", "no copy here", "copy dead", "copy in a vehicle", "bad target",
+                                           "under 40 ms after the last", "over 2 s late"};
+
+// What became of another player's weapon, aim and shots on its copy here: in all, and since the last report to the
+// server (the ...New fields; syncreport.h).
+struct SyncCounts {
+    uint32_t got = 0, shown = 0, skipped = 0, fromHand = 0;  // its SHOOT events: arrived, shown, not shown, shown from the gun hand
+    uint32_t skipWhy[SKIP_N] = {};
+    uint32_t gotNew = 0, shownNew = 0, skippedNew = 0;
+    uint32_t shotT = 0, lastShotT = 0;                        // the shot being played and the last one shown (their player's clock)
+    uint32_t aimOrders = 0, aimFailed = 0, aimEnds = 0, gunMisses = 0;
+    uint32_t aimFailedNew = 0;
+    bool gunMiss = false;
+    uint32_t held = 0;                                        // what the copy held at the last report
+    bool compared = false;
+    uint64_t said = 0;                                        // the summary line last written (a sum of the counts)
+};
+
 struct Remote {
+    SyncCounts sync;
     std::string name;
     uint64_t model = 0;
     uint64_t nextTaskCheck = 0;  // task_check
@@ -795,6 +816,8 @@ uint16_t g_nodeVersion = 0;
 std::map<uint16_t, uint16_t> g_controlsVersion;
 int32_t g_sentVeh = -1;            // the VEHICLE node last sent: net << 8 | seat (-1: send again)
 uint64_t g_sentWeapon = ~0ull;     // weapon | aiming << 63
+aim::OwnAim g_ownAim;              // our aim flag as it is sent
+struct OwnShots { uint32_t sent = 0, sentNew = 0, capped = 0; } g_ownShots;  // our SHOOT events (syncreport.h)
 int32_t g_sentHealth = INT32_MIN;  // health | dead << 16
 uint64_t g_lastHealthSent = 0, g_lastShotSent = 0;
 uint8_t g_lastLocalFlags = 0;
@@ -1481,7 +1504,20 @@ void onItem(const Item& it, uint64_t now) {
         auto f = g_remotes.find(it.net);
         if (f == g_remotes.end()) break;
         f->second.events.push_back({it.t, it.event, it.data});
-        while (f->second.events.size() > 32) f->second.events.pop_front();
+        if (it.event == EVENT_SHOOT) {
+            ++f->second.sync.got;
+            ++f->second.sync.gotNew;
+        }
+        while (f->second.events.size() > 32) {
+            // More than its copy plays (no copy here, or it is not driven): the oldest goes, counted if it is a shot.
+            if (f->second.events.front().kind == EVENT_SHOOT) {
+                SyncCounts& sc = f->second.sync;
+                ++sc.skipped;
+                ++sc.skippedNew;
+                ++sc.skipWhy[SKIP_NO_COPY];
+            }
+            f->second.events.pop_front();
+        }
         break;
     }
     default:
@@ -2910,6 +2946,7 @@ namespace {
 #include "outfitsync.h"
 #include "aimsync.h"
 #include "combatsync.h"
+#include "syncreport.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -3019,7 +3056,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     while (!rm.events.empty() && tdiff(rt, rm.events.front().t) >= 0) {
         auto ev = rm.events.front();
         rm.events.pop_front();
-        if (tdiff(rt, ev.t) > 2000) continue;
+        if (tdiff(rt, ev.t) > 2000) {
+            if (ev.kind == EVENT_SHOOT) csync::shotSkipped(id, rm, SKIP_LATE);
+            continue;
+        }
         ++rm.eventsPlayed;
         if (ev.kind == EVENT_JUMP) jumpNow = true;
         if (ev.kind == anim::EVENT_MELEE) meleeEvent(id, rm, ev.data, now);
@@ -3028,7 +3068,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             if (ev.data.size() >= 12) {
                 float at[3];
                 std::memcpy(at, ev.data.data(), 12);
+                rm.sync.shotT = ev.t;
                 csync::shotPlay(id, rm, at, now);  // shot_sync: a bullet of 0 damage from the copy
+            } else if (id != kMirrorId && rm.kind == ENTITY_PLAYER) {
+                csync::shotSkipped(id, rm, SKIP_BAD);
             }
             if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) ++g_mtotal.shotsIn;
             if (rm.shotsLogged++ < 20 && ev.data.size() >= 12) {
@@ -4021,7 +4064,10 @@ void sendStage2(Ped me, uint64_t now) {
     // Weapon in hand, aiming.
     uint64_t weapon = wsync::sendable(me, currentWeapon(me));  // its item hash (weapon_give), 0 for none
     int player = vh::invoke<int>(0x26A8372BB81C7A4Full);                   // GET_PLAYER_INDEX
-    bool aiming = weapon && vh::invoke<BOOL>(0xB41E31626C906982ull, player);  // IS_PLAYER_FREE_AIMING
+    // IS_PLAYER_FREE_AIMING, held through its drops of a frame or two (aim.h, OwnAim).
+    bool aiming = false;
+    if (weapon) aiming = g_ownAim.step(vh::invoke<BOOL>(0xB41E31626C906982ull, player) != 0, now);
+    else g_ownAim.drop();
     uint64_t packedW = (weapon & ~(1ull << 63)) | (aiming ? 1ull << 63 : 0);
     // While aiming, the aim point goes too (21 bytes), 5 times a second: the copy turns to face it.
     static uint64_t lastAimSent = 0;
@@ -4054,12 +4100,20 @@ void sendStage2(Ped me, uint64_t now) {
     }
 
     // Shots: where they went, at most 8 a second. Nothing is hit: the others show them.
-    if (PED::IS_PED_SHOOTING(me) && now - g_lastShotSent >= 120) {
+    static bool wasShooting = false;
+    bool shooting = PED::IS_PED_SHOOTING(me) != 0;
+    if (shooting && !wasShooting && now - g_lastShotSent < 120 && connected) ++g_ownShots.capped;  // faster than 8 a second: not sent
+    wasShooting = shooting;
+    if (shooting && now - g_lastShotSent >= 120) {
         float at[3];
         aimPoint(at);
         std::vector<uint8_t> d(12);
         std::memcpy(d.data(), at, 12);
         if (connected) pushEvent(EVENT_SHOOT, d, now);
+        if (connected) {
+            ++g_ownShots.sent;
+            ++g_ownShots.sentNew;
+        }
         static uint32_t sent = 0;
         if (connected && (++sent <= 8 || (sent & (sent - 1)) == 0))
             logf("shot: ours sent, at %.1f %.1f %.1f (%u so far)", at[0], at[1], at[2], sent);
@@ -4067,6 +4121,8 @@ void sendStage2(Ped me, uint64_t now) {
         g_lastShotSent = now;
         ++g_mtotal.shotsOut;
     }
+
+    syncrep::frame(now, connected);  // what we sent and drew, to the server every 5 s and to the log
 
     // Health, at most 4 times a second.
     int hp = ENTITY::GET_ENTITY_HEALTH(me);

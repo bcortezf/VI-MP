@@ -76,6 +76,54 @@ int main() {
         check(s.check(0, 3200) == true, "a second time");
         check(s.check(0, 4800) == false && !s.checkDue(9000), "not a third: given up");
     }
+    {
+        // A weapon given up on is given again 10 s later, then every 10 s, and drawn once it shows up.
+        State s;
+        s.step(kPistol, 0, facts(true, true, false));
+        check(s.step(kPistol, 5200, facts(true, true, false)) == GAVE_UP && s.wrong(), "given up: the copy is wrong");
+        check(!s.retry(kPistol, 10000), "not tried again before 10 s");
+        check(s.retry(kPistol, 15300) && s.busy(kPistol), "tried again after 10 s");
+        check(s.step(kPistol, 15300, facts(true, true, false)) == GIVE, "given again");
+        check(s.step(kPistol, 15400, facts(true, true, true)) == DRAW && !s.wrong(), "it showed up: drawn, no longer wrong");
+        check(!s.retry(kPistol, 60000), "nothing to try again once drawn");
+        State u;
+        u.step(kPistol, 0, facts(true, true, false));
+        u.step(kPistol, 5200, facts(true, true, false));
+        check(!u.retry(kRifle, 20000) && !u.retry(0, 20000), "only the weapon given up on is tried again");
+        uint64_t now = 5200;
+        for (int i = 0; i < kQuickRetries; ++i) {
+            now += kRetryEvery;
+            check(u.retry(kPistol, now), "a quick retry");
+            u.step(kPistol, now, facts(true, true, false));
+            now += kGiveWait + 1;
+            check(u.step(kPistol, now, facts(true, true, false)) == GAVE_UP, "given up again");
+        }
+        check(!u.retry(kPistol, now + kRetryEvery) && u.retry(kPistol, now + kSlowRetry), "then once a minute");
+    }
+    {
+        // An armed copy's hand is read every 5 s: a weapon the game put away is drawn again, one gone is given again.
+        State s;
+        s.step(kPistol, 0, facts(true, true, true));
+        s.step(kPistol, 16, facts(true, true, true));
+        check(!s.verifyDue(3000), "not while the draw is being checked");
+        check(s.check(kPistol, 1600) == false && !s.stuck, "the draw took");
+        check(!s.verifyDue(6000) && s.verifyDue(6700), "its hand is read 5 s later");
+        check(!s.verify(kPistol, 6700) && !s.verifyDue(7000) && s.verifyDue(11700), "it holds it: read again in 5 s");
+        check(s.verify(0, 11700) && s.redraws == 0 && s.checkDue(13300), "it holds nothing: drawn again and checked");
+        s.lost();
+        check(s.busy(kPistol) && s.step(kPistol, 13400, facts(true, true, false)) == GIVE, "gone from the inventory: given again");
+        State k;
+        k.step(kPistol, 0, facts(true, true, true));
+        k.step(kPistol, 16, facts(true, true, true));
+        k.check(0, 1616);
+        k.check(0, 3200);
+        check(k.check(0, 4800) == false && k.stuck && k.wrong() && !k.verifyDue(99999), "never held after 3 draws: stuck, left alone");
+        check(k.step(kRifle, 5000, facts(true, true, true)) == WAIT && !k.stuck, "until its player holds another");
+        State n;
+        n.step(0xDEADBEEFu, 0, facts(false, true, false));
+        check(n.wrong() && !n.verifyDue(99999) && !n.retry(0xDEADBEEFu, 99999), "an unknown weapon is wrong and left alone");
+    }
+    check(kGiveAmmo[0] == kAmmo && kGiveAmmo[1] == 0xFFFFFFFFu && kGiveAmmo[2] == 0, "a give asks for rounds, then none, then 0");
     printf("%s\n", fails ? "arm_test: FAILED" : "arm_test: all passed");
     return fails ? 1 : 0;
 }

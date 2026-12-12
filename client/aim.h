@@ -141,4 +141,29 @@ inline Action decide(State& s, bool want, const float at[3], bool moving, bool w
     return moving ? AIM_WALK : AIM_STAND;
 }
 
+// Our own aim flag as it is sent. The game's "free aiming" drops for a frame or two several times a second while
+// the aim button is held (seen 2026-12-11: 50 ms off every 300 ms); sent as it is, every drop is a reliable node and
+// the copies lower and raise their weapon. It is held on until it has been off for kAimReleaseMs.
+constexpr uint64_t kAimReleaseMs = 250;
+struct OwnAim {
+    bool out = false;       // what is sent
+    bool raw = false;       // what the game said last
+    uint64_t lastOn = 0;
+    uint32_t blips = 0;     // drops held over (the flag came back in time)
+
+    bool step(bool now_raw, uint64_t now) {
+        if (now_raw) {
+            if (out && !raw) ++blips;
+            lastOn = now;
+            out = true;
+        } else if (out && now - lastOn >= kAimReleaseMs) {
+            out = false;
+        }
+        raw = now_raw;
+        return out;
+    }
+    // No weapon in hand: off at once.
+    void drop() { out = raw = false; }
+};
+
 }  // namespace aim

@@ -51,6 +51,10 @@ pub const KIND_HELLO_COMBAT: u8 = 16;
 pub const KIND_HIT: u8 = 17;
 /// Server to client: another player's shot or blow took health from us (see `hurt`).
 pub const KIND_HURT: u8 = 18;
+/// Client to server, every few seconds: what it sent and what it drew of the others since its last report (see
+/// `sync_report`). The server compares it with what it relayed and logs the differences (`sync` in the server).
+/// An older server ignores it.
+pub const KIND_SYNC_REPORT: u8 = 19;
 
 /// The PvP rule in the KIND_HELLO_COMBAT answer.
 pub const PVP_OFF: u8 = 0;
@@ -316,6 +320,81 @@ pub fn read_hurt(b: &[u8]) -> Option<(u16, u16, u64)> {
     read_hit(b)
 }
 
+/// KIND_SYNC_REPORT's flags for one other player's copy.
+pub const SYNC_SPAWNED: u8 = 1; // the copy exists here
+pub const SYNC_COMPARABLE: u8 = 2; // on foot and read: `held` is what it has in hand
+pub const SYNC_WEAPON_FAILED: u8 = 4; // its player's weapon could not be given to it
+pub const SYNC_PLAYER_AIMS: u8 = 8; // its player aims, as this client knows it
+pub const SYNC_AIM_ON: u8 = 16; // the copy has an aim order
+pub const SYNC_GUN_TASK_MISS: u8 = 32; // since the last report the game said the copy's gun task was off
+pub const SYNC_REPORT_VERSION: u8 = 1;
+
+/// One other player in a KIND_SYNC_REPORT: counts since the last report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncEntry {
+    pub id: u16,
+    /// Its SHOOT events that arrived, were drawn, and were not drawn (copy dead, in a vehicle, too late).
+    pub got: u16,
+    pub shown: u16,
+    pub skipped: u16,
+    /// The weapon item its copy holds (0: nothing), when `SYNC_COMPARABLE`.
+    pub held: u32,
+    pub flags: u8,
+    /// Aim orders the game did not take.
+    pub aim_failed: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncReport {
+    /// Our own SHOOT events sent since the last report.
+    pub sent: u32,
+    pub entries: Vec<SyncEntry>,
+}
+
+/// KIND_SYNC_REPORT: u8 version, u32 sent, u16 count, then per player u16 id, u16 got, u16 shown, u16 skipped,
+/// u32 held, u8 flags, u8 aim_failed.
+pub fn sync_report(r: &SyncReport) -> Vec<u8> {
+    let mut v = vec![SYNC_REPORT_VERSION];
+    v.extend_from_slice(&r.sent.to_le_bytes());
+    v.extend_from_slice(&(r.entries.len() as u16).to_le_bytes());
+    for e in &r.entries {
+        v.extend_from_slice(&e.id.to_le_bytes());
+        v.extend_from_slice(&e.got.to_le_bytes());
+        v.extend_from_slice(&e.shown.to_le_bytes());
+        v.extend_from_slice(&e.skipped.to_le_bytes());
+        v.extend_from_slice(&e.held.to_le_bytes());
+        v.push(e.flags);
+        v.push(e.aim_failed);
+    }
+    v
+}
+
+pub fn read_sync_report(b: &[u8]) -> Option<SyncReport> {
+    if *b.first()? != SYNC_REPORT_VERSION {
+        return None;
+    }
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let sent = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+    let n = u16_at(5)? as usize;
+    if b.len() != 7 + n * 14 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = 7 + i * 14;
+        entries.push(SyncEntry {
+            id: u16_at(o)?,
+            got: u16_at(o + 2)?,
+            shown: u16_at(o + 4)?,
+            skipped: u16_at(o + 6)?,
+            held: u32::from_le_bytes(b.get(o + 8..o + 12)?.try_into().ok()?),
+            flags: *b.get(o + 12)?,
+            aim_failed: *b.get(o + 13)?,
+        });
+    }
+    Some(SyncReport { sent, entries })
+}
+
 /// What a player typed, made fit to show: invalid UTF-8 replaced, control characters (new lines,
 /// colour codes' escapes) turned into spaces, runs of spaces folded, cut to `MAX_CHAT_CHARS`.
 /// None when nothing is left.
@@ -349,6 +428,23 @@ pub fn clean_chat(body: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sync_report_round_trip_and_layout() {
+        let r = SyncReport {
+            sent: 5,
+            entries: vec![SyncEntry { id: 11, got: 8, shown: 7, skipped: 1, held: 0x9FCA_D864, flags: SYNC_SPAWNED | SYNC_COMPARABLE, aim_failed: 2 }],
+        };
+        let b = sync_report(&r);
+        // As client/syncreport.h writes it: u8 version, u32 sent, u16 count, then 14 bytes a player.
+        assert_eq!(b, vec![1, 5, 0, 0, 0, 1, 0, 11, 0, 8, 0, 7, 0, 1, 0, 0x64, 0xD8, 0xCA, 0x9F, 3, 2]);
+        assert_eq!(read_sync_report(&b), Some(r));
+        assert_eq!(read_sync_report(&sync_report(&SyncReport::default())), Some(SyncReport::default()));
+        assert_eq!(read_sync_report(&b[..b.len() - 1]), None, "cut short");
+        let mut other = b.clone();
+        other[0] = 2;
+        assert_eq!(read_sync_report(&other), None, "another version");
+        assert_eq!(read_sync_report(&[]), None);
+    }
     use super::*;
 
     #[test]

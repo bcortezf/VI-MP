@@ -24,7 +24,7 @@ constexpr int kGunTask = 0x152;                                    // the gun ta
 int g_on = -1;  // -1 not checked, 0 off, 1 on
 bool often(uint32_t n) { return n <= 8 || (n & (n - 1)) == 0; }
 bool g_haveWeaponTask = false, g_haveWalkAim = false, g_haveMuzzle = false;
-struct Counts { uint32_t stand = 0, walk = 0, ended = 0, fired = 0, failed = 0, muzzleBone = 0, muzzleAhead = 0, muzzleNone = 0, checks = 0; } g_n;
+struct Counts { uint32_t stand = 0, walk = 0, ended = 0, fired = 0, failed = 0, muzzleBone = 0, muzzleAhead = 0, muzzleNone = 0, checks = 0, misses = 0; } g_n;
 
 bool on() {
     if (g_on >= 0) return g_on == 1;
@@ -174,16 +174,33 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], f
     if (rm.aimCheckAt && now >= rm.aimCheckAt) {
         // Did the order take? The gun task's type is on while a copy aims (ReVIved-MP's a92-07).
         rm.aimCheckAt = 0;
-        if (rm.aimState.on && often(++g_n.checks))
-            logf("aim: player %u (%s): gun task on its copy %d (1: it aims; %s order, %u checks so far)", id, rm.name.c_str(),
-                 gunTaskActive(rm.ped), rm.aimState.walking ? "walking" : "standing", g_n.checks);
+        if (rm.aimState.on) {
+            int active = gunTaskActive(rm.ped);
+            if (often(++g_n.checks) || (!active && often(g_n.misses + 1)))
+                logf("aim: player %u (%s): gun task on its copy %d (1: it aims; %s order, %u checks so far)", id, rm.name.c_str(),
+                     active, rm.aimState.walking ? "walking" : "standing", g_n.checks);
+            if (!active) {
+                // The order did not take, or something ended it (a fall, another task): given again now.
+                ++g_n.misses;
+                ++rm.sync.gunMisses;
+                rm.sync.gunMiss = true;
+                rm.aimState.given = 0;
+                bb(id, "aim-miss");
+            }
+            rm.aimCheckAt = now + 2000;  // looked at again while it aims
+        }
     }
     bool wasOn = rm.aimState.on;
     switch (aim::decide(rm.aimState, want, at, moving, o.task, cur, now)) {
     case aim::AIM_STAND: {
         bb(id, "aim-stand", at);
         bool ok = weaponTask(rm.ped, aim::kModeAim, at, -1, 0);
-        if (!ok) ++g_n.failed;
+        ++rm.sync.aimOrders;
+        if (!ok) {
+            ++g_n.failed;
+            ++rm.sync.aimFailed;
+            ++rm.sync.aimFailedNew;
+        }
         if (!wasOn) rm.aimCheckAt = now + 500;
         if (often(++g_n.stand))
             logf("aim: player %u (%s) aims at %.1f %.1f %.1f, standing: weapon task %s (%u so far)", id, rm.name.c_str(), at[0], at[1], at[2],
@@ -200,7 +217,12 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], f
         }
         bb(id, "aim-walk", goal, blend);
         bool ok = walkAimTask(rm.ped, goal, at, blend);
-        if (!ok) ++g_n.failed;
+        ++rm.sync.aimOrders;
+        if (!ok) {
+            ++g_n.failed;
+            ++rm.sync.aimFailed;
+            ++rm.sync.aimFailedNew;
+        }
         if (!wasOn) rm.aimCheckAt = now + 500;
         if (often(++g_n.walk))
             logf("aim: player %u (%s) aims at %.1f %.1f %.1f, walking to %.1f %.1f: walk-while-aiming task %s (%u so far)", id,
@@ -209,6 +231,8 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], f
     }
     case aim::END:
         bb(id, "aim-end");
+        ++rm.sync.aimEnds;
+        rm.aimCheckAt = 0;
         clearTasks(rm.ped);
         // The walk orders take over again: one now if the copy moves, else the stand order.
         rm.follow.lastIssued = 0;

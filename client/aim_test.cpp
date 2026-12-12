@@ -102,6 +102,17 @@ int main() {
         check(decide(s, false, at, false, false, from, 5016) == NONE, "decide: ... and nothing after");
         check(decide(s, true, at, true, true, from, 6000) == AIM_WALK, "decide: starts aiming while walking");
     }
+    {
+        // Our own aim flag: drops of a frame or two are held over, a real release goes out 250 ms later.
+        OwnAim a;
+        check(!a.step(false, 0) && a.step(true, 100), "own aim: on at once");
+        check(a.step(false, 150) && a.step(false, 190) && a.step(true, 200) && a.blips == 1, "own aim: a 50 ms drop is held over and counted");
+        check(a.step(false, 300) && a.step(false, 449), "own aim: still on 249 ms after the button went up");
+        check(!a.step(false, 450) && a.blips == 1, "own aim: off 250 ms after");
+        check(a.step(true, 500) && a.blips == 1, "own aim: aiming again is not a blip");
+        a.drop();
+        check(!a.out && !a.step(false, 501), "own aim: off at once with no weapon");
+    }
     printf(fails ? "\n%d FAILED\n" : "\nall passed\n", fails);
     return fails ? 1 : 0;
 }
