@@ -81,6 +81,24 @@ int main() {
         in.armed = false;
         check(!wants(in, 5000, at), "wants: no weapon, no aim");
     }
+  // Extrapolation between aim nodes.
+    {
+        Input in;
+        float at[3], prev[3] = {0, 0, 0};
+        in.armed = true;
+        in.aiming = true;
+        in.aimAt[0] = 10;
+        in.aimAt[1] = 0;
+        in.aimAtWhen = 1000;
+        std::memcpy(prev, in.aimAt, 12);
+        prev[0] = 0;
+        uint64_t prevWhen = 800;
+        check(resolvedAt(in, prev, prevWhen, 1100, 80, at) && std::fabs(at[0] - 14.f) < 1e-4f,
+              "resolved: 100 ms after a point, 80 ms extrap along +X (10 + 10 ms at 50 m/s)");
+        check(resolvedAt(in, prev, prevWhen, 1100, 0, at) && at[0] == 10.f, "resolved: extrap 0 is the raw point");
+        in.aiming = false;
+        check(resolvedAt(in, prev, prevWhen, 1100, 80, at) && at[0] == 10.f, "resolved: no extrap after the player stops aiming");
+    }
     // A copy's frames.
     {
         State s;

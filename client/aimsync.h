@@ -159,16 +159,9 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], f
         rm.aimState = aim::State{};
     }
     aim::Input in;
-    in.armed = arm::normalize(rm.weapon) != 0;
-    in.aiming = rm.aiming;
-    in.aimAtWhen = rm.aimAtWhen;
-    in.shotAtWhen = rm.shotAtWhen;
-    for (int i = 0; i < 3; ++i) {
-        in.aimAt[i] = rm.aimAt[i];
-        in.shotAt[i] = rm.shotAt[i];
-    }
+    aim::inputFrom(arm::normalize(rm.weapon) != 0, rm.aiming, rm.aimAt, rm.aimAtWhen, rm.shotAt, rm.shotAtWhen, in);
     float at[3] = {};
-    bool want = aim::wants(in, now, at);
+    bool want = aim::resolvedAt(in, rm.aimPrev, rm.aimPrevWhen, now, g_cfg.aimExtrapMs, at);
     bool moving = !rm.follow.standing && g_haveWalkAim;
     if (want && !moving && !g_haveWeaponTask) want = false;  // standing needs the weapon task
     if (rm.aimCheckAt && now >= rm.aimCheckAt) {

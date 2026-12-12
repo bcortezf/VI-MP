@@ -47,7 +47,12 @@ void report(uint64_t now) {
         if (rm.spawned) flags |= kSpawned;
         if (s.compared) flags |= kComparable;
         if (rm.armPed == rm.ped && rm.arm.wrong()) flags |= kWeaponFailed;
-        if (rm.aiming && rm.aimAtWhen && now - rm.aimAtWhen < aim::kAimFreshMs) flags |= kPlayerAims;
+        {
+            aim::Input ain;
+            aim::inputFrom(arm::normalize(rm.weapon) != 0, rm.aiming, rm.aimAt, rm.aimAtWhen, rm.shotAt, rm.shotAtWhen, ain);
+            float dummy[3];
+            if (aim::wants(ain, now, dummy)) flags |= kPlayerAims;
+        }
         if (rm.aimState.on && rm.aimPed == rm.ped) flags |= kAimOn;
         if (s.gunMiss) flags |= kGunTaskMiss;
         put<uint16_t>(b, id);

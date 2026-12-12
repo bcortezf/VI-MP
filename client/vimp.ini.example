@@ -279,6 +279,9 @@ shot_vehicle=1
 ; that point: the game's weapon task while it stands, the walk-while-aiming task (in place of the walk order, toward
 ; the same goal) while it walks. 0: the copy is only turned to the aim and its weapon stays down.
 aim_sync=1
+; aim_extrap_ms: how far ahead, along the path between the last two aim points, the copy points while its player still
+; aims (the aim point is sent 5 times a second). 0: use only the last point received.
+aim_extrap_ms=80
 ; shot_task=1: an aiming, standing copy fires its own weapon with the weapon task (the game's firing animation and
 ; recoil) instead of our bullet. Its bullet is the game's, so it may hurt here on top of damage_sync. 0 (default).
 shot_task=0
@@ -309,10 +312,11 @@ voice_input_device=
 voice_output_device=
 voice_hud=1
 
-; ---- Developer tools, need dev=1 (or VIMP_DEV=1) ----
-; Without dev=1 every key below is ignored, whatever it says (vimp.log names the ones it skipped), so an old
-; vimp.ini from the tests can't put a copy of you in a normal game. Leave dev=0 to play.
-dev=0
+; ---- Developer tools (need dev=1, or VIMP_DEV=1) ----
+; Without dev=1 every key below is ignored (vimp.log names what it skipped). Leave dev=0 for a normal game.
+; Two-player sync testing: dev=1, observe=1 (no mirror). Or build vimp.asi with cmake -DVIMP_TEST_BUILD=ON for those
+; defaults when the keys are missing.
+dev=1
 ; voice_test_tone=1: a test tone instead of the microphone, talking 3 s of every 5 (see the voice indicator
 ; without speaking).
 ; probe=1: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
@@ -331,4 +335,5 @@ dev=0
 ; vista=1 and top_cam=<m>: a camera from above for the tests. jump_mode=test: each jump way in turn
 ; (6, 7, 8, 9, 5 and 15).
 ;autotest=1
-;observe=1
+; Beside the first remote player; logs sync stats (mirror lines) — for two-player aim/movement tests.
+observe=1

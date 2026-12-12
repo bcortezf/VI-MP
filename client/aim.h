@@ -104,6 +104,36 @@ inline bool wants(const Input& in, uint64_t now, float at[3]) {
     return std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2]);
 }
 
+// Fills in from a remote's weapon node (aim.h has no Remote type).
+inline void inputFrom(bool armed, bool aiming, const float aimAt[3], uint64_t aimAtWhen, const float shotAt[3], uint64_t shotAtWhen,
+                      Input& in) {
+    in.armed = armed;
+    in.aiming = aiming;
+    in.aimAtWhen = aimAtWhen;
+    in.shotAtWhen = shotAtWhen;
+    for (int i = 0; i < 3; ++i) {
+        in.aimAt[i] = aimAt[i];
+        in.shotAt[i] = shotAt[i];
+    }
+}
+
+// Where the copy should point: wants(), then a short extrapolation along the aim path while its player still aims
+// (the weapon node comes 5 times a second; between nodes the crosshair keeps moving).
+inline bool resolvedAt(const Input& in, const float prevAt[3], uint64_t prevWhen, uint64_t now, int extrapMs, float at[3]) {
+    if (!wants(in, now, at)) return false;
+    if (extrapMs <= 0 || !in.aiming || !prevWhen || prevWhen >= in.aimAtWhen) return true;
+    float dt = static_cast<float>(in.aimAtWhen - prevWhen);
+    if (dt < 20.f) return true;
+    float age = static_cast<float>(now > in.aimAtWhen ? now - in.aimAtWhen : 0);
+    float ext = age < static_cast<float>(extrapMs) ? age : static_cast<float>(extrapMs);
+    if (ext <= 0.f) return true;
+    float t = ext / dt;
+    const bool fromAim = in.aimAtWhen && (!in.shotAtWhen || in.aimAtWhen >= in.shotAtWhen);
+    if (!fromAim) return true;
+    for (int i = 0; i < 3; ++i) at[i] += (in.aimAt[i] - prevAt[i]) * t;
+    return std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2]);
+}
+
 struct State {
     bool on = false;       // the copy has an aim order
     bool walking = false;  // ... the walking one

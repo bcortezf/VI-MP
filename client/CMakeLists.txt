@@ -21,6 +21,12 @@ if(VIMP_DIRTY)
 endif()
 add_compile_definitions(VIMP_COMMIT="${VIMP_COMMIT}")
 
+# Optional: dev=1 and observe=1 ini defaults (mirror still off). Official builds leave OFF; sync testing: -DVIMP_TEST_BUILD=ON
+option(VIMP_TEST_BUILD "When ON, dev and observe default to 1 in vimp.ini if unset" OFF)
+if(VIMP_TEST_BUILD)
+  add_compile_definitions(VIMP_TEST_BUILD=1)
+endif()
+
 # vimp.asi's version resource (version.rc.in), from cli/Cargo.toml's version: the one the release is tagged with.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../cli/Cargo.toml" VIMP_VERSION_LINE REGEX "^version *= *\"[^\"]+\"" LIMIT_COUNT 1)
 string(REGEX REPLACE "^version *= *\"([^\"]+)\".*" "\\1" VIMP_VERSION "${VIMP_VERSION_LINE}")

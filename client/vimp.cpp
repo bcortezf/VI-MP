@@ -115,7 +115,12 @@ struct Settings {
     bool voiceHud = true;                    // voice_hud=0: no voice chip and talkers, bottom right
     bool voiceTestTone = false;              // voice_test_tone=1 (dev): a tone instead of the microphone, talking 3 s of 5
     bool scripts = true;                     // scripts=0: do not run the server's resources (no HELLO_SCRIPTS)
-    bool observe = false;                    // observe=1: measure remote players as the mirror is measured, and go near them
+    bool observe =
+#ifdef VIMP_TEST_BUILD
+        true;  // test build: measure remotes unless observe=0
+#else
+        false;  // observe=1: measure remote players as the mirror is measured, and go near them
+#endif
     bool mirror = false;                     // mirror=1: a copy of us, behind us in time, to measure the sync
     int mirrorDelayMs = 1500;
     float mirrorOffset[2] = {2.0f, 0.0f};
@@ -143,7 +148,12 @@ struct Settings {
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
     int leadMs = 700;                        // lead_ms: lead aims at the timeline this far ahead
     bool autotest = false;                   // autotest=1 (or VIMP_AUTOTEST=1): walk ourselves through a fixed route, measure
-    bool dev = false;                        // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
+    bool dev =
+#ifdef VIMP_TEST_BUILD
+        true;  // test build: dev tools allowed unless dev=0
+#else
+        false;  // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
+#endif
     bool debug = false;                      // debug=1: the panel and world marks
     bool promptDebug = false;                // prompt_debug=1: the game prompts' state and labels in vimp.log
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
@@ -195,6 +205,7 @@ struct Settings {
     // Copies that aim (aimsync.h).
     bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
     bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
+    int aimExtrapMs = 80;                    // aim_extrap_ms: ahead along the last two aim points (0: as received)
     // Players on the map (blips.h).
     bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
     // Where a copy is drawn between its poses (interp.h).
@@ -451,7 +462,13 @@ void loadSettings() {
     g_cfg.voiceHud = iniString("voice_hud", "1") != "0";
     g_cfg.voiceTestTone = iniString("voice_test_tone", "0") == "1";
     g_cfg.autotest = iniString("autotest", "0") == "1";
-    g_cfg.observe = iniString("observe", "0") == "1";
+    g_cfg.observe = iniString("observe",
+#ifdef VIMP_TEST_BUILD
+                              "1"
+#else
+                              "0"
+#endif
+                              ) == "1";
     g_cfg.ragdoll = iniString("ragdoll", "0") == "1";
     g_cfg.carFallback = std::strtoull(iniString("car_fallback", "0xAB8A9425D879B1C4").c_str(), nullptr, 0);
     g_cfg.carClear = static_cast<float>(std::atof(iniString("car_clear", "4").c_str()));
@@ -584,6 +601,7 @@ void loadSettings() {
     g_cfg.shotVehicle = iniString("shot_vehicle", "1") != "0";
     g_cfg.deathSync = iniString("death_sync", "1") != "0";
     g_cfg.aimSync = iniString("aim_sync", "1") != "0";
+    g_cfg.aimExtrapMs = std::clamp(std::atoi(iniString("aim_extrap_ms", "80").c_str()), 0, 250);
     g_cfg.shotTask = iniString("shot_task", "0") == "1";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
@@ -593,7 +611,13 @@ void loadSettings() {
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
     // The test bench (the mirror, the probe, the autotest...) only with dev=1 (or VIMP_DEV=1): an old vimp.ini
     // from the tests must not put a copy of us in a normal game.
-    g_cfg.dev = iniString("dev", "0") == "1";
+    g_cfg.dev = iniString("dev",
+#ifdef VIMP_TEST_BUILD
+                          "1"
+#else
+                          "0"
+#endif
+                          ) == "1";
     if (!g_cfg.dev) {
         std::string off;
         auto drop = [&](bool& on, const char* what) { if (on) { off += std::string(" ") + what; on = false; } };
@@ -611,7 +635,13 @@ void loadSettings() {
     logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms%s", g_cfg.server.c_str(),
          g_cfg.name.c_str(), static_cast<unsigned long long>(g_cfg.model), follow::name(g_cfg.move),
          g_cfg.delayMs, g_cfg.adaptiveDelay ? (" (adaptive, up to " + std::to_string(g_cfg.delayMaxMs) + " ms)").c_str() : "");
-    logf("build: vimp.asi commit %s, built %s %s; log %s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str());
+    logf("build: vimp.asi commit %s, built %s %s; log %s%s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str(),
+#ifdef VIMP_TEST_BUILD
+         "; test build (dev/observe default on, mirror off)"
+#else
+         ""
+#endif
+    );
     logf("options: players_only %d, car_command %d, car_fallback 0x%llX, car_clear %.1f, car_snap %.1f, car_pull %.1f, "
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
          (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
@@ -748,6 +778,8 @@ struct Remote {
     bool aiming = false;
     float aimAt[3] = {};  // where it aims (the weapon node's 21-byte form), and when that came
     uint64_t aimAtWhen = 0;
+    float aimPrev[3] = {};     // the aim point before the last (for aim_extrap_ms)
+    uint64_t aimPrevWhen = 0;
     uint64_t weaponTried = 0;  // the weapon last put in the ped's hand
     arm::State arm;            // weapon_give: what its ped was given and holds (weaponsync.h), for ped armPed
     Ped armPed;
@@ -972,6 +1004,10 @@ bool applyNode(Remote& rm, uint8_t node, const std::vector<uint8_t>& d) {
         std::memcpy(&rm.weapon, d.data(), 8);
         rm.aiming = d.size() > 8 && (d[8] & 1);
         if (d.size() >= 21) {
+            if (rm.aimAtWhen) {
+                std::memcpy(rm.aimPrev, rm.aimAt, 12);
+                rm.aimPrevWhen = rm.aimAtWhen;
+            }
             std::memcpy(rm.aimAt, d.data() + 9, 12);
             rm.aimAtWhen = nowMs();
         }
@@ -3452,19 +3488,23 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         }
     }
     if (o.heading) ENTITY::SET_ENTITY_HEADING(rm.ped, p.heading);
-    if (rm.aiming && rm.weapon && now - rm.aimAtWhen < 1000) {
-        // Aiming: face the aim point (heading in radians in this build, 0 north, counter-clockwise; degrees gave
-        // 156 deg off, 22:08) while not walking.
-        Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
-        float want = std::atan2(-(rm.aimAt[0] - c.x), rm.aimAt[1] - c.y);
-        float speedNow = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
-        if (g_cfg.aimFace && speedNow < 0.5f) ENTITY::SET_ENTITY_HEADING(rm.ped, want < 0 ? want + 6.2831853f : want);
-        if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) {
-            float d = std::fmod(std::fabs(ENTITY::GET_ENTITY_HEADING(rm.ped) - want) * 57.29578f + 720.0f, 360.0f);
-            if (d > 180.0f) d = 360.0f - d;
-            for (MirrorStats* m : {&g_mstats, &g_mtotal}) {
-                ++m->aimN;
-                m->aimErrSum += d;
+    {
+        // Same target as aim_sync (wants + aim_extrap_ms): body faces it while standing; the weapon task aims too.
+        aim::Input ain;
+        aim::inputFrom(arm::normalize(rm.weapon) != 0, rm.aiming, rm.aimAt, rm.aimAtWhen, rm.shotAt, rm.shotAtWhen, ain);
+        float faceAt[3];
+        if (aim::resolvedAt(ain, rm.aimPrev, rm.aimPrevWhen, now, g_cfg.aimExtrapMs, faceAt)) {
+            Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+            float want = std::atan2(-(faceAt[0] - c.x), faceAt[1] - c.y);
+            float speedNow = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
+            if (g_cfg.aimFace && speedNow < 0.5f) ENTITY::SET_ENTITY_HEADING(rm.ped, want < 0 ? want + 6.2831853f : want);
+            if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) {
+                float d = std::fmod(std::fabs(ENTITY::GET_ENTITY_HEADING(rm.ped) - want) * 57.29578f + 720.0f, 360.0f);
+                if (d > 180.0f) d = 360.0f - d;
+                for (MirrorStats* m : {&g_mstats, &g_mtotal}) {
+                    ++m->aimN;
+                    m->aimErrSum += d;
+                }
             }
         }
     }
@@ -4345,6 +4385,10 @@ void sendStage2(Ped me, uint64_t now) {
         mirror->weapon = weapon;
         mirror->aiming = aiming;
         if (aiming) {
+            if (mirror->aimAtWhen) {
+                std::memcpy(mirror->aimPrev, mirror->aimAt, 12);
+                mirror->aimPrevWhen = mirror->aimAtWhen;
+            }
             std::memcpy(mirror->aimAt, aimP, 12);
             mirror->aimAtWhen = now;
         }
