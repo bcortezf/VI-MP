@@ -60,6 +60,10 @@ Write-Crlf "$root\third_party\opus\COPYING" "$dir\licenses\LICENSE-opus.txt"
 foreach ($f in 'OFL-Barlow.txt', 'OFL-BarlowCondensed.txt', 'OFL-MrDafoe.txt') {
   Write-Crlf "$root\assets\fonts\$f" "$dir\licenses\$f"
 }
+# Licences of code copied into this program (THIRD_PARTY.md names them): every file of third_party\licenses
+$copied = Get-ChildItem "$root\third_party\licenses" -File
+if (-not $copied) { throw "no licence files in $root\third_party\licenses" }
+foreach ($f in $copied) { Write-Crlf $f.FullName "$dir\licenses\$($f.Name)" }
 
 # Example server: server.cfg, the default resources and the hello example
 $cfg = [IO.File]::ReadAllText("$root\testdata\example\server.cfg") -replace "`r`n", "`n"
