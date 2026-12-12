@@ -244,6 +244,56 @@ void tag(uint16_t id, const Remote& rm, Vector3 mePos, const Cam& cam, uint64_t 
     kit::tag(v);
 }
 
+// ---- versions ---------------------------------------------------------------------------------------------
+// The server's VI:MP version, from its info.json (TCP, the same port number) once we are in: asked once, off
+// the game's thread. "" until it answers, or when it does not say (an older server).
+#ifndef VIMP_VERSION_STR
+#define VIMP_VERSION_STR "?"
+#endif
+std::mutex g_serverVerMu;
+std::string g_serverVer;
+bool g_serverVerAsked = false;
+
+void askServerVersion() {
+    std::string host = g_cfg.server, port = "7788";
+    size_t colon = host.rfind(':');
+    if (colon != std::string::npos && host.find(':') == colon) { port = host.substr(colon + 1); host = host.substr(0, colon); }
+    std::thread([host, port] {
+        std::string ver;
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) == 0 && res) {
+            SOCKET sk = socket(res->ai_family, SOCK_STREAM, IPPROTO_TCP);
+            if (sk != INVALID_SOCKET) {
+                DWORD to = 1500;
+                setsockopt(sk, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof to);
+                setsockopt(sk, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof to);
+                if (connect(sk, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0) {
+                    const char req[] = "GET /info.json HTTP/1.0\r\nHost: vimp\r\nConnection: close\r\n\r\n";
+                    send(sk, req, sizeof req - 1, 0);
+                    std::string body;
+                    char buf[2048];
+                    int n;
+                    while (body.size() < 32768 && (n = recv(sk, buf, sizeof buf, 0)) > 0) body.append(buf, n);
+                    const std::string key = "\"server\":\"VI:MP ";
+                    size_t at = body.find(key);
+                    if (at != std::string::npos) {
+                        at += key.size();
+                        for (; at < body.size() && body[at] != '"' && ver.size() < 24; ++at)
+                            if (static_cast<unsigned char>(body[at]) >= 0x20) ver += body[at];
+                    }
+                }
+                closesocket(sk);
+            }
+            freeaddrinfo(res);
+        }
+        logf("versions: this client %s, server %s", VIMP_VERSION_STR, ver.empty() ? "(did not say)" : ver.c_str());
+        std::lock_guard<std::mutex> lk(g_serverVerMu);
+        g_serverVer = ver;
+    }).detach();
+}
+
 // ---- connection badge (bottom left) -------------------------------------------------------------------
 void badge(uint64_t now) {
     int link = !g_refused.empty() ? 3 : (g_myId < 0 ? 0 : (g_lastPong && now - g_lastPong > 6000 ? 2 : 1));
@@ -254,8 +304,13 @@ void badge(uint64_t now) {
         g_link = link;
         g_linkSince = now;
     }
+    if (link == 1 && !g_serverVerAsked) { g_serverVerAsked = true; askServerVersion(); }
     kit::BadgeView v;
     v.link = link;
+    std::string sv;
+    { std::lock_guard<std::mutex> lk(g_serverVerMu); sv = g_serverVer; }
+    v.ver = std::string("v") + VIMP_VERSION_STR;
+    if (link == 1 && !sv.empty() && sv != VIMP_VERSION_STR) { v.ver += " · server v" + sv; v.verWarn = true; }
     v.server = g_cfg.server;
     v.name = g_cfg.name;
     v.reason = link == 3 ? g_refused : (link == 0 ? g_connecting : std::string());

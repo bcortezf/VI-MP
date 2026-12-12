@@ -100,6 +100,7 @@ add_library(vimp SHARED vimp.cpp scripts.cpp script_sandbox.cpp nui.cpp native_p
 target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54 opus winmm)
 target_compile_options(vimp PRIVATE /W4 /EHsc /utf-8)
+target_compile_definitions(vimp PRIVATE VIMP_VERSION_STR="${VIMP_VERSION}")
 set_target_properties(vimp PROPERTIES SUFFIX ".asi")
 
 # wire_test: the C++ protocol (wire.h) against a real vimp-server, no game (see wire_test.cpp).

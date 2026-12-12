@@ -597,6 +597,8 @@ struct BadgeView {
     int link = 1;                // 0 joining, 1 connected, 2 no answer, 3 refused
     std::string server, name, reason;
     int ping = 0;
+    std::string ver;             // "v0.2.7": this client's, plus the server's when it differs
+    bool verWarn = false;        // the server runs another version
 };
 
 inline void badge(const BadgeView& v) {
@@ -635,7 +637,8 @@ inline void badge(const BadgeView& v) {
     float g = u(14), dotD = u(9);
     float wMain = measure(main, size, SEMI, 20), wExtra = extra.empty() ? 0 : measure(extra, size, SEMI, 20) + g;
     float wPing = ping.empty() ? 0 : measure(ping, size, BOLD, 20) + g;
-    float datW = lean(h) + u(12) + dotD + g + wMain + wExtra + wPing + u(16);
+    float wVer = v.ver.empty() ? 0 : measure(v.ver, u(15), SEMI, 20) + g;
+    float datW = lean(h) + u(12) + dotD + g + wMain + wExtra + wPing + wVer + u(16);
     rect(x + logoBox - lean(h), y, datW, h, kNight0, 0.86f);
     plate(x, y, logoBox, h, kSand, 1);
     logo(x + u(11), y + (h - u(26) * 1.2f) / 2, u(26), kNight0, true);
@@ -644,7 +647,8 @@ inline void badge(const BadgeView& v) {
     tx += dotD + g;
     tx += text(main, tx, ty, size, SEMI, kSand, 1, 0, false, 20);
     if (!extra.empty()) tx += g + text(extra, tx + g, ty, size, SEMI, kMist, 1, 0, false, 20);
-    if (!ping.empty()) text(ping, tx + g, ty, size, BOLD, pingColour(v.ping), 1, 0, false, 20);
+    if (!ping.empty()) tx += g + text(ping, tx + g, ty, size, BOLD, pingColour(v.ping), 1, 0, false, 20);
+    if (!v.ver.empty()) text(v.ver, tx + g, ty + u(2), u(15), SEMI, v.verWarn ? kWarn : kMist, 1, 0, false, 20);
 }
 
 // Notices, top left: a slanted coloured edge and a dark plate. `strong` (a name) goes first, heavier.
