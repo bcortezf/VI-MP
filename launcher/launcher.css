@@ -158,7 +158,7 @@ main.only-settings .list, main.only-settings .detail { display: none; }
 .settings select:focus { border-color: var(--flamingo); }
 .settings select option { background: var(--night-0); }
 .settings .hint { grid-column: 2 / -1; color: var(--mist-2); font-size: 12px; margin-top: -4px; }
-.settings .save { position: sticky; bottom: 0; z-index: 2; margin: 28px -40px -40px; padding: 14px 40px 18px; display: flex; gap: 10px; justify-content: flex-end;
+.settings .save { position: sticky; bottom: -40px; z-index: 2; margin: 28px -40px -40px; padding: 14px 40px 18px; display: flex; gap: 10px; justify-content: flex-end;
   background: var(--night-1); border-top: 1px solid var(--night-3); box-shadow: 0 -12px 24px -12px rgba(0,0,0,.5); }
 .settings .save .connect { flex: none; width: 260px; height: 48px; font-size: 24px; }
 
