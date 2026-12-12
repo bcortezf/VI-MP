@@ -166,6 +166,10 @@ duck_moving=0
 ; melee_sync=1 (default since 0.2.7-beta.5): a remote player punching a player is played with the game's own fighting
 ; (TASK_COMBAT_PED, real AI). Your punches are always sent. 0: not played (as before). [melee:]
 melee_sync=1
+; melee_at_us=0: a player fighting you is shown facing you, without the game's fighting AI on their copy (that AI
+; grabbed a player and killed him for real, 12-12); their real blows reach you from their game. A fight between two
+; other players is still played. 1: the AI fights you too, as before 0.2.7-beta.8. [melee: ... faces us]
+melee_at_us=0
 ; copy_hit_guard=1: health that a copy's own blows or car take from you here is given back; only the real hits, which
 ; their player's game reports, count. 0: off. [combat: ... given back]
 copy_hit_guard=1
@@ -289,6 +293,9 @@ shot_task=0
 ; are alive again, or their copy died here of something else (a car, an explosion) while they live, it is made again
 ; 1.5 s later where they are. 0: copies are left to the game.
 death_sync=1
+; respawn_ms: when a player comes back to life, the copy that died with them is made again this many ms later
+; (0 to 1500). It was 1500, the wait for a copy that died here alone (which stays 1500). [death: ... made again]
+respawn_ms=400
 
 ; player_blips=1: every other player near enough to have a copy here (vimp_range, 300 m by default) has a blip on the
 ; minimap and the pause map, on their copy (it follows them and goes when they leave). The blip has no name (this game

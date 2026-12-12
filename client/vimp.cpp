@@ -170,6 +170,8 @@ struct Settings {
     bool meleeSync = true;                   // melee_sync: a remote's punches are played (TASK_COMBAT_PED: real AI); 0 off
     bool duckMoving = false;                 // duck_moving=slide: a crouched copy stays ducked moving too, slid along
     bool copyHitGuard = true;
+    bool meleeAtUs = false;
+    int respawnMs = 400;                     // respawn_ms: a respawned player's dead copy is made again this soon                  // melee_at_us=1: a copy fighting us gets the game's fighting AI (it killed)
     bool shotVehicle = true;                 // shot_vehicle: a remote's shots from a car are shown (0: skipped, as before)                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
@@ -550,6 +552,8 @@ void loadSettings() {
     // take nothing from us, only its player's real hits (HURT) do.
     g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
+    g_cfg.meleeAtUs = iniString("melee_at_us", "0") == "1";
+    g_cfg.respawnMs = std::clamp(std::atoi(iniString("respawn_ms", "400").c_str()), 0, 1500);
     g_cfg.playerBlips = iniString("player_blips", "1") != "0";
     g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
     g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
@@ -838,6 +842,7 @@ struct Remote {
     uint64_t stanceAt = 0, fallSince = 0, duckRenew = 0;
     uint8_t prevMotion = 0;
     anim::Melee melee;                 // its last EVENT_MELEE
+    bool meleeFacedSaid = false;       // melee_at_us=0: "faces us" logged for this fight
     bool meleeOn = false;
     uint64_t meleeAt = 0, meleeTasked = 0;
     anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
@@ -3247,6 +3252,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         return;
     }
     if (csync::holdDead(id, rm)) return;  // death_sync: a dead player's copy lies where it fell
+    // death_sync: a copy dead here while its player lives is made again soon (respawn_ms); a dead ped is not moved by
+    // placing it, and was "placed" every frame meanwhile (41 lines at 300 m off, 12-12 11:34).
+    if (g_cfg.deathSync && id != kMirrorId && rm.kind == ENTITY_PLAYER && ENTITY::IS_ENTITY_DEAD(rm.ped)) return;
     Pose p;
     if (!poseAt(rm, renderTime(rm, now), p)) return;
     if (!remoteOrdersOk(id, rm, now)) {

@@ -368,6 +368,7 @@ void step(Ped me, uint64_t now) {
     cfg.report = cfg.mirror = report;
     cfg.death = g_cfg.deathSync;
     cfg.respawnMs = kRespawnMs;
+    cfg.respawnAfterDeathMs = static_cast<uint64_t>(g_cfg.respawnMs);
     cfg.byMe = g_cfg.damageByMe;
     cfg.meleeBlame = g_cfg.meleeBlame;
     for (auto& [id, rm] : g_remotes) {
