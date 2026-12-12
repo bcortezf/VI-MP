@@ -158,7 +158,8 @@ main.only-settings .list, main.only-settings .detail { display: none; }
 .settings select:focus { border-color: var(--flamingo); }
 .settings select option { background: var(--night-0); }
 .settings .hint { grid-column: 2 / -1; color: var(--mist-2); font-size: 12px; margin-top: -4px; }
-.settings .save { margin-top: 28px; display: flex; gap: 10px; }
+.settings .save { position: sticky; bottom: 0; z-index: 2; margin: 28px -40px -40px; padding: 14px 40px 18px; display: flex; gap: 10px; justify-content: flex-end;
+  background: var(--night-1); border-top: 1px solid var(--night-3); box-shadow: 0 -12px 24px -12px rgba(0,0,0,.5); }
 .settings .save .connect { flex: none; width: 260px; height: 48px; font-size: 24px; }
 
 /* ---- host server ---- */
@@ -212,7 +213,7 @@ main.only-host .list, main.only-host .detail { display: none; }
 .convars .cv .field { width: auto; }
 .convars .cv i { font-style: normal; text-align: center; color: var(--mist-2); cursor: pointer; } .convars .cv i:hover { color: var(--danger); }
 .convars .btn2 { width: max-content; height: 30px; font-size: 13px; }
-.host-actions { position: sticky; bottom: 0; margin: auto -40px 0; padding: 16px 40px 20px; background: var(--night-1); border-top: 1px solid var(--night-3); display: flex; gap: 10px; align-items: stretch; }
+.host-actions { position: sticky; bottom: 0; z-index: 2; box-shadow: 0 -12px 24px -12px rgba(0,0,0,.5); margin: auto -40px 0; padding: 16px 40px 20px; background: var(--night-1); border-top: 1px solid var(--night-3); display: flex; gap: 10px; align-items: stretch; }
 .host-actions .btn2 { height: 48px; }
 .host-actions .path { margin-left: 8px; align-self: center; color: var(--mist-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
 .host-actions .connect { flex: none; width: 280px; height: 48px; font-size: 24px; margin-left: auto; }
