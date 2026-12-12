@@ -908,6 +908,7 @@ struct MenuRow {
 };
 struct MenuView {
     std::string title = "SETTINGS", keyName, status;
+    std::string pages;           // "" or the other pages' keys and names, in the footer ("TAB DEBUG · TESTS")
     std::vector<MenuRow> rows;
     int sel = 0;
 };
@@ -915,12 +916,28 @@ struct MenuView {
 inline void menu(const MenuView& v) {
     rect(0, 0, static_cast<float>(W), static_cast<float>(H), 0x000000, 0.35f);
     float w = u(620), pad = u(22), rowH = u(42), groupH = u(36), band = u(5), headH = u(62), footH = u(54);
-    float h = band + headH + footH + u(6);
-    std::string last;
-    for (auto& r : v.rows) {
-        if (r.group != last) { h += groupH; last = r.group; }
-        h += rowH;
+    // Rows first..end are shown: all when they fit the screen, else a window around the chosen row (scrolling).
+    const int n = static_cast<int>(v.rows.size());
+    const float room = static_cast<float>(H) - u(60) - (band + headH + footH + u(6));
+    auto span = [&](int a, int b) {  // the height of rows a..b-1, a group heading before a and at each change
+        float t = 0;
+        for (int i = a; i < b; ++i) t += rowH + ((i == a || v.rows[i].group != v.rows[i - 1].group) ? groupH : 0);
+        return t;
+    };
+    int first = 0, end = n;
+    if (span(0, n) > room) {
+        int sel = std::clamp(v.sel, 0, std::max(0, n - 1));
+        first = sel;
+        end = sel + 1;
+        while (true) {  // grow the window both ways, the row before the chosen one first
+            bool grew = false;
+            if (first > 0 && span(first - 1, end) <= room) { --first; grew = true; }
+            if (end < n && span(first, end + 1) <= room) { ++end; grew = true; }
+            if (!grew) break;
+        }
     }
+    float h = band + headH + footH + u(6) + span(first, end);
+    std::string last;
     float x = std::round((W - w) / 2), y = std::round((H - h) / 2);
     rect(x, y, w, h, kNight0, 0.92f);
     stripe(x, y, w, band);
@@ -936,15 +953,16 @@ inline void menu(const MenuView& v) {
     logo(right - logoWidth(u(20)), ty + u(20), u(20), kMist2, true);
     float ry = ty + headH;
     last.clear();
-    for (size_t i = 0; i < v.rows.size(); ++i) {
+    if (first > 0) text("↑ MORE", x + w / 2, ty + headH - u(18), u(14), BOLD, kMist, 1, 1, false);
+    for (int i = first; i < end; ++i) {
         const MenuRow& r = v.rows[i];
-        if (r.group != last) {
+        if (i == first || r.group != last) {
             last = r.group;
             text(upper(r.group), x + pad, ry + u(12), u(15), BOLD, kMist, 1, 0, false, 140);
             rect(x + pad, ry + groupH - u(5), w - 2 * pad, u(1), kMist2, 0.5f);
             ry += groupH;
         }
-        bool on = static_cast<int>(i) == v.sel;
+        bool on = i == v.sel;
         float cy = ry + rowH / 2;
         if (on) {
             plate(x + u(8), ry + u(2), w - u(16), rowH - u(4), 0xFFFFFF, 0.08f);
@@ -983,10 +1001,12 @@ inline void menu(const MenuView& v) {
     }
     // The chosen row's hint, then the keys and the status.
     float fy = ry + u(8);
+    if (end < n) text("↓ MORE", x + w / 2, ry - u(15), u(14), BOLD, kMist, 1, 1, false);
     rect(x, fy - u(2), w, u(1), kMist2, 0.5f);
     if (v.sel >= 0 && v.sel < static_cast<int>(v.rows.size()) && !v.rows[v.sel].hint.empty())
         text(v.rows[v.sel].hint, x + pad, fy + u(6), u(17), SEMI, kMist, 1, 0, false);
-    text("↑↓ CHOOSE · ←→ CHANGE · ESC CLOSE", x + pad, fy + u(30), u(14), SEMI, kMist2, 1, 0, false, 100);
+    text("↑↓ CHOOSE · ←→ CHANGE · ESC CLOSE" + (v.pages.empty() ? std::string() : " · " + v.pages), x + pad, fy + u(30),
+         u(14), SEMI, kMist2, 1, 0, false, 100);
     if (!v.status.empty()) text(upper(v.status), x + w - pad, fy + u(30), u(14), BOLD, kOk, 1, 2, false, 100);
 }
 

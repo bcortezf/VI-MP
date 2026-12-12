@@ -59,6 +59,14 @@ bool on() {
     return true;
 }
 
+// player_blips changed while playing (the settings menu): checked again, and with it off every blip goes.
+void apply() {
+    g_on = -1;
+    if (g_cfg.playerBlips) return;
+    for (auto& [id, rm] : g_remotes)
+        if (rm.blip) dropBlip(rm);
+}
+
 // Twice a second: a blip on every player copy that has none, and none left on a copy that is gone.
 void step(uint64_t now) {
     if (now < g_next) return;
