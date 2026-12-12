@@ -21,6 +21,13 @@ adaptive_delay=1
 delay_max_ms=400
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
+; place_offset=0: a remote ped placed (far off, or part of the way when it lags 3 m) is put at its pose's height
+; (SET_ENTITY_COORDS_NO_OFFSET); 1: SET_ENTITY_COORDS, which lifts it ~1 m (it flew, then fell), as before.
+place_offset=0
+; A remote car more than car_snap m off is put back at once, car_snap_lift m above its pose when standing and
+; car_snap_lift_moving m when moving (0.3 lifted a moving car off its wheels: a bounce each time).
+car_snap_lift=0.3
+car_snap_lift_moving=0.05
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0

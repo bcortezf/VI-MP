@@ -84,6 +84,9 @@ struct Settings {
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
+    float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
+    float carSnapLiftMoving = 0.05f;         // car_snap_lift_moving: and moving (over 2 m/s); 0.3 as before lifted it off its wheels
+    bool placeOffset = false;                // place_offset=1: remote peds placed with SET_ENTITY_COORDS (~1 m higher), as before
     // players_only=1 (default): no people or traffic of the game's own, so what moves is players (population.h).
     bool playersOnly = true;
     // Voice chat (docs/VOICE.md).
@@ -361,6 +364,9 @@ void loadSettings() {
     g_cfg.carCommand = iniString("car_command", "1") != "0";
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
+    g_cfg.carSnapLift = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift", "0.3").c_str())), 0.0f, 1.0f);
+    g_cfg.carSnapLiftMoving = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift_moving", "0.05").c_str())), 0.0f, 1.0f);
+    g_cfg.placeOffset = iniString("place_offset", "0") == "1";
     g_cfg.playersOnly = iniString("players_only", "1") != "0";
     g_cfg.autotestBump = iniString("autotest_bump", "0") == "1";
     g_cfg.autotestCar = iniString("autotest_car", "0") == "1";
@@ -456,6 +462,8 @@ void loadSettings() {
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
          (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
          g_cfg.carPull, g_cfg.aheadMs, g_cfg.leadMs, (int)g_cfg.voice, (int)g_cfg.debug, (int)g_cfg.dev);
+    logf("placing: place_offset %d, car_snap_lift %.2f, car_snap_lift_moving %.2f", (int)g_cfg.placeOffset, g_cfg.carSnapLift,
+         g_cfg.carSnapLiftMoving);
     logf("anim options: ped_guard %d, enter_anim %d, enter_keep %d, leave_flags %d, jump_mode %d, jump_vz %.1f, jump_hold_ms %d, "
          "down_sync %d, duck_sync %d, climb_sync %d, melee_sync %d, car_controls %s, jack_guard %d",
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, (int)g_cfg.enterKeep, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
@@ -2199,7 +2207,11 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     // pose and drops onto its wheels, and its rotation is written only when it is off by more than 2 degrees.
     bool snap = !rm.carPlaced || errH > g_cfg.carSnap || std::fabs(dz) > 3.0f;
     if (snap) {
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2] + 0.3f), FALSE, FALSE, FALSE, -1.0f);
+        // car_snap_lift (standing) and car_snap_lift_moving: a moving car put back 0.3 m up came down off its wheels
+        // (0 % on all wheels, 1.1-1.2 m above the ground against its pose's 0.8, 21:25 with a real player at 15 m/s):
+        // a bounce every time it was put back.
+        float lift = std::hypot(p.vel[0], p.vel[1]) > 2.0f ? g_cfg.carSnapLiftMoving : g_cfg.carSnapLift;
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2] + lift), FALSE, FALSE, FALSE, -1.0f);
         if (rm.carPlaced) ++rm.car.snaps;
         rm.carPlaced = true;
         rm.carStill = false;
@@ -2901,7 +2913,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         if (rm.jumpWay == 5 || rm.jumpWay == 8 || rm.jumpWay == 9) {
             // jump_place=coords: SET_ENTITY_COORDS every frame (with it the game crashed ~60 % of the runs; with
             // the copy not jumping, 0 of 3); nooffset: SET_ENTITY_COORDS_NO_OFFSET.
-            if (g_cfg.jumpPlace == 1)
+            if (g_cfg.jumpPlace == 1 || !g_cfg.placeOffset)  // place_offset=0: no ~1 m lift over the arc
                 ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, target, FALSE, FALSE, FALSE, -1.0f);
             else
                 ENTITY::SET_ENTITY_COORDS(rm.ped, target, FALSE, FALSE, FALSE, FALSE, -1.0f);
@@ -2960,7 +2972,13 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             bb(id, "clear-before-place");
         }
         bb(id, fromFar ? "place-far" : "place", o.placePos, o.err);
-        ENTITY::SET_ENTITY_COORDS(rm.ped, vec(o.placePos[0], o.placePos[1], o.placePos[2]), FALSE, FALSE, FALSE, full, -1.0f);
+        // place_offset=0 (default): SET_ENTITY_COORDS_NO_OFFSET, at the pose's height. SET_ENTITY_COORDS lifts a ped
+        // by the game's placing offset (~0.9 m: a friend running 3 m behind was placed half way three times in a
+        // second and stood 1.75-1.89 m above the ground against 0.94, 21:22:33): it flew, then fell.
+        if (g_cfg.placeOffset)
+            ENTITY::SET_ENTITY_COORDS(rm.ped, vec(o.placePos[0], o.placePos[1], o.placePos[2]), FALSE, FALSE, FALSE, full, -1.0f);
+        else
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(o.placePos[0], o.placePos[1], o.placePos[2]), FALSE, FALSE, FALSE, -1.0f);
         if (o.err > fk.teleportM) {
             if (id == kMirrorId || g_cfg.observe) { ++g_mstats.placed; ++g_mtotal.placed; }
             logf("player %u (%s): %.1f m off, placed", id, rm.name.c_str(), o.err);
