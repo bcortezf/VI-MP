@@ -418,6 +418,35 @@ fn a_recording_replays_closely_with_30_percent_loss() {
     }
 }
 
+/// A game does not send its pose in step with the server's tick: frames come when they come (60 or 45 fps, a
+/// stall), so two MOVEs sometimes land between two ticks and none before the next. The server used to forward
+/// only the newest pose it held at each tick: the one before it was lost on a perfect network, and the others drew
+/// a gap of 100 ms there. Every pose that arrives must reach the others.
+#[test]
+fn every_pose_reaches_the_others_whatever_the_senders_rhythm() {
+    let mut w = World::new(Conditions::PERFECT, 3);
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    w.run(1000, |w| w.walk(a, at(0.0)));
+    let ida = w.id(a);
+    // 40 poses at 40 ms (a game sending a little faster than the tick), then at 30/60 ms (frames of uneven length).
+    let mut sent = 0u32;
+    let mut next = w.now + 10;
+    let gaps = [40u64, 40, 30, 60, 40, 30, 60, 40];
+    w.run(2400, |w| {
+        if w.now >= next && sent < 50 {
+            let l = w.local(a);
+            w.cl[a].send_move(ida, at(sent as f32), l);
+            next = w.now + gaps[sent as usize % gaps.len()];
+            sent += 1;
+        }
+    });
+    assert_eq!(sent, 50);
+    let r = &w.cl[b].remotes[&ida];
+    // The 1000 ms of standing before (at most 20 poses) are in the timeline too; it keeps 64.
+    let moving = (0..r.timeline.len()).filter(|&i| r.timeline.nth(i).is_some_and(|(_, p)| p.pos[0] > 0.5)).count();
+    assert_eq!(moving, 49, "poses that moved (all but the first, at x 0) seen by B");
+}
+
 // ---- stage 2: vehicles, weapons, health --------------------------------------------------------
 
 use vimp_proto::{

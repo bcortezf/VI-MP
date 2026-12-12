@@ -101,5 +101,18 @@ take FiveM's *architecture* and drive it with what we can reach: natives through
     in order, the newest health (30 % loss).
   - wire_test.exe: a car, its pitch and roll, and the VEHICLE node through the C++ side.
 
+**Network pass (no game needed for its tests):**
+- The server forwards every pose that came since its last tick, not only the newest: a game sends when its frames
+  come, out of step with the tick, and one pose in five was lost on a perfect network (`cargo test`:
+  `every_pose_reaches_the_others_whatever_the_senders_rhythm`).
+- The game client's clock is the performance counter: GetTickCount64's 15.6 ms steps put our poses' times up to
+  15 ms off, their velocity up to 30 % off, sent poses every 62 ms instead of 50, and remotes drawn in jerks.
+- Poses go every 50 ms on average whatever the frame rate.
+- Adaptive playback delay and the clock slew (`client/jitter.h`, `jitter_test.exe`): over a simulated internet (25 ms
+  each way, 20 of jitter) 57 % of frames were past the newest pose with 120 ms; 0.2 % adaptive (184 ms). On a LAN it
+  stays at `delay_ms`.
+- A remote with no news for 5 s comes back when its poses do (it was forgotten for good: the server sends no
+  ENTITY again for something still in range).
+
 **Later:** handing a car to a new driver; giving the weapon for real (find the native); damage; the
 outfit; a pass on driving the ped, measured with the mirror.

@@ -61,6 +61,8 @@ fn identifiers_of(from: SocketAddr, name: &str, license: Option<&str>) -> Vec<St
 pub const PER_PACKET: usize = 27;
 /// Entities a player may claim besides its own.
 pub const MAX_CLAIMS: usize = 16;
+/// The most poses of one entity a snapshot carries besides its newest (those that came since the last tick).
+pub const FRESH_KEPT: usize = 3;
 /// Chat: at most this many lines from one player in `CHAT_WINDOW_MS`.
 pub const CHAT_BURST: usize = 5;
 pub const CHAT_WINDOW_MS: u64 = 5_000;
@@ -235,6 +237,12 @@ struct Entity {
     owner: u16,
     kind: u8,
     pose: Option<(u32, Pose)>,
+    /// The poses that came since the last tick, older than `pose` (at most FRESH_KEPT): a game sends when its frames
+    /// come, not in step with the tick, so two MOVEs often land between two ticks. Each snapshot carries them before
+    /// `pose`, so no pose the owner sent is lost on the way (they were: one in five on a perfect network).
+    fresh: Vec<(u32, Pose)>,
+    /// `pose` came after the last tick (it has not been in a snapshot yet).
+    fresh_since_tick: bool,
     seq: u32,
     /// A MOVE from the owner came since it got the entity: `seq` is its own count.
     seq_known: bool,
@@ -258,6 +266,8 @@ impl Entity {
             owner,
             kind,
             pose: None,
+            fresh: Vec::new(),
+            fresh_since_tick: false,
             seq: 0,
             seq_known: false,
             nodes,
@@ -733,6 +743,14 @@ impl Core {
                 let reported = e.handed_at.take().is_some();
                 e.seq = seq;
                 e.seq_known = true;
+                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next.
+                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick) {
+                    e.fresh.push(prev);
+                    if e.fresh.len() > FRESH_KEPT {
+                        e.fresh.remove(0);
+                    }
+                }
+                e.fresh_since_tick = true;
                 e.pose = Some((t, pose));
                 if reported {
                     e.skipped.clear();
@@ -1555,6 +1573,11 @@ impl Core {
                     continue;
                 }
                 sees.insert(net);
+                // The poses that came since the last tick before the newest, oldest first (the receiver puts each in
+                // time order and ignores a repeat; an older client does the same).
+                for &(ft, fpose) in &e.fresh {
+                    moved.push(Moved { net, t: ft, pose: fpose });
+                }
                 moved.push(Moved { net, t, pose });
                 if !p.sees.contains(&net) {
                     // Coming into range: the entity and everything known of it, in that order.
@@ -1598,6 +1621,11 @@ impl Core {
             for m in out {
                 self.send(addr, &m);
             }
+        }
+        // Every player had this tick's poses: the next snapshot starts from the newest again.
+        for e in self.entities.values_mut() {
+            e.fresh.clear();
+            e.fresh_since_tick = false;
         }
     }
 }

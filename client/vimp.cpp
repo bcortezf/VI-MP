@@ -32,6 +32,7 @@
 #include "wire.h"
 #include "follow.h"
 #include "anim.h"
+#include "jitter.h"
 #include "ui_kit.h"
 #include "native_prompts.h"
 #include "scripts.h"
@@ -61,7 +62,9 @@ struct Settings {
     follow::Mode move = follow::LEAD;        // move=lead (default, best in the autotest), blend, task, set
     bool tags = true;
     float tagHeight = 1.0f;
-    int delayMs = 120;                       // interpolation delay
+    int delayMs = 120;                       // interpolation delay (with adaptive_delay: the least)
+    bool adaptiveDelay = true;               // adaptive_delay=1: each sender drawn as far behind as its poses need (jitter.h)
+    int delayMaxMs = 400;                    // delay_max_ms: the most adaptive_delay goes to
     float teleportM = 8.0f;
     bool sendRealModel = true;               // model=auto (default): the others are asked for our own ped's model
     bool probe = false;                      // probe=1: natives probe in the log (tests)
@@ -87,6 +90,9 @@ struct Settings {
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
+    float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
+    float carSnapLiftMoving = 0.05f;         // car_snap_lift_moving: and moving (over 2 m/s); 0.3 as before lifted it off its wheels
+    bool placeOffset = false;                // place_offset=1: remote peds placed with SET_ENTITY_COORDS (~1 m higher), as before
     float carLift = 2.0f;                    // car_lift: the same up and down, for a copy on its wheels (1/s; 0: off)
     bool autotestEnter = false;              // autotest_enter=1: makes a car and gets into it again and again (F, a task)
     // players_only=1 (default): no people or traffic of the game's own, so what moves is players (population.h).
@@ -137,6 +143,7 @@ struct Settings {
     // Animation sync (animsync.h, anim.h).
     bool pedGuard = true;                    // ped_guard=0: orders to remote peds without checking they can take them
     bool enterAnim = true;                   // enter_anim=0: remote players are put in and out of vehicles at once
+    bool enterKeep = true;                   // enter_keep=0: a copy seated before its sender is pulled out again (as before)
     int leaveFlags = 1;                      // leave_flags: TASK_LEAVE_VEHICLE's flags for a remote getting out (1 or 0)
     float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
     int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
@@ -405,6 +412,9 @@ void loadSettings() {
     g_cfg.carCommand = iniString("car_command", "1") != "0";
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
+    g_cfg.carSnapLift = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift", "0.3").c_str())), 0.0f, 1.0f);
+    g_cfg.carSnapLiftMoving = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift_moving", "0.05").c_str())), 0.0f, 1.0f);
+    g_cfg.placeOffset = iniString("place_offset", "0") == "1";
     g_cfg.playersOnly = iniString("players_only", "1") != "0";
     g_cfg.autotestBump = iniString("autotest_bump", "0") == "1";
     g_cfg.carLift = std::clamp(static_cast<float>(std::atof(iniString("car_lift", "2").c_str())), 0.0f, 10.0f);
@@ -455,6 +465,7 @@ void loadSettings() {
     }
     g_cfg.pedGuard = iniString("ped_guard", "1") != "0";
     g_cfg.enterAnim = iniString("enter_anim", "1") != "0";
+    g_cfg.enterKeep = iniString("enter_keep", "1") != "0";
     g_cfg.leaveFlags = std::atoi(iniString("leave_flags", "1").c_str());
     g_cfg.jumpVz = static_cast<float>(std::atof(iniString("jump_vz", "2.5").c_str()));
     g_cfg.jumpHoldMs = std::max(100, std::atoi(iniString("jump_hold_ms", "800").c_str()));
@@ -493,6 +504,8 @@ void loadSettings() {
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
+    g_cfg.adaptiveDelay = iniString("adaptive_delay", "1") != "0";
+    g_cfg.delayMaxMs = std::max(g_cfg.delayMs, std::atoi(iniString("delay_max_ms", "400").c_str()));
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
     // The test bench (the mirror, the probe, the autotest...) only with dev=1 (or VIMP_DEV=1): an old vimp.ini
     // from the tests must not put a copy of us in a normal game.
@@ -511,17 +524,19 @@ void loadSettings() {
         if (g_cfg.jumpMode == -1) { off += " jump_mode=test"; g_cfg.jumpMode = 5; }
         if (!off.empty()) logf("dev tools off: ignoring%s (set dev=1 to use them)", off.c_str());
     }
-    logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms", g_cfg.server.c_str(),
+    logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms%s", g_cfg.server.c_str(),
          g_cfg.name.c_str(), static_cast<unsigned long long>(g_cfg.model), follow::name(g_cfg.move),
-         g_cfg.delayMs);
+         g_cfg.delayMs, g_cfg.adaptiveDelay ? (" (adaptive, up to " + std::to_string(g_cfg.delayMaxMs) + " ms)").c_str() : "");
     logf("build: vimp.asi commit %s, built %s %s; log %s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str());
     logf("options: players_only %d, car_command %d, car_fallback 0x%llX, car_clear %.1f, car_snap %.1f, car_pull %.1f, "
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
          (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
          g_cfg.carPull, g_cfg.aheadMs, g_cfg.leadMs, (int)g_cfg.voice, (int)g_cfg.debug, (int)g_cfg.dev);
-    logf("anim options: ped_guard %d, enter_anim %d, leave_flags %d, jump_mode %d, jump_vz %.1f, jump_hold_ms %d, "
+    logf("placing: place_offset %d, car_snap_lift %.2f, car_snap_lift_moving %.2f", (int)g_cfg.placeOffset, g_cfg.carSnapLift,
+         g_cfg.carSnapLiftMoving);
+    logf("anim options: ped_guard %d, enter_anim %d, enter_keep %d, leave_flags %d, jump_mode %d, jump_vz %.1f, jump_hold_ms %d, "
          "down_sync %d, duck_sync %d, climb_sync %d, melee_sync %d, car_controls %s, jack_guard %d",
-         (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
+         (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, (int)g_cfg.enterKeep, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
@@ -646,6 +661,14 @@ struct Remote {
     uint64_t stateSince = 0, lastData = 0;
     int spawnTries = 0;
     int diagFrames = 0, starved = 0;      // frames measured this second, and those past its newest pose
+    // On foot and moving, this second (drive): how far the ped is behind its pose along the motion (+ behind,
+    // - ahead) and beside it, how often it was placed part of the way, and the walk animation's rate. Says whether
+    // a copy that is "off" lags, runs ahead or cuts corners.
+    struct MoveStats {
+        int n = 0, places = 0, rateN = 0;
+        double behindSum = 0, besideSum = 0, rateSum = 0;
+    } diagMove;
+    bool keptIn = false;                  // enter_keep: seated before its sender, left in (logged once)
     double diagErrSum = 0, diagErrMax = 0;
     float diagPrev[3] = {};               // where its ped or car was a second ago (the speed we show)
     uint64_t diagLast = 0;
@@ -668,6 +691,10 @@ struct Remote {
     uint64_t meleeAt = 0, meleeTasked = 0;
     anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
     uint64_t controlsAt = 0;
+    // Network sync (jitter.h): how far behind the shared clock it is drawn (adaptive_delay), and the news it had.
+    jitter::Delay delay;
+    bool stale = false;                // no news for 5 s: its copy is gone, its record kept until news comes again
+    uint64_t staleSince = 0;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -733,6 +760,7 @@ std::string g_refused;
 std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
 std::map<uint16_t, Remote> g_remotes;
 uint64_t g_lastHello = 0, g_lastPose = 0, g_lastPong = 0;
+uint64_t g_nextPose = 0;  // when our next pose goes: every 50 ms on average, whatever the frame rate
 // This start's session number, in HELLO and repeated in WELCOME: a new one each time we start over (our reliable
 // lanes begin again), so the server opens a new session, and a WELCOME of an earlier start is not taken.
 uint64_t g_session = 0;
@@ -762,7 +790,32 @@ uint8_t g_lastLocalFlags = 0;
 float g_prevPos[3] = {0, 0, 0};
 uint64_t g_prevPosT = 0;
 
-uint64_t nowMs() { return GetTickCount64(); }
+// Milliseconds on GetTickCount64's scale, from the performance counter. GetTickCount64 moves in steps of 15.6 ms:
+// our poses were stamped up to 15 ms off, their velocity (metres over those steps) was up to 30 % off at 20 Hz, a
+// pose went every 62 ms instead of 50 (the next step past 50), and remotes were drawn at times that stood still one
+// frame and jumped two the next (a car at 30 m/s: 0.5 m at once). The counter is exact to a microsecond.
+uint64_t nowMs() {
+    static const int64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart > 0 ? f.QuadPart : 1; }();
+    static const int64_t base = [] { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }();
+    static const uint64_t tick0 = GetTickCount64();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    int64_t d = c.QuadPart - base;
+    if (d < 0) d = 0;
+    return tick0 + static_cast<uint64_t>(d / freq) * 1000 + static_cast<uint64_t>((d % freq) * 1000 / freq);
+}
+// The shared clock as we draw and stamp with it (jitter.h ClockSlew: g_clock's estimate, reached a little at a time).
+jitter::ClockSlew g_shownClock;
+uint32_t sharedNow(uint64_t now) { return g_shownClock.have ? g_shownClock.serverNow(now) : g_clock.serverNow(now); }
+// How late each sender's newest poses come, by the player whose game drives the entity (its car shares it).
+std::map<uint16_t, jitter::Lateness> g_lateness;
+jitter::Params jitterParams() {
+    jitter::Params k;
+    k.minMs = g_cfg.delayMs;
+    k.maxMs = std::max(g_cfg.delayMs, g_cfg.delayMaxMs);
+    return k;
+}
+
 bool logServerTime(uint32_t& ms) {
     if (!g_clock.have) return false;
     ms = g_clock.serverNow(nowMs());
@@ -822,14 +875,16 @@ bool applyNode(Remote& rm, uint8_t node, const std::vector<uint8_t>& d) {
 }
 
 // Adds a pose taken at `t`, in time order whatever order it arrived in (proto/src/timeline.rs).
-void pushSample(Remote& rm, uint32_t t, const Pose& p, size_t cap) {
+// true: it was new (not a repeat, not older than all we keep).
+bool pushSample(Remote& rm, uint32_t t, const Pose& p, size_t cap) {
     rm.lastData = nowMs();
     auto it = rm.samples.end();
     while (it != rm.samples.begin() && tdiff(std::prev(it)->first, t) > 0) --it;
-    if (it != rm.samples.begin() && std::prev(it)->first == t) return;  // a repeat
-    if (it == rm.samples.begin() && rm.samples.size() >= cap) return;  // older than all we keep
+    if (it != rm.samples.begin() && std::prev(it)->first == t) return false;  // a repeat
+    if (it == rm.samples.begin() && rm.samples.size() >= cap) return false;  // older than all we keep
     rm.samples.insert(it, {t, p});
     while (rm.samples.size() > cap) rm.samples.pop_front();
+    return true;
 }
 
 // The blob being put together (scripts: resource files, events, state).
@@ -1338,6 +1393,13 @@ void onItem(const Item& it, uint64_t now) {
         }
         if (it.net == g_myId) break;
         Remote& rm = g_remotes[it.net];
+        if (rm.left || rm.stale) {
+            // Back in range in the frame it left (GONE then ENTITY), or after no news: its old poses are from before
+            // (300 m away, or seconds ago); drawn between them and the new ones it would glide across the map.
+            rm.samples.clear();
+            rm.events.clear();
+            rm.stale = false;
+        }
         rm.owner = it.owner;
         rm.kind = it.entityKind;
         rm.left = false;
@@ -1628,6 +1690,9 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         g_lastFromServer = now;
         r.get<uint32_t>();  // server tick
         uint8_t count = r.get<uint8_t>();
+        // The remotes whose newest pose this snapshot brought (a server may send several poses of one, oldest first).
+        uint16_t newer[32];
+        int newerN = 0;
         for (int i = 0; i < count && r.ok; ++i) {
             uint16_t net = r.get<uint16_t>();
             uint32_t t = r.get<uint32_t>();
@@ -1635,8 +1700,33 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             if (!r.ok || net == g_myId) continue;
             auto f = g_remotes.find(net);
             if (f == g_remotes.end() || f->second.left) continue;  // not told about it yet
-            pushSample(f->second, t, p, 64);
-            f->second.lastSeen = now;
+            Remote& rm = f->second;
+            if (rm.stale) {
+                // News again after none for 5 s: the server still has it in our range (it sends no ENTITY again), so
+                // it is made again from the record we kept. Before, it was forgotten and never shown again.
+                logf("player %u (%s): news again after %llu s: shown again", net, rm.name.c_str(),
+                     (unsigned long long)((now - rm.staleSince) / 1000));
+                rm.stale = false;
+                rm.samples.clear();
+                rm.events.clear();
+                rm.nextSpawnTry = now;
+            }
+            bool fresh = pushSample(rm, t, p, 64);
+            rm.lastSeen = now;
+            if (fresh && rm.samples.back().first == t && newerN < 32 &&
+                std::find(newer, newer + newerN, net) == newer + newerN)
+                newer[newerN++] = net;
+        }
+        // How late each sender's newest pose came (adaptive_delay): once per snapshot, the newest only (the ones
+        // before it in the same snapshot waited at the server for its tick, which the next pose will not).
+        if (g_clock.have) {
+            uint32_t sn = sharedNow(now);
+            jitter::Params k = jitterParams();
+            for (int i = 0; i < newerN; ++i) {
+                auto f = g_remotes.find(newer[i]);
+                if (f == g_remotes.end() || f->second.localClock || f->second.samples.empty()) continue;
+                g_lateness[f->second.owner].add(tdiff(sn, f->second.samples.back().first), now, k.window);
+            }
         }
         break;
     }
@@ -1680,9 +1770,20 @@ float angleLerp(float a, float b, float t) {
 
 // Where the remote is drawn now on its timeline: `delay_ms` behind the shared clock
 // (the mirror: `mirror_delay_ms` behind our own clock).
+// With adaptive_delay (the default) that is its own delay (jitter.h), never under delay_ms.
 uint32_t renderTime(const Remote& rm, uint64_t now) {
     if (rm.localClock) return static_cast<uint32_t>(now - static_cast<uint64_t>(g_cfg.mirrorDelayMs));
-    return g_clock.serverNow(now) - static_cast<uint32_t>(g_cfg.delayMs);
+    int d = g_cfg.adaptiveDelay && rm.delay.ms >= 0 ? static_cast<int>(std::lround(rm.delay.ms)) : g_cfg.delayMs;
+    return sharedNow(now) - static_cast<uint32_t>(d);
+}
+
+// Once a frame, for every remote: its delay toward what its sender's poses need.
+void delayStep(Remote& rm, uint64_t now) {
+    if (rm.localClock || !g_cfg.adaptiveDelay) return;
+    jitter::Params k = jitterParams();
+    auto f = g_lateness.find(rm.owner);
+    float target = static_cast<float>(f != g_lateness.end() ? f->second.target(k) : k.minMs);
+    rm.delay.step(target, now, k);
 }
 
 // The pose at timeline time `t`: between the samples around it, or the last one carried
@@ -2108,7 +2209,8 @@ void spawnJobStep() {
 void spawnOrphans() {
     if (g_job.state != 3) return;
     auto f = g_remotes.find(g_job.id);
-    if (f != g_remotes.end() && f->second.firstSeen == g_job.firstSeen && !f->second.spawned) return;
+    // A remote with no news (stale) takes no copy until its news comes again: its job would hold every other one.
+    if (f != g_remotes.end() && f->second.firstSeen == g_job.firstSeen && !f->second.spawned && !f->second.stale) return;
     if (g_job.ok && g_job.out.valid() && ENTITY::DOES_ENTITY_EXIST(g_job.out)) {
         Remote gone;
         gone.kind = g_job.vehicle ? ENTITY_VEHICLE : ENTITY_PLAYER;
@@ -2245,7 +2347,11 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     // pose and drops onto its wheels, and its rotation is written only when it is off by more than 2 degrees.
     bool snap = !rm.carPlaced || errH > g_cfg.carSnap || std::fabs(dz) > 3.0f;
     if (snap) {
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2] + 0.3f), FALSE, FALSE, FALSE, -1.0f);
+        // car_snap_lift (standing) and car_snap_lift_moving: a moving car put back 0.3 m up came down off its wheels
+        // (0 % on all wheels, 1.1-1.2 m above the ground against its pose's 0.8, 21:25 with a real player at 15 m/s):
+        // a bounce every time it was put back.
+        float lift = std::hypot(p.vel[0], p.vel[1]) > 2.0f ? g_cfg.carSnapLiftMoving : g_cfg.carSnapLift;
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2] + lift), FALSE, FALSE, FALSE, -1.0f);
         if (rm.carPlaced) ++rm.car.snaps;
         rm.carPlaced = true;
         rm.carStill = false;
@@ -2343,8 +2449,21 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
         showAgain(id, rm);
         if (!inAny) {
             rm.leaving = 0;
+            rm.keptIn = false;
             return false;
         }
+        // enter_keep: its copy sat down (getting in with the animation) before its sender did: its VEHICLE node is
+        // still to come. Pulled out here, it was told to get in again (twice in a row, the car leaving meanwhile).
+        // Left in while its MOTION node says it is getting in (6 s at most, as long as the animation is given).
+        bool gettingIn = rm.haveMotion && (rm.motion.bits & anim::MB_ENTERING) && rm.motion.enterNet && now - rm.motionAt < 6000;
+        if (g_cfg.enterKeep && g_cfg.enterAnim && gettingIn && !rm.leaving) {
+            if (!rm.keptIn) {
+                rm.keptIn = true;
+                logf("enter anim: player %u (%s) sat down before its sender: left in until its VEHICLE node comes", id, rm.name.c_str());
+            }
+            return true;
+        }
+        rm.keptIn = false;
         if (!rm.leaving) {
             vh::invoke<void>(0xC090DDB8AFB2AB20ull, rm.ped, 0, 0);  // TASK_LEAVE_ANY_VEHICLE
             rm.leaving = now;
@@ -2828,6 +2947,12 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     Vector3 target = vec(p.pos[0], p.pos[1], p.pos[2]);
     if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) mirrorMeasure(rm, p, err, now);
     rm.lastErr = err;
+    if (speed > 0.5f) {
+        // For the log: the error along the motion (+ the ped is behind) and across it.
+        ++rm.diagMove.n;
+        rm.diagMove.behindSum += (dx * p.vel[0] + dy * p.vel[1]) / speed;
+        rm.diagMove.besideSum += std::fabs(dx * p.vel[1] - dy * p.vel[0]) / speed;
+    }
     if (g_cfg.aheadMs > 0 && speed > 1.0f) {
         // ahead_ms: follow the pose this much later (the ped runs ~0.4 s behind what it is given); measured
         // above against the real one. For a player past its newest pose this is poseAt's extrapolation.
@@ -2950,7 +3075,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         if (rm.jumpWay == 5 || rm.jumpWay == 8 || rm.jumpWay == 9) {
             // jump_place=coords: SET_ENTITY_COORDS every frame (with it the game crashed ~60 % of the runs; with
             // the copy not jumping, 0 of 3); nooffset: SET_ENTITY_COORDS_NO_OFFSET.
-            if (g_cfg.jumpPlace == 1)
+            if (g_cfg.jumpPlace == 1 || !g_cfg.placeOffset)  // place_offset=0: no ~1 m lift over the arc
                 ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, target, FALSE, FALSE, FALSE, -1.0f);
             else
                 ENTITY::SET_ENTITY_COORDS(rm.ped, target, FALSE, FALSE, FALSE, FALSE, -1.0f);
@@ -2999,6 +3124,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     float curA[3] = {cur.x, cur.y, cur.z}, curV[3] = {0, 0, zVel};
     follow::Step o = follow::step(g_cfg.move, fk, rm.follow, tg, curA, curV, now);
     if (o.place) {
+        ++rm.diagMove.places;
         bool full = o.err > fk.teleportM || g_cfg.move == follow::SET;
         bool fromFar = o.err > fk.teleportM;
         if (fromFar && g_cfg.placeClear) {
@@ -3008,7 +3134,13 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             bb(id, "clear-before-place");
         }
         bb(id, fromFar ? "place-far" : "place", o.placePos, o.err);
-        ENTITY::SET_ENTITY_COORDS(rm.ped, vec(o.placePos[0], o.placePos[1], o.placePos[2]), FALSE, FALSE, FALSE, full, -1.0f);
+        // place_offset=0 (default): SET_ENTITY_COORDS_NO_OFFSET, at the pose's height. SET_ENTITY_COORDS lifts a ped
+        // by the game's placing offset (~0.9 m: a friend running 3 m behind was placed half way three times in a
+        // second and stood 1.75-1.89 m above the ground against 0.94, 21:22:33): it flew, then fell.
+        if (g_cfg.placeOffset)
+            ENTITY::SET_ENTITY_COORDS(rm.ped, vec(o.placePos[0], o.placePos[1], o.placePos[2]), FALSE, FALSE, FALSE, full, -1.0f);
+        else
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(o.placePos[0], o.placePos[1], o.placePos[2]), FALSE, FALSE, FALSE, -1.0f);
         if (o.err > fk.teleportM) {
             if (id == kMirrorId || g_cfg.observe) { ++g_mstats.placed; ++g_mtotal.placed; }
             logf("player %u (%s): %.1f m off, placed", id, rm.name.c_str(), o.err);
@@ -3088,6 +3220,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         TASK::TASK_STAND_STILL(rm.ped, -1);
     }
     if (o.moveRate > 0 && !g_cfg.noRate) {
+        ++rm.diagMove.rateN;
+        rm.diagMove.rateSum += o.moveRate;
         PED::SET_PED_MOVE_RATE_OVERRIDE(rm.ped, o.moveRate);
         if (g_cfg.forceGait && tg.gait) {  // force_gait=1: hold the sender's gait every frame, not the task's
             PED::SET_PED_MAX_MOVE_BLEND_RATIO(rm.ped, 3.0f);
@@ -3253,7 +3387,7 @@ void drawDebug(Ped me, uint64_t now) {
     for (auto& [id, rm] : g_remotes) {
         Pose p;
         bool have = poseAt(rm, renderTime(rm, now), p);
-        int32_t age = rm.samples.empty() ? -1 : tdiff(rm.localClock ? static_cast<uint32_t>(now) : g_clock.serverNow(now), rm.samples.back().first);
+        int32_t age = rm.samples.empty() ? -1 : tdiff(rm.localClock ? static_cast<uint32_t>(now) : sharedNow(now), rm.samples.back().first);
         snprintf(b, sizeof b, "%u %s %s | %s | modelo 0x%llX | poses %zu (ultima hace %d ms) | error %.2f m", id,
                  rm.kind == ENTITY_VEHICLE ? "car" : "player", rm.name.c_str(), rm.state.c_str(),
                  (unsigned long long)rm.model, rm.samples.size(), age, rm.lastErr);
@@ -3535,6 +3669,15 @@ uint64_t g_diagLast = 0, g_meLast = 0;
 float g_mePrev[3] = {};
 uint32_t g_resentSeen = 0;
 
+// "moving: 1.20 m behind, 0.30 m beside, placed 2, rate 1.35": where a moving copy is against its pose this second.
+std::string moveText(const Remote::MoveStats& m) {
+    if (!m.n) return "";
+    char b[128];
+    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n, m.besideSum / m.n,
+                  m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
+    return b;
+}
+
 void diagFrame(Ped me, uint64_t now) {
     for (auto& [id, rm] : g_remotes) {
         if (id == kMirrorId || !rm.spawned || rm.samples.empty()) continue;
@@ -3572,11 +3715,14 @@ void diagFrame(Ped me, uint64_t now) {
         bool busy = sent > 0.3f || rm.diagErrMax > 0.5 || rm.starved || !rm.spawned || rm.vehNet;
         if (busy || tenth)
             logf("ent %u (%s): %s | off %.2f m (max %.2f), %.2f m above our ground | sent %.1f m/s %s, shown %.1f m/s | "
-                 "%d of %d frames past its newest pose | newest data %lld ms old%s",
+                 "%d of %d frames past its newest pose | newest data %lld ms old, drawn %d ms behind%s%s",
                  id, rm.name.c_str(), rm.state.c_str(), rm.diagFrames ? rm.diagErrSum / rm.diagFrames : 0.0, rm.diagErrMax, agl, sent,
                  have ? flagText(p.flags).c_str() : "-", shown > 200 ? 0.f : shown, rm.starved, rm.diagFrames,
                  rm.lastData ? (long long)(now - rm.lastData) : -1LL,
-                 rm.vehNet ? (", in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "");
+                 rm.localClock ? g_cfg.mirrorDelayMs : static_cast<int>(tdiff(sharedNow(now), renderTime(rm, now))),
+                 rm.vehNet ? (", in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "",
+                 moveText(rm.diagMove).c_str());
+        rm.diagMove = Remote::MoveStats{};
         rm.diagFrames = rm.starved = 0;
         rm.diagErrSum = rm.diagErrMax = 0;
     }
@@ -3688,7 +3834,7 @@ void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now) {
     Item it;
     it.kind = ITEM_EVENT;
     it.net = static_cast<uint16_t>(g_myId);
-    it.t = g_clock.serverNow(now);
+    it.t = sharedNow(now);
     it.event = event;
     it.data = data;
     g_relSend.push(it);
@@ -3849,7 +3995,7 @@ void sendStage2(Ped me, uint64_t now) {
             Writer w(MOVE);
             w.put<uint16_t>(mv.net);
             w.put<uint32_t>(++g_seq);
-            w.put<uint32_t>(g_clock.serverNow(now));
+            w.put<uint32_t>(sharedNow(now));
             w.pose(vp);
             if (g_srvVehicles) w.put<uint16_t>(mv.epoch);  // an older server does not read past the pose
             sendMsg(w);
@@ -4894,6 +5040,7 @@ void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
     receiveAll(now);
+    if (g_clock.have) g_shownClock.step(g_clock.offset, now);
     chatQueueStep();  // lines typed since the last tick (natives only work here)
     freeroam::step(me, now);
     phone::step(me, now);
@@ -4916,6 +5063,7 @@ void tickBody() {
         }
         g_myId = -1;
         g_lastFromServer = 0;
+        g_lateness.clear();        // the ids start over too
         g_session = newSession();  // our lanes start over: a new session on the server too
         g_relSend = RelSend{};
         g_relRecv = RelRecv{};
@@ -4939,7 +5087,9 @@ void tickBody() {
         sendMsg(w);
         g_lastHello = now;
     }
-    if (me.valid() && now - g_lastPose >= 50) {
+    if (me.valid() && now >= g_nextPose) {
+        // 20 Hz on average: at 60 fps every third frame (50 ms); at 45 fps 44 then 66 ms, not 66 every time (15 Hz).
+        g_nextPose = std::max(g_nextPose + 50, now + 25);
         Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
         Pose p;
         p.pos[0] = at.x;
@@ -4963,7 +5113,7 @@ void tickBody() {
             Writer w(MOVE);
             w.put<uint16_t>(static_cast<uint16_t>(g_myId));
             w.put<uint32_t>(++g_seq);
-            w.put<uint32_t>(g_clock.serverNow(now));
+            w.put<uint32_t>(sharedNow(now));
             w.pose(p);
             sendMsg(w);
         }
@@ -4989,7 +5139,7 @@ void tickBody() {
                 Item it;
                 it.kind = ITEM_EVENT;
                 it.net = static_cast<uint16_t>(g_myId);
-                it.t = g_clock.serverNow(now);
+                it.t = sharedNow(now);
                 it.event = EVENT_JUMP;
                 g_relSend.push(it);
             }
@@ -5014,11 +5164,22 @@ void tickBody() {
     }
 
     // Players who left, or the server stopped sending (out of range, or gone).
+    // No news for 5 s while the server still counts it in our range (it sent no GONE): a lost stretch of the network
+    // that came back before we joined again (8 s). Its copy goes, but its record (name, model, seat...) stays: the
+    // server sends no ENTITY again for it, so when its poses come again it is made again from that. Forgotten for
+    // good after 60 s of no news.
     for (auto it = g_remotes.begin(); it != g_remotes.end();) {
         Remote& rm = it->second;
         bool stale = it->first != kMirrorId && rm.lastSeen && now - rm.lastSeen > 5000;
-        if (rm.left || stale) {
-            if (stale && !rm.left) logf("player %u (%s): no news for 5 s, removed", it->first, rm.name.c_str());
+        if (stale && !rm.left && !rm.stale) {
+            logf("player %u (%s): no news for 5 s, removed (kept 60 s in case its news comes again)", it->first, rm.name.c_str());
+            deletePed(rm);
+            rm.stale = true;
+            rm.staleSince = now;
+            rm.samples.clear();
+            rm.events.clear();
+        }
+        if (rm.left || (rm.stale && now - rm.staleSince > 60000)) {
             deletePed(rm);
             it = g_remotes.erase(it);
         } else {
@@ -5030,6 +5191,8 @@ void tickBody() {
     if (me.valid()) {
         bool spawnedOne = false;
         for (auto& [id, rm] : g_remotes) {
+            delayStep(rm, now);
+            if (rm.stale) continue;  // its news first
             if (!rm.spawned) {
                 if (!spawnedOne) spawnedOne = trySpawn(id, rm, now);
                 continue;

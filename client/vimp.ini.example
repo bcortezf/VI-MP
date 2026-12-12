@@ -16,8 +16,19 @@ tags=1
 tag_height=1.0
 ; How far behind real time remote players are shown, to smooth them out.
 delay_ms=120
+; adaptive_delay=1: each player (and the car they drive) is shown as far behind as their poses need to arrive in time
+; over your network and theirs (from delay_ms up to delay_max_ms; on a LAN it stays at delay_ms). 0: always delay_ms.
+adaptive_delay=1
+delay_max_ms=400
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
+; place_offset=0: a remote ped placed (far off, or part of the way when it lags 3 m) is put at its pose's height
+; (SET_ENTITY_COORDS_NO_OFFSET); 1: SET_ENTITY_COORDS, which lifts it ~1 m (it flew, then fell), as before.
+place_offset=0
+; A remote car more than car_snap m off is put back at once, car_snap_lift m above its pose when standing and
+; car_snap_lift_moving m when moving (0.3 lifted a moving car off its wheels: a bounce each time).
+car_snap_lift=0.3
+car_snap_lift_moving=0.05
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0
@@ -100,6 +111,9 @@ ped_guard=1
 ; enter_anim=1: a remote player getting into a car near you walks in with the animation (TASK_ENTER_VEHICLE),
 ; and gets out with it (TASK_LEAVE_VEHICLE with leave_flags, 1 or 0); 0: put in and out at once. [enter anim:] [leave anim:]
 enter_anim=1
+; enter_keep=1: a copy that sits down before its sender (its animation was quicker) stays in until the sender's
+; VEHICLE node comes; 0: pulled out and told to get in again, as before.
+enter_keep=1
 leave_flags=1
 ; Jumps: rising faster than jump_vz m/s on foot counts as a jump too (IS_PED_JUMPING misses some; 0: only it).
 ; jump_mode=15: a remote jumps with TASK_JUMP and is left alone jump_hold_ms. [jump:] [jump test:]

@@ -1,0 +1,9 @@
+[Unit]
+Description=VI:MP: restart the node's VI:MP servers when their branch or release has something new
+After=network-online.target wings.service mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/vimp-autoupdate
+ExecStart=/usr/local/sbin/vimp-autoupdate

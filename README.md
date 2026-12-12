@@ -25,6 +25,7 @@ the mod's own interface.
 | `client/` | `vimp.asi`: the client, a ViceHook plugin (C++). |
 | `cli/` | `vimp`: install the client, list servers, host, and start the game connected (`vimp help`). |
 | `launcher/` | The window (server list, connect), in HTML; not hosted by `vimp` yet. |
+| `examples/` | Other ways to run the server: a Pterodactyl egg and node updater (`examples/README.md`). |
 | `design/`, `assets/fonts/` | The identity: wordmark, palette, typefaces (`docs/IDENTITY.md`). |
 
 ## Needs
@@ -41,6 +42,10 @@ the mod's own interface.
 tools\build.cmd C:\vicehook
 tools\install.cmd C:\larp C:\vicehook
 ```
+
+`tools\fetch-vicehook.ps1` gets ViceHook the way a release does (the commit `release.yml` pins, with
+`third_party\vicehook-patches` applied) and builds it in `vicehook` beside this repo (or `-Dest <folder>`);
+`tools\fetch-opus.ps1` gets libopus for the voice chat. Then pass that folder to `build.cmd` and `install.cmd`.
 
 `install.cmd` copies `ViceHook.dll`, `vimp.asi` and `vimp.ini` into `<larp>\mods\`. To take VI:MP out, delete
 those three files.
@@ -112,6 +117,8 @@ from where you stand. Start the game; the badge in the corner turns green and th
 
 The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their firewall; every player sets
 `server=<host ip>:7788` in `vimp.ini`.
+
+To run it on a server or a hosting panel instead, see [`examples/`](examples/) (Pterodactyl so far).
 
 ## Event limits
 
