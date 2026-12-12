@@ -1,2 +1,5 @@
 # Patches must keep their exact bytes (git apply on a Windows checkout fails on CRLF).
 *.patch -text
+
+# Shell scripts run on Linux (the Pterodactyl egg), so they keep LF on every checkout.
+*.sh text eol=lf

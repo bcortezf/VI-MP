@@ -116,6 +116,59 @@ void gate() {
     }
 }
 
+void budget() {
+    using namespace script_guard;
+    FileBudget b;
+    check(b.fits(4u << 20, 0, true, 0, true, 0), "budget: a first file");
+    b.kept(4u << 20, 0);
+    check(b.bytes == (4u << 20), "budget: counted");
+    check(b.fits(1, 4u << 20, false, 1, false, 1), "budget: a file replaced by a smaller one");
+    b.kept(1, 4u << 20);
+    check(b.bytes == 1, "budget: the old size is given back");
+    b.bytes = kMaxFilesBytes - 10;
+    check(b.fits(10, 0, true, 5, false, 3), "budget: up to the limit");
+    check(!b.fits(11, 0, true, 5, false, 3), "budget: past the limit refused");
+    check(b.fits(11, 1, false, 5, false, 3), "budget: past the limit, but replacing");
+    check(!b.fits(static_cast<size_t>(-1), 0, true, 5, false, 3), "budget: no overflow");
+    b.bytes = 0;
+    check(!b.fits(1, 0, true, kMaxResourceFiles, false, 1), "budget: too many files in a resource");
+    check(b.fits(1, 0, false, kMaxResourceFiles, false, 1), "budget: replacing one of them");
+    check(!b.fits(1, 0, true, 0, true, kMaxResources), "budget: too many resources");
+    check(b.fits(1, 0, true, 0, false, kMaxResources), "budget: a file of a resource we have");
+    b.bytes = 5;
+    b.dropped(9);
+    check(b.bytes == 0, "budget: never below zero");
+}
+
+void untyped() {
+    using namespace script_guard;
+    auto all = [](uint32_t) { return true; };
+    auto none = [](uint32_t) { return false; };
+    check(!numberNamesMemory(0, all) && !numberNamesMemory(1, all) && !numberNamesMemory(0xFFFF, all), "number: the first 64 KB is never memory");
+    check(numberNamesMemory(0x10000, all) && numberNamesMemory(0x3F800000, all) && numberNamesMemory(0xFFFFFFFFu, all),
+          "number: memory there, refused");
+    check(!numberNamesMemory(0x10000, none) && !numberNamesMemory(0x7FFE0000, none), "number: no memory there, a value");
+    // A real address of this process, cut to 32 bits, when it is below 4 GB.
+    auto committed = [](uint32_t v) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        return VirtualQuery(reinterpret_cast<void*>(static_cast<uintptr_t>(v)), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT;
+    };
+    void* low = VirtualAlloc(reinterpret_cast<void*>(0x20000000), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (low) {
+        check(numberNamesMemory(0x20000000u, committed) && numberNamesMemory(0x20000FFFu, committed), "number: our own page below 4 GB");
+        VirtualFree(low, 0, MEM_RELEASE);
+        check(!numberNamesMemory(0x20000000u, committed), "number: the page freed, a value again");
+    }
+
+    check(arenaPlace(0, 1u << 20, 10) == 0, "arena: the first string");
+    check(arenaPlace(11, 1u << 20, 10) == 16, "arena: 16 bytes apart");
+    check(arenaPlace(0, kStringSlack + 10, 10) == 0, "arena: fits exactly with its slack");
+    check(arenaPlace(0, kStringSlack + 9, 10) == static_cast<size_t>(-1), "arena: no room for the slack");
+    check(arenaPlace(1u << 20, 1u << 20, 0) == static_cast<size_t>(-1), "arena: full");
+    check(arenaPlace(0, 8u << 20, kMaxNativeString + 1) == static_cast<size_t>(-1), "arena: a string too long");
+    check(arenaPlace(static_cast<size_t>(-8), 1u << 20, 1) == static_cast<size_t>(-1), "arena: no overflow");
+}
+
 // Runs `code` in a sandboxed state; true when it returns true.
 bool lua(const char* code) {
     lua_State* L = luaL_newstate();
@@ -158,6 +211,8 @@ int main() {
     files();
     containment();
     gate();
+    budget();
+    untyped();
     sandbox();
     if (g_failed) {
         printf("%d check(s) failed\n", g_failed);

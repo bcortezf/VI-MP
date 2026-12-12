@@ -10,7 +10,28 @@ vimp-server --cfg server.cfg [--resources folder]
 
 `server.cfg`: `ensure`/`start`/`stop`, `set`/`setr`/`sets` (convars; `setr` also reaches the clients), `exec`.
 `[category]` folders inside `resources\` are walked as in FiveM. What you type in the server window runs as a
-command (`RegisterCommand`, source 0). `testdata\example` is a small working example.
+command (`RegisterCommand`, source 0). `testdata\example` is a small working example, with the default
+resources below; the release zip's `server\` folder is made from it.
+
+## Default resources
+
+The server comes with these in `resources\`, and its example `server.cfg` ensures them. Remove an `ensure` line
+to do without one.
+
+| Resource | What it does |
+|---|---|
+| `playerblips` | A minimap blip on every other player. Only for players in range (`vimp_range`, 300 m by default): further away there is no copy to put it on |
+| `hardcap` | Refuses a player while the server holds `sv_maxclients` players, also when a script lowers it while the server runs |
+| `admin` | `/players` (ids, names, distance), `/tp <id\|name>`, `/bring <id\|name>`, `/announce <text>`. Each needs ACE `command.<name>`; `players` typed in the server window also shows licenses |
+| `sessionmanager` | `exports.sessionmanager:getSession()`, `GlobalState.sessionPlayers`, `session` in the server window, and an answer to the old `hostingSession` event |
+| `spawnmanager` | FiveM's exports (`addSpawnPoint`, `spawnPlayer`, `setAutoSpawn`...) for gamemodes that call them. It does nothing until a script uses it; a spawn point's model is not applied |
+
+`playerblips`, `hardcap`, `sessionmanager` and `spawnmanager` are adapted from vimp (gecko-vimp), GPL-3.0-or-later
+(`THIRD_PARTY.md`). Its other resources are not included: `chat` and `playernames` are part of VI:MP itself;
+`mapmanager` needs resource metadata on the client and `onResourceStarting`, which VI:MP does not have yet, and
+`basic-gamemode` needs `mapmanager`; `races` is driven by client commands, which cannot be typed in VI:MP's chat
+yet, and draws with natives VI:MP has no names for; `rconlog` logs chat lines through an event VI:MP's server does
+not raise.
 
 ## Changing resources while the server runs
 
@@ -60,12 +81,56 @@ The command runs once the script that asked has returned, so a resource may rest
 | State bags: Player(id).state, GlobalState, Entity(id).state, AddStateBagChangeHandler | done; replicated to clients |
 | Players: GetPlayers, GetPlayerName, GetPlayerPed, GetEntityCoords, DropPlayer, `vimp:<name>` identifiers | done |
 | Events playerJoining, playerDropped, onResourceStart, onResourceStop | done |
+| `playerConnecting` with deferrals | done (`server/src/deferral.rs`, below) |
+| Latent events: TriggerLatentClientEvent(Internal), TriggerLatentServerEvent(Internal) | done (`proto/src/latent.rs`, `client/latent.h`) |
 | `restart`, `ensure`, `start`, `stop`, `refresh` while the server runs; `vimp_autoreload` | done (`server/src/manager.rs`) |
 | ACE permissions | done (`server/src/ace.rs`) |
+| FiveM's limits on events from clients (`rateLimiter_netEvent*`) | done (`server/src/ratelimit.rs`) |
+| Kick and ban: console, chat commands with ACE, `bans.json`, TempBanPlayer (10 minutes) | done (`server/src/bans.rs`, `admin.rs`) |
 | Client scripts in vimp.asi | done (`client/scripts.cpp`) |
 | JS scripts | no (skipped with a warning) |
 | Voice (Mumble* functions) | state only, no audio yet |
 | NUI (resource HTML pages) | done: a WebView2 window over the game (`docs/NUI.md`) |
+
+## The chat
+
+VI:MP's chat is part of VI:MP, not a resource. What a server script says to it with FiveM's
+`TriggerClientEvent('chat:addMessage', target, message)` is shown there: a string, or a table with `args` (the
+author first, when there is more than one). Colours and templates are not drawn, and a line is cut at 150
+characters. A client script's own `TriggerEvent('chat:addMessage', ...)` shows nothing yet.
+
+A line typed with a slash runs the command of that name that a **server** script registered
+(`RegisterCommand`); it needs ACE `command.<name>` when the command is restricted. Commands registered by client
+scripts do not run from the chat yet (key mappings and `ExecuteCommand` do run them).
+
+## playerConnecting
+
+As in FiveM: `name`, `setKickReason` and `deferrals`, with `source` the temporary id of the player.
+GetPlayerName, GetPlayerIdentifiers, GetPlayerEndpoint, IsPlayerAceAllowed, DropPlayer and TempBanPlayer take that
+id; GetPlayers does not list it. `playerJoining` then gets it as its argument.
+
+```lua
+AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+    local src = source
+    deferrals.defer()
+    Wait(0)
+    deferrals.update('Checking the list...')
+    if not IsPlayerAceAllowed(src, 'join') then
+        return deferrals.done('You are not on the list.')
+    end
+    deferrals.done()
+end)
+```
+
+- `defer`, `update(message)`, `done()`, `done(reason)` and `CancelEvent()` with `setKickReason` work as FiveM's.
+  A resource that stops while it defers a player refuses that player.
+- The player sees `update`'s text above the connection badge, and the reason when refused. A client of VI:MP 0.2
+  keeps showing "Connecting..." and reads only the first 32 bytes of a reason.
+- `presentCard`: VI:MP draws no Adaptive Cards. It shows the text of the card's TextBlocks as an update, says so
+  once in the console, and never calls the callback: a resource that waits for an answer to a card keeps the
+  player waiting until the time runs out.
+- `handover` does nothing (there is no loading screen that would read it).
+- `set vimp_deferral_timeout 300` in `server.cfg` gives a long queue more time (seconds; 120 by default).
 
 ## On the wire
 

@@ -7,7 +7,9 @@
 //! `GetParentResourceName()` and turns `fetch`/`XMLHttpRequest` to `https://<resource>/<name>` into calls to
 //! that resource's `RegisterNUICallback`, answered over the socket.
 //!
-//! While no page holds the focus the window lets the mouse through and never takes the keyboard; when one
+//! While no page holds the focus the window lets the mouse through and never takes the keyboard (a layered
+//! window: Windows draws one only once its layer attributes are set, which tao leaves out; without them every
+//! page was invisible until one took the focus). When one
 //! does (SetNuiFocus), the window comes to the front and the page gets both; then the game gets the
 //! foreground back. It ends when the game's process does, or when the socket closes.
 //!
@@ -60,6 +62,17 @@ extern "system" {
     fn IsWindow(hwnd: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+}
+
+/// Whether the mouse goes through the window to the game. Through: tao makes the window layered
+/// (WS_EX_TRANSPARENT | WS_EX_LAYERED), and a layered window is not drawn until its attributes are set
+/// (LWA_ALPHA, opaque: the page's own transparency stays).
+fn click_through(window: &tao::window::Window, on: bool) {
+    let _ = window.set_ignore_cursor_events(on);
+    if on {
+        unsafe { SetLayeredWindowAttributes(window.hwnd() as isize, 0, 255, 2) };
+    }
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -102,7 +115,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         builder = builder.with_owner_window(game);
     }
     let window = builder.build(&event_loop).map_err(|e| format!("nui: cannot open the window: {e}"))?;
-    let _ = window.set_ignore_cursor_events(true);
+    click_through(&window, true);
 
     // The socket, read on a thread of its own.
     {
@@ -258,7 +271,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let _ = webview.evaluate_script(&format!("__vimpFocus({},{})", js_str(&res), on));
                         if on != focused {
                             focused = on;
-                            let _ = window.set_ignore_cursor_events(!on);
+                            click_through(&window, !on);
                             window.set_focusable(on);
                             if on {
                                 unsafe { SetForegroundWindow(window.hwnd()) };

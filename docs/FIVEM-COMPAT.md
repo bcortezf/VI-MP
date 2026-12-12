@@ -14,7 +14,7 @@ from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` genera
 | Lua (server and client) | CfxLua, FiveM's own Lua: its syntax and native vectors. Runs pma-voice unchanged | Done. Matrices and the `glm` library are left out |
 | JavaScript | None | Possible, expensive. It blocks the most resources (oxmysql, txAdmin) |
 | C# | None | Possible in theory. Not for now |
-| Events | The basics | Fully possible. Missing: `playerConnecting` with deferrals, resource and game events |
+| Events | The basics, `playerConnecting` with deferrals | Fully possible. Missing: resource and game events |
 | Exports | Done between Lua resources | Fully possible, including the `__cfx_export_` scheme bridges use |
 | Game natives | 1501 by name | Partial forever: GTA VI shares only 26 % of GTA V's names |
 | FiveM's own functions | 122 of 388 | Those that do not depend on the game are possible. Entity ones depend on sync |
@@ -139,17 +139,17 @@ it is a lot of work and most resources today are Lua.
 
 **Exists.** `AddEventHandler`, `RemoveEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerClientEvent` (to
 one, or to all with -1), `TriggerServerEvent`, network event protection, `source`, `GetInvokingResource`,
-`CancelEvent`, `WasEventCanceled`, and the events `playerJoining`, `playerDropped`, `onResourceStart` and
+`CancelEvent`, `WasEventCanceled`, latent events (`TriggerLatentClientEvent`, `TriggerLatentServerEvent`: in
+pieces at a rate, `docs/PROTOCOL.md`), the limits on events from clients (`netEvent`, `netEventFlood`,
+`netEventSize`, with their convars), and the events `playerJoining`, `playerDropped`, `onResourceStart` and
 `onServerResourceStart`.
 
 **Possible and clear.**
 
 | Missing | Note |
 |---|---|
-| `playerConnecting(name, setKickReason, deferrals)` | With `deferrals.defer/update/done/presentCard/handover`. This is where servers do whitelists and bans. It needs a connection step before entering the game. `presentCard` (adaptive cards) depends on the launcher UI |
+| `presentCard` in `playerConnecting` | VI:MP shows a card's text and never calls its callback. Drawing Adaptive Cards depends on the launcher UI |
 | `onResourceStarting`, `onResourceListRefresh` | `onResourceStop`, `onServerResourceStop`, `onClientResourceStart` and `onClientResourceStop` run |
-| Latent events (`TriggerLatentClientEvent`) | An alias today. Splitting and rate limiting are missing |
-| Size and rate limits for network events | Server protection |
 | `playerEnteredScope`, `playerLeftScope` | The server already filters by distance (300 m): it only has to emit the event |
 | `rconCommand`, `__cfx_internal:commandFallback` | The second is what the `chat` resource uses for unknown commands |
 
@@ -339,7 +339,9 @@ the console commands `restart`, `ensure`, `start`, `stop` and `refresh` (also th
 - `loadscreen`: depends on NUI.
 - FiveM's system resources (`sessionmanager`, `spawnmanager`, `mapmanager`, `chat`, `hardcap`, `baseevents`) come
   from `cfx-server-data`. Their licence has to be checked. Several resources require them as a dependency
-  (`spawnmanager` above all), so VI:MP needs its own versions.
+  (`spawnmanager` above all), so VI:MP needs its own versions. VI:MP now ships `sessionmanager`, `spawnmanager`
+  and `hardcap`, adapted from vimp (gecko-vimp), GPL-3.0-or-later (`docs/RESOURCES.md`); `chat` is part of VI:MP.
+  `mapmanager` and `baseevents` are missing.
 
 **Decided (2026-12-10).** `GetGameName()` answers `fivem`, as in FiveM, so that resources that check it run
 unchanged. `IsVimp()` answers `true` for those who want to tell the difference.
@@ -496,7 +498,7 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 ## Proposed order
 
 1. Manifest as real Lua, `@resource/file` (hot stop of resources: done).
-2. `playerConnecting` with deferrals (the `license:` identifier is done).
+2. `playerConnecting` with deferrals: done (`docs/RESOURCES.md`).
 3. The server's entity registry, network identifiers and routing buckets.
 4. CfxLua with native vectors: done.
 5. Native `oxmysql` and `PerformHttpRequest`.

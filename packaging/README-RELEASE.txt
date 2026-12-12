@@ -21,8 +21,10 @@ What is in this zip
                     such as VIctory forks (Raptor); vimp.exe puts it beside that layer's program
   vimp.ini.example  client settings; copied to larp\mods\vimp.ini on the first install
   vimp-server.exe   the server (the window's "Host server" runs it for you)
+  server.cfg.example  every server setting with its default, commented: copy it to server.cfg
   vimp-bot.exe      test players for a server
-  server\           an example server.cfg with one example resource
+  server\           an example server.cfg with the default resources (player blips, admin commands, hardcap...)
+                    and one example resource
   licenses\, LICENSE, THIRD_PARTY.md   licences
 
 Play (join a friend's server)
@@ -47,6 +49,9 @@ larp\vimp\<name>\data, and clears the game's autosaves there before each start; 
 touched). Use --story to play from your save.
 The world has only players by default (no ambient people or traffic, which each game would make on
 its own): players_only=0 in vimp.ini brings them back.
+
+Admin commands (the example server.cfg has the lines that give them to you, commented out):
+  /players, /tp <id or name>, /bring <id or name>, /announce <text>, /kick, /ban, /unban, /banlist
 
 In game:
   F2   settings menu (interface, chat, voice; changes are saved to vimp.ini at once)

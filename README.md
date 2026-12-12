@@ -25,6 +25,7 @@ the mod's own interface.
 | `client/` | `vimp.asi`: the client, a ViceHook plugin (C++). |
 | `cli/` | `vimp`: install the client, list servers, host, and start the game connected (`vimp help`). |
 | `launcher/` | The window (server list, connect), in HTML; not hosted by `vimp` yet. |
+| `examples/` | Other ways to run the server: a Pterodactyl egg and node updater (`examples/README.md`). |
 | `design/`, `assets/fonts/` | The identity: wordmark, palette, typefaces (`docs/IDENTITY.md`). |
 
 ## Needs
@@ -41,6 +42,10 @@ the mod's own interface.
 tools\build.cmd C:\vicehook
 tools\install.cmd C:\larp C:\vicehook
 ```
+
+`tools\fetch-vicehook.ps1` gets ViceHook the way a release does (the commit `release.yml` pins, with
+`third_party\vicehook-patches` applied) and builds it in `vicehook` beside this repo (or `-Dest <folder>`);
+`tools\fetch-opus.ps1` gets libopus for the voice chat. Then pass that folder to `build.cmd` and `install.cmd`.
 
 `install.cmd` copies `ViceHook.dll`, `vimp.asi` and `vimp.ini` into `<larp>\mods\`. To take VI:MP out, delete
 those three files.
@@ -113,6 +118,39 @@ from where you stand. Start the game; the badge in the corner turns green and th
 The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their firewall; every player sets
 `server=<host ip>:7788` in `vimp.ini`.
 
+To run it on a server or a hosting panel instead, see [`examples/`](examples/) (Pterodactyl so far).
+
+## Event limits
+
+A client's events (TriggerServerEvent) are limited as in FiveM: `netEvent` (50 a second, 200 at once: past it an
+event is thrown away), `netEventFlood` (75, 300: past it the player is put out) and `netEventSize` (128 KB a second,
+384 KB at once: past it the player is put out). Change them in `server.cfg`:
+
+```
+set rateLimiter_netEvent_rate 100
+set rateLimiter_netEvent_burst 400
+```
+
+## Kick and ban
+
+In the server's console: `kick <id> [reason]`, `ban <id|identifier> [minutes] [reason]` (no minutes, or 0: for
+good), `unban <identifier|#n>` and `banlist`. A player with ACE `command.kick`, `command.ban`... types the same
+in the chat with a slash. Give it in `server.cfg`:
+
+```
+add_ace group.admin command.kick allow
+add_ace group.admin command.ban allow
+add_principal identifier.license:<their license> group.admin
+```
+
+The default resource `admin` (docs/RESOURCES.md) adds `/players`, `/tp <id|name>`, `/bring <id|name>` and
+`/announce <text>`, each with its own ACE `command.<name>`.
+
+Bans are kept in `bans.json` beside `server.cfg` (without `--cfg`, until the server stops). `ban <id>` bans the
+player's install (`license:`) and network address (`ip:`, but never the server's own computer), so others behind
+the same address are kept out too. A player put out sees why on their screen; after a kick, they come back by
+starting the game again. A resource that registers `kick` or `ban` of its own takes the place of these.
+
 ## License
 
 Copyright (C) 2026 VI:MP contributors.
@@ -127,7 +165,14 @@ What it builds on (full notices in `THIRD_PARTY.md`):
 - ViceHook, MIT (Ethan Aldrich; `larp-support` branch by ACDevkit). Not included: build it yourself.
 - CfxLua (Lua 5.4 with FiveM's syntax, from citizenfx/lua) and GLM, MIT, in `third_party/cfxlua`.
 - Native names and ids: the GTA VI NativeDB of ScriptHook VI, CC BY 4.0, via ViceHook (`client/natives_fivem.inc`).
+- SixM, MIT: the ban list (`server/src/bans.rs`) is adapted from it.
 - Barlow, Barlow Condensed and Mr Dafoe typefaces, SIL Open Font License 1.1 (`assets/fonts`).
-- Ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
+- FiveM (LGPL v2, taken as GPL): the limits on events from clients (`server/src/ratelimit.rs`) are ported from it.
+- vimp (gecko-vimp), GPL-3.0-or-later: the vehicle table guard, one controller per game, how PvP hits are judged
+  and the default resources `playerblips`, `hardcap`, `sessionmanager` and `spawnmanager` are ported from it.
+- ReVIved-MP, GPL-3.0-or-later: the sync of a car's look and state, weapons and clothes on copies, and the PvP
+  rules and shots are ported from it.
+- viper, GPL-3.0-or-later: giving a copy its weapon and clothes is ported from it.
+- Other ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
 
 No game files are included. Grand Theft Auto and Rockstar Games are trademarks of Take-Two Interactive.

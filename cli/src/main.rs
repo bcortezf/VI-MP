@@ -17,6 +17,7 @@
 mod audio;
 mod hostcfg;
 mod ini;
+mod masterlist;
 mod modguard;
 mod runtime;
 mod update;

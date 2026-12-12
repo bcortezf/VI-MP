@@ -13,6 +13,8 @@ use std::time::Instant;
 use mlua::{Function, Lua, MultiValue, Value};
 
 use crate::ace::{self, Acl};
+use crate::admin;
+use crate::deferral::{Connect, Deferrals};
 use crate::luaval;
 use crate::resources::{Manifest, Resource, Val};
 
@@ -27,12 +29,24 @@ pub enum Out {
     Print(String),
     /// TriggerClientEvent: to a player, or every player with -1.
     ClientEvent { target: i32, name: String, args: Vec<u8> },
+    /// TriggerLatentClientEvent: as ClientEvent, in pieces at `rate` bytes a second (0: the default).
+    LatentClientEvent { target: i32, name: String, args: Vec<u8>, rate: i64 },
     /// A replicated state bag key changed (value packed; nil packs as 0xc0).
     State { bag: String, key: String, value: Vec<u8> },
     /// A replicated convar changed.
     Convar { name: String, value: String },
     /// DropPlayer.
     Drop { id: u16, reason: String },
+    /// kick, ban, unban or banlist (`admin`), by the console (src 0), a player or a resource.
+    Admin { words: Vec<String>, by: String, src: u16, allowed: bool },
+    /// A line for the chat of a player, or of every player with -1.
+    Chat { target: i32, line: String },
+    /// What playerConnecting's handlers say of connecting player `id`.
+    Connect { id: u16, verdict: Connect },
+    /// SetConvar of a `rateLimiter_...` one.
+    RateLimit { name: String, value: String },
+    /// TempBanPlayer.
+    TempBan { id: u16, reason: String, by: String },
     /// MumbleSetPlayerMuted: the player's voice reaches no one (or does again).
     VoiceMuted { id: u16, muted: bool },
     /// `start`, `stop`, `restart`, `ensure` or `refresh` (`name` is None for refresh), already
@@ -50,6 +64,64 @@ pub struct PlayerInfo {
     pub pos: Option<[f32; 3]>,
     pub endpoint: String,
     pub license: Option<String>,
+}
+
+struct Connecting {
+    info: PlayerInfo,
+    deferrals: Deferrals,
+    /// playerConnecting has run: from here each change is acted on at once.
+    ran: bool,
+}
+
+impl Host {
+    /// A player, joined or still connecting.
+    fn who(&self, id: u16) -> Option<&PlayerInfo> {
+        self.players.get(&id).or_else(|| self.connecting.get(&id).map(|c| &c.info))
+    }
+
+    /// Passes on where a connection stands; one that is decided is closed.
+    fn decide(&mut self, id: u16, verdict: Connect) {
+        if !matches!(verdict, Connect::Wait(_)) {
+            self.connecting.remove(&id);
+        }
+        self.out.push(Out::Connect { id, verdict });
+    }
+
+    /// A call on `deferrals` (or setKickReason) from `resource`. One for a connection that is
+    /// already decided does nothing, as in FiveM.
+    fn deferral(&mut self, resource: &str, id: u16, op: &str, text: &str) {
+        let Some(c) = self.connecting.get_mut(&id) else { return };
+        match op {
+            "defer" => c.deferrals.defer(resource),
+            "update" => c.deferrals.update(resource, text),
+            "done" => c.deferrals.done(resource),
+            "reject" => c.deferrals.reject(resource, text),
+            "reason" => return c.deferrals.set_kick_reason(text),
+            "card" => {
+                if !text.is_empty() {
+                    c.deferrals.update(resource, text);
+                }
+                if !self.card_warned {
+                    self.card_warned = true;
+                    self.out.push(Out::Print(format!("[{resource}] presentCard: VI:MP shows no cards, only their text, and never calls the callback")));
+                }
+                if text.is_empty() {
+                    return;
+                }
+                let Some(c) = self.connecting.get(&id) else { return };
+                if c.ran {
+                    let v = c.deferrals.state();
+                    self.decide(id, v);
+                }
+                return;
+            }
+            _ => return,
+        }
+        if c.ran {
+            let v = c.deferrals.state();
+            self.decide(id, v);
+        }
+    }
 }
 
 struct Vm {
@@ -80,6 +152,11 @@ struct Host {
     /// name -> (value, replicated)
     convars: HashMap<String, (String, bool)>,
     players: BTreeMap<u16, PlayerInfo>,
+    /// Players still connecting, by their temporary id: GetPlayerName and the identifiers answer
+    /// for them, GetPlayers does not list them.
+    connecting: HashMap<u16, Connecting>,
+    /// presentCard was told of once.
+    card_warned: bool,
     /// bag -> key -> (packed value, replicated)
     states: HashMap<String, HashMap<String, (Vec<u8>, bool)>>,
     /// command -> (resource, restricted)
@@ -243,10 +320,30 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "trigger_client",
-            lua.create_function(move |_, (name, target, args): (String, String, mlua::LuaString)| {
+            lua.create_function(move |lua, (name, target, args): (String, String, mlua::LuaString)| {
                 let target: i32 = target.trim().parse().unwrap_or(0);
                 if target != 0 {
-                    h.lock().unwrap().out.push(Out::ClientEvent { target, name, args: args.as_bytes().to_vec() });
+                    // The chat is VI:MP's own, not a resource: what a script says to it with
+                    // FiveM's chat:addMessage is shown there. The event is sent too.
+                    let said = match name.as_str() {
+                        "chat:addMessage" => chat_lines(lua, &args.as_bytes()),
+                        _ => Vec::new(),
+                    };
+                    let mut h = h.lock().unwrap();
+                    h.out.extend(said.into_iter().map(|line| Out::Chat { target, line }));
+                    h.out.push(Out::ClientEvent { target, name, args: args.as_bytes().to_vec() });
+                }
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "trigger_client_latent",
+            lua.create_function(move |_, (name, target, args, rate): (String, String, mlua::LuaString, f64)| {
+                let target: i32 = target.trim().parse().unwrap_or(0);
+                if target != 0 {
+                    let rate = rate.clamp(0.0, u32::MAX as f64) as i64;
+                    h.lock().unwrap().out.push(Out::LatentClientEvent { target, name, args: args.as_bytes().to_vec(), rate });
                 }
                 Ok(())
             })?,
@@ -364,6 +461,9 @@ impl Runtime {
                 {
                     let mut h = h.lock().unwrap();
                     h.convars.insert(name.clone(), (value.clone(), rep));
+                    if name.starts_with("rateLimiter_") {
+                        h.out.push(Out::RateLimit { name: name.clone(), value: value.clone() });
+                    }
                     if rep {
                         h.out.push(Out::Convar { name: name.clone(), value });
                     }
@@ -394,7 +494,7 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "player_name",
-            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.name.clone())))?,
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().who(id).map(|p| p.name.clone())))?,
         )?;
         let h = host.clone();
         t.set(
@@ -404,7 +504,7 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "player_endpoint",
-            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map(|p| p.endpoint.clone())))?,
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().who(id).map(|p| p.endpoint.clone())))?,
         )?;
         let h = host.clone();
         t.set(
@@ -417,13 +517,29 @@ impl Runtime {
         let h = host.clone();
         t.set(
             "player_license",
-            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).and_then(|p| p.license.clone())))?,
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().who(id).and_then(|p| p.license.clone())))?,
         )?;
         let h = host.clone();
         t.set(
             "drop_player",
             lua.create_function(move |_, (id, reason): (u16, String)| {
                 h.lock().unwrap().out.push(Out::Drop { id, reason });
+                Ok(())
+            })?,
+        )?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "deferral",
+            lua.create_function(move |_, (id, op, text): (u16, String, String)| {
+                h.lock().unwrap().deferral(&r, id, &op, &text);
+                Ok(())
+            })?,
+        )?;
+        let (h, r) = (host.clone(), res.clone());
+        t.set(
+            "temp_ban",
+            lua.create_function(move |_, (id, reason): (u16, String)| {
+                h.lock().unwrap().out.push(Out::TempBan { id, reason, by: format!("resource {r}") });
                 Ok(())
             })?,
         )?;
@@ -547,6 +663,14 @@ impl Runtime {
                 h.acl.remove_ace(&p, &o, true);
             }
         }
+        // A connection it was still deferring cannot be decided any more.
+        {
+            let mut h = self.host.lock().unwrap();
+            let held: Vec<u16> = h.connecting.iter().filter(|(_, c)| c.deferrals.waits_for(name)).map(|(&id, _)| id).collect();
+            for id in held {
+                h.decide(id, Connect::Deny(format!("{name} stopped while you were connecting: try again")));
+            }
+        }
         // The last handle: the state closes here (a script that is running holds its own until it returns).
         drop(vm);
         true
@@ -565,8 +689,11 @@ impl Runtime {
     /// What a player is for the access lists: `player.<id>` and `identifier.<each identifier>`.
     fn principals(h: &Host, id: u16) -> Vec<String> {
         let mut v = vec![format!("player.{id}")];
-        if let Some(p) = h.players.get(&id) {
+        if let Some(p) = h.who(id) {
             v.push(format!("identifier.vimp:{}", p.name));
+            if let Ok(a) = p.endpoint.parse::<std::net::SocketAddr>() {
+                v.push(format!("identifier.ip:{}", a.ip()));
+            }
             if let Some(l) = &p.license {
                 v.push(format!("identifier.license:{l}"));
             }
@@ -598,7 +725,9 @@ impl Runtime {
         }
         let builtin = Acl::is_command(&cmd);
         let owner = host.lock().unwrap().commands.get(&cmd).cloned();
-        if owner.is_none() && !builtin {
+        // The server's own kick and ban, unless a resource has a command of that name.
+        let admin = owner.is_none() && admin::COMMANDS.contains(&cmd.as_str());
+        if owner.is_none() && !builtin && !admin {
             return false;
         }
         {
@@ -608,8 +737,22 @@ impl Runtime {
                 (None, 0) => vec![ace::CONSOLE.to_string()],
                 (None, id) => Self::principals(&h, id),
             };
-            if !h.acl.check_any(&who, &format!("command.{cmd}")) {
-                h.out.push(Out::Print(format!("Access denied for command {cmd}.")));
+            let allowed = h.acl.check_any(&who, &format!("command.{cmd}"));
+            if admin {
+                let by = match (as_principal, src) {
+                    (Some(p), _) => p.replacen("resource.", "resource ", 1),
+                    (None, 0) => "console".to_string(),
+                    (None, id) => h.players.get(&id).map_or_else(|| format!("player {id}"), |p| p.name.clone()),
+                };
+                h.out.push(Out::Admin { words, by, src, allowed });
+                return true;
+            }
+            if !allowed {
+                let denied = format!("Access denied for command {cmd}.");
+                if src != 0 && as_principal.is_none() {
+                    h.out.push(Out::Chat { target: src.into(), line: denied.clone() });
+                }
+                h.out.push(Out::Print(denied));
                 return true;
             }
             if builtin {
@@ -637,14 +780,44 @@ impl Runtime {
         Self::run_command(&self.host, &self.vms, line, src, None)
     }
 
+    /// A player said HELLO (FiveM: playerConnecting, source its temporary id): runs the handlers
+    /// and says what they decided, or that they are still at it (Out::Connect).
+    pub fn player_connecting(&mut self, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
+        {
+            let mut h = self.host.lock().unwrap();
+            let info = PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string(), license: license.map(str::to_string) };
+            h.connecting.insert(id, Connecting { info, deferrals: Deferrals::default(), ran: false });
+            h.cancel.push(false);
+        }
+        Self::broadcast(&self.host, &self.vms, "__vimp_connecting", |lua| {
+            Ok(MultiValue::from_iter([Value::String(lua.create_string(name)?), Value::Integer(id.into())]))
+        });
+        let mut h = self.host.lock().unwrap();
+        let canceled = h.cancel.pop().unwrap_or(false);
+        let Some(c) = h.connecting.get_mut(&id) else { return };
+        c.ran = true;
+        let verdict = c.deferrals.after_event(canceled);
+        h.decide(id, verdict);
+    }
+
+    /// A connecting player will not join.
+    pub fn connecting_gone(&mut self, id: u16) {
+        self.host.lock().unwrap().connecting.remove(&id);
+    }
+
     pub fn player_joined(&mut self, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
+        self.player_joined_from(None, id, name, endpoint, license)
+    }
+
+    /// `old`: the temporary id it was connecting with.
+    pub fn player_joined_from(&mut self, old: Option<u16>, id: u16, name: &str, endpoint: &str, license: Option<&str>) {
         self.host
             .lock()
             .unwrap()
             .players
             .insert(id, PlayerInfo { name: name.to_string(), pos: None, endpoint: endpoint.to_string(), license: license.map(str::to_string) });
         // FiveM: playerJoining, source the new id, argument the old (temporary) one.
-        Self::dispatch(&self.host, &self.vms, "playerJoining", &luaval_args(&id.to_string()), Some(id), false, None);
+        Self::dispatch(&self.host, &self.vms, "playerJoining", &luaval_args(&old.unwrap_or(id).to_string()), Some(id), false, None);
     }
 
     pub fn player_dropped(&mut self, id: u16, reason: &str) {
@@ -663,6 +836,15 @@ impl Runtime {
     /// TriggerServerEvent from a player: only handlers of RegisterNetEvent'd names run.
     pub fn net_event(&mut self, from: u16, name: &str, args: &[u8]) {
         Self::dispatch(&self.host, &self.vms, name, args, Some(from), true, None);
+    }
+
+    /// A player's hit on another (FiveM: weaponDamageEvent, source the attacker, arguments the sender and a table
+    /// of what we know of it: hitGlobalId(s), weaponType, weaponDamage, willKill false). True: a handler called
+    /// CancelEvent, and the hit is not delivered.
+    pub fn weapon_damage_event(&mut self, from: u16, target: u16, damage: u16, weapon: u64) -> bool {
+        let args = weapon_damage_args(from, target, damage, weapon);
+        Self::dispatch(&self.host, &self.vms, "weaponDamageEvent", &args, Some(from), false, None);
+        self.host.lock().unwrap().was_canceled
     }
 
     /// A player set a key of its own state bag (LocalPlayer.state:set(k, v, true)). Only its own bag.
@@ -702,9 +884,76 @@ impl Runtime {
     pub fn resource_names(&self) -> Vec<String> {
         self.vms.lock().unwrap().iter().map(|v| v.name.clone()).collect()
     }
+
+    /// The commands the server scripts have registered (lower case).
+    pub fn command_names(&self) -> Vec<String> {
+        self.host.lock().unwrap().commands.keys().cloned().collect()
+    }
+}
+
+/// The lines of a `chat:addMessage` argument list: a string, or a table with `args` (the author
+/// first, when there is more than one). Colours and templates are left out.
+fn chat_lines(lua: &Lua, packed: &[u8]) -> Vec<String> {
+    let Ok(args) = luaval::unpack_args(lua, packed) else { return Vec::new() };
+    let text = |v: Value| lua.coerce_string(v).ok().flatten().map(|s| s.to_string_lossy().to_string());
+    let line = match args.into_iter().next() {
+        Some(Value::Table(t)) => {
+            let Ok(list) = t.get::<mlua::Table>("args") else { return Vec::new() };
+            let mut words: Vec<String> = list.sequence_values::<Value>().filter_map(|v| v.ok().and_then(text)).collect();
+            if words.len() > 1 {
+                let author = words.remove(0);
+                format!("{author}: {}", words.join(" "))
+            } else {
+                words.join(" ")
+            }
+        }
+        Some(v) => text(v).unwrap_or_default(),
+        None => return Vec::new(),
+    };
+    line.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
 }
 
 /// One string argument, packed as an argument list.
+/// msgpack of [sender, {damageType = 3, hitGlobalId = target, hitGlobalIds = {target}, weaponDamage = damage,
+/// weaponType = weapon, willKill = false}]: FiveM's weaponDamageEvent arguments, with the fields VI:MP has.
+fn weapon_damage_args(from: u16, target: u16, damage: u16, weapon: u64) -> Vec<u8> {
+    fn uint(v: u64, out: &mut Vec<u8>) {
+        if v < 128 {
+            out.push(v as u8);
+        } else if v <= u16::MAX as u64 {
+            out.push(0xcd);
+            out.extend_from_slice(&(v as u16).to_be_bytes());
+        } else if v <= u32::MAX as u64 {
+            out.push(0xce);
+            out.extend_from_slice(&(v as u32).to_be_bytes());
+        } else {
+            out.push(0xcf);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn key(k: &str, out: &mut Vec<u8>) {
+        out.push(0xa0 | k.len() as u8);
+        out.extend_from_slice(k.as_bytes());
+    }
+    let mut v = vec![0x92];
+    uint(from as u64, &mut v);
+    v.push(0x86);
+    key("damageType", &mut v);
+    uint(3, &mut v);
+    key("hitGlobalId", &mut v);
+    uint(target as u64, &mut v);
+    key("hitGlobalIds", &mut v);
+    v.push(0x91);
+    uint(target as u64, &mut v);
+    key("weaponDamage", &mut v);
+    uint(damage as u64, &mut v);
+    key("weaponType", &mut v);
+    uint(weapon, &mut v);
+    key("willKill", &mut v);
+    v.push(0xc2);
+    v
+}
+
 fn luaval_args(s: &str) -> Vec<u8> {
     let mut v = vec![0x91];
     let b = s.as_bytes();
@@ -748,6 +997,69 @@ mod tests {
     }
 
     #[test]
+    fn chat_add_message_from_a_script_reaches_the_chat() {
+        let root = tmp("chat");
+        let r = res(
+            &root,
+            "talk",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 'server.lua'\n"),
+                (
+                    "server.lua",
+                    r#"
+                    TriggerClientEvent('chat:addMessage', -1, { color = { 1, 2, 3 }, args = { 'server', 'hi', 5 } })
+                    TriggerClientEvent('chat:addMessage', 7, 'just text')
+                    TriggerClientEvent('chat:addMessage', 7, { args = { "one\ntwo" } })
+                    TriggerClientEvent('chat:addMessage', 7, { color = { 1, 2, 3 } })
+                    "#,
+                ),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&r).unwrap();
+        rt.tick();
+        let said: Vec<(i32, String)> = rt
+            .take_out()
+            .into_iter()
+            .filter_map(|o| if let Out::Chat { target, line } = o { Some((target, line)) } else { None })
+            .collect();
+        let want = [(-1, "server: hi 5"), (7, "just text"), (7, "one"), (7, "two")];
+        assert_eq!(said, want.map(|(t, l)| (t, l.to_string())));
+    }
+
+    #[test]
+    fn weapon_damage_event_sees_the_hit_and_can_cancel_it() {
+        let root = tmp("wd");
+        let r = res(
+            &root,
+            "guard",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 's.lua'\n"),
+                (
+                    "s.lua",
+                    r#"
+                    AddEventHandler('weaponDamageEvent', function(sender, data)
+                        print(('hit by %s (source %s) on %s for %s with %s, kill %s, ids %s'):format(sender, source, data.hitGlobalId,
+                            data.weaponDamage, data.weaponType, tostring(data.willKill), #data.hitGlobalIds))
+                        if data.weaponDamage > 100 then CancelEvent() end
+                    end)
+                    "#,
+                ),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&r).unwrap();
+        prints(&mut rt);
+        assert!(!rt.weapon_damage_event(3, 5, 40, 0x1B06_D571), "a handler that does not cancel");
+        let p = prints(&mut rt);
+        assert!(p.iter().any(|l| l.contains("hit by 3 (source 3) on 5 for 40 with 453432689, kill false, ids 1")), "{p:#?}");
+        assert!(rt.weapon_damage_event(3, 5, 120, 0), "cancelled by the handler");
+        assert!(!rt.weapon_damage_event(3, 5, 10, 0xFFFF_FFFF_0000_0001), "the next one is not");
+        let p = prints(&mut rt);
+        assert!(p.iter().any(|l| l.contains("for 10 with")), "{p:#?}");
+    }
+
+    #[test]
     fn events_threads_exports_state_and_commands() {
         let root = tmp("a");
         let a = res(
@@ -763,6 +1075,7 @@ mod tests {
                     RegisterNetEvent('a:hi', function(v, t)
                         print(('net from %s: %s %s %s'):format(source, tostring(v), t.k, #(v - vector3(0, 0, 0)) ))
                         TriggerClientEvent('a:back', source, 'ok', { 1, 2, 3 })
+                        TriggerLatentClientEvent('a:slow', source, 5000, 'ok')
                     end)
                     AddEventHandler('local:only', function() print('local ran, source ' .. tostring(source)) end)
                     AddEventHandler('playerJoining', function() print('joining ' .. source .. ' ' .. GetPlayerName(source)) end)
@@ -833,6 +1146,7 @@ mod tests {
         assert!(has("[a] cmd 0 world hello world"), "{p:#?}");
         assert!(!p.iter().any(|x| x.contains("local ran") && x.contains("source 7")), "{p:#?}");
         assert!(out.iter().any(|o| matches!(o, Out::ClientEvent { target: 7, name, .. } if name == "a:back")));
+        assert!(out.iter().any(|o| matches!(o, Out::LatentClientEvent { target: 7, name, rate: 5000, .. } if name == "a:slow")));
         assert!(out.iter().any(|o| matches!(o, Out::State { bag, key, .. } if bag == "player:7" && key == "radio")));
         // The thread waits 100 ms.
         rt.tick();
@@ -963,8 +1277,8 @@ mod tests {
         assert!(has("[consumer] same object 2"), "{p:#?}");
         assert!(has("[consumer] cfxlua 3 5 nil 5 nil true 5.0 7.0 vector3"), "{p:#?}");
         assert!(has(r#"[consumer] vectors vector3 true true quat 1.0 {"p":{"x":3,"y":4,"z":0}} vector3"#), "{p:#?}");
-        assert!(has("[consumer] ids license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff 3 fivem true"), "{p:#?}");
-        assert!(has("[consumer] ids nil vimp:Eva 1 fivem true"), "{p:#?}");
+        assert!(has("[consumer] ids license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff license:00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff 4 fivem true"), "{p:#?}");
+        assert!(has("[consumer] ids nil vimp:Eva 2 fivem true"), "{p:#?}");
         assert!(has("[bridge] convar changed voice_x = yes") && !has("convar changed other_thing"), "{p:#?}");
         assert!(has("[consumer] commands of bridge 2"), "{p:#?}");
         // A resource's ExecuteCommand runs as the resource: it may not use another's restricted command.
@@ -982,6 +1296,39 @@ mod tests {
         let sent: Vec<&str> = out.iter().filter_map(|o| if let Out::State { key, .. } = o { Some(key.as_str()) } else { None }).collect();
         assert_eq!(sent, vec!["shared", "direct"]);
         assert!(out.iter().any(|o| matches!(o, Out::Convar { name, .. } if name == "voice_x")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kick_and_ban_need_their_ace_and_tempbanplayer_asks_for_a_ban() {
+        let root = tmp("admin");
+        let r = res(
+            &root,
+            "mod",
+            &[
+                ("fxmanifest.lua", "fx_version 'cerulean'\nserver_script 's.lua'\n"),
+                ("s.lua", "RegisterCommand('out', function(src) TempBanPlayer(src, 'cheating') end)"),
+            ],
+        );
+        let mut rt = Runtime::new(HashMap::new());
+        rt.start(&r).unwrap();
+        rt.player_joined(7, "Ana", "10.0.0.7:1000", None);
+        rt.player_joined(8, "Eva", "10.0.0.8:1000", None);
+        assert!(rt.command("add_ace identifier.ip:10.0.0.7 command.ban allow", 0));
+        rt.take_out();
+        let admin = |rt: &mut Runtime| {
+            rt.take_out()
+                .into_iter()
+                .find_map(|o| if let Out::Admin { by, src, allowed, .. } = o { Some((by, src, allowed)) } else { None })
+        };
+        assert!(rt.command("/ban 8 5 x", 7));
+        assert_eq!(admin(&mut rt), Some(("Ana".into(), 7, true)));
+        assert!(rt.command("ban 7", 8));
+        assert_eq!(admin(&mut rt), Some(("Eva".into(), 8, false)));
+        assert!(rt.command("banlist", 0));
+        assert_eq!(admin(&mut rt), Some(("console".into(), 0, true)));
+        assert!(rt.command("out", 8));
+        assert!(rt.take_out().contains(&Out::TempBan { id: 8, reason: "cheating".into(), by: "resource mod".into() }));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -548,6 +548,50 @@ inline void playerList(const std::vector<RowView>& rows, size_t more, const std:
     }
 }
 
+// A text cut into lines no wider than `max` (at its newlines, else between words, else anywhere), at most
+// `most` of them: what does not fit ends the last one with "...".
+inline std::vector<std::string> wrap(const std::string& s, float size, Font f, float max, size_t most) {
+    std::vector<std::string> out;
+    std::string line;
+    size_t i = 0;
+    auto fits = [&](const std::string& t) { return measure(t, size, f, 20) <= max; };
+    while (i < s.size() && out.size() <= most) {
+        if (s[i] == '\n') {
+            out.push_back(line);
+            line.clear();
+            ++i;
+            continue;
+        }
+        size_t end = s.find_first_of(" \n", i + 1);
+        if (end == std::string::npos) end = s.size();
+        std::string word = s.substr(i, end - i);
+        if (fits(line + word)) {
+            line += word;
+            i = end;
+        } else if (!line.empty()) {
+            out.push_back(line);
+            line.clear();
+            if (s[i] == ' ') ++i;
+        } else {  // one word wider than a line: its first characters, whole (UTF-8)
+            size_t n = 0;
+            while (n < word.size()) {
+                size_t next = n + 1;
+                while (next < word.size() && (static_cast<unsigned char>(word[next]) & 0xC0) == 0x80) ++next;
+                if (n && !fits(word.substr(0, next))) break;
+                n = next;
+            }
+            out.push_back(word.substr(0, n));
+            i += n;
+        }
+    }
+    if (!line.empty()) out.push_back(line);
+    if (out.size() > most) {
+        out.resize(most);
+        out.back() += "...";
+    }
+    return out;
+}
+
 // The connection badge, bottom left: the wordmark on a light block, then the server.
 struct BadgeView {
     int link = 1;                // 0 joining, 1 connected, 2 no answer, 3 refused
@@ -567,6 +611,26 @@ inline void badge(const BadgeView& v) {
         case 2: main = "No answer from " + v.server; break;
         case 3: main = "Refused: " + v.reason; break;
         default: main = v.server; extra = v.name; ping = std::to_string(v.ping) + " ms";
+    }
+    // What the server says while it decides (link 0), and a refusal too long for the badge, go above it.
+    const float room = std::min(u(760), W - 2 * x - u(28));
+    std::vector<std::string> said;
+    if (v.link == 0 && !v.reason.empty()) said = wrap(v.reason, u(19), SEMI, room, 8);
+    if (v.link == 3 && (v.reason.find('\n') != std::string::npos || measure(main, size, SEMI, 20) > room)) {
+        main = "Refused by " + v.server;
+        said = wrap(v.reason, u(19), SEMI, room, 8);
+    }
+    if (!said.empty()) {
+        const float lineH = u(27), pad = u(14);
+        float wide = 0;
+        for (const auto& l : said) wide = std::max(wide, measure(l, u(19), SEMI, 20));
+        const float tall = said.size() * lineH + u(12), top = y - u(6) - tall;
+        plate(x, top, wide + 2 * pad, tall, kNight0, 0.86f);
+        float ly = top + u(6) + (lineH - u(19) * 1.2f) / 2;
+        for (const auto& l : said) {
+            text(l, x + pad, ly, u(19), SEMI, kSand, 1, 0, false, 20);
+            ly += lineH;
+        }
     }
     float g = u(14), dotD = u(9);
     float wMain = measure(main, size, SEMI, 20), wExtra = extra.empty() ? 0 : measure(extra, size, SEMI, 20) + g;

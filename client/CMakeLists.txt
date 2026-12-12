@@ -115,6 +115,31 @@ target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(anim_test anim_test.cpp)
 target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)
 
+# jitter_test: the adaptive playback delay and the clock slew (jitter.h) over a simulated network, no game.
+add_executable(jitter_test jitter_test.cpp)
+target_compile_options(jitter_test PRIVATE /W4 /EHsc /utf-8)
+
+# pending_test: the game's pending vehicle table and reference pool as pending.h reads them, no game.
+add_executable(pending_test pending_test.cpp)
+target_compile_options(pending_test PRIVATE /W4 /EHsc /utf-8)
+
+# pads_test: the one-controller-per-game filter (pads.h) on this program's own XInput imports, no game.
+add_executable(pads_test pads_test.cpp)
+target_compile_options(pads_test PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(pads_test PRIVATE xinput)
+
+# arm_test: arming a copy of another player (arm.h: give, wait, draw, put away), no game.
+add_executable(arm_test arm_test.cpp)
+target_compile_options(arm_test PRIVATE /W4 /EHsc /utf-8)
+
+# outfit_test: what a player wears between games and the steps of dressing a copy (outfit.h), no game.
+add_executable(outfit_test outfit_test.cpp)
+target_compile_options(outfit_test PRIVATE /W4 /EHsc /utf-8)
+
+# combat_test: PvP decisions with no game (combat.h: whose damage a copy's drop is, health that follows, HURTs).
+add_executable(combat_test combat_test.cpp)
+target_compile_options(combat_test PRIVATE /W4 /EHsc /utf-8)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)

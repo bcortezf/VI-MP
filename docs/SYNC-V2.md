@@ -58,7 +58,10 @@ take FiveM's *architecture* and drive it with what we can reach: natives through
 
 - **Clothes.** There is no ped-component native in the known list. Jason and Lucia are
   "perschars": the probe calls `_GET_PERSCHAR_INDEX_FROM_PED_INDEX` and `_GET_PERSCHAR_OUTFIT` on
-  us, guarded, to find whether the outfit is an id we can send and apply.
+  us, guarded, to find whether the outfit is an id we can send and apply. Answered: the index reads,
+  the outfit and character hash read 0. Copies of Jason and Lucia are made with their own model
+  (the logs show it, never "can't be made here"); what a player wears goes as the OUTFIT nodes
+  (PROTOCOL.md).
 - **Jump.** Which TASK_JUMP form works on a non-player ped (jump test).
 - **Vehicles.** Creating one is `spawnVehicle`. Putting a ped in a seat is `SET_PED_INTO_VEHICLE`.
   The driving itself is the movement node of the vehicle entity.
@@ -97,6 +100,19 @@ take FiveM's *architecture* and drive it with what we can reach: natives through
   - Rust: a ride in someone else's car, a late joiner, only the owner moves a car, weapon, 12 shots
     in order, the newest health (30 % loss).
   - wire_test.exe: a car, its pitch and roll, and the VEHICLE node through the C++ side.
+
+**Network pass (no game needed for its tests):**
+- The server forwards every pose that came since its last tick, not only the newest: a game sends when its frames
+  come, out of step with the tick, and one pose in five was lost on a perfect network (`cargo test`:
+  `every_pose_reaches_the_others_whatever_the_senders_rhythm`).
+- The game client's clock is the performance counter: GetTickCount64's 15.6 ms steps put our poses' times up to
+  15 ms off, their velocity up to 30 % off, sent poses every 62 ms instead of 50, and remotes drawn in jerks.
+- Poses go every 50 ms on average whatever the frame rate.
+- Adaptive playback delay and the clock slew (`client/jitter.h`, `jitter_test.exe`): over a simulated internet (25 ms
+  each way, 20 of jitter) 57 % of frames were past the newest pose with 120 ms; 0.2 % adaptive (184 ms). On a LAN it
+  stays at `delay_ms`.
+- A remote with no news for 5 s comes back when its poses do (it was forgotten for good: the server sends no
+  ENTITY again for something still in range).
 
 **Later:** handing a car to a new driver; giving the weapon for real (find the native); damage; the
 outfit; a pass on driving the ped, measured with the mirror.

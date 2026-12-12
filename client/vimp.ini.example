@@ -6,7 +6,8 @@ server=127.0.0.1:7788
 name=
 ; The ped the others see you as: auto (your own ped's model, Jason or Lucia included) or a 64-bit key (hex).
 model=auto
-; What to show a player whose model can't be created here (Jason and Lucia can't, for now).
+; What to show a player whose model can't be created here (logged "can't be made here"). Jason and Lucia can: their
+; copies are made with their own model.
 fallback_model=32EDCFD0174003E8
 ; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
 move=lead
@@ -15,8 +16,19 @@ tags=1
 tag_height=1.0
 ; How far behind real time remote players are shown, to smooth them out.
 delay_ms=120
+; adaptive_delay=1: each player (and the car they drive) is shown as far behind as their poses need to arrive in time
+; over your network and theirs (from delay_ms up to delay_max_ms; on a LAN it stays at delay_ms). 0: always delay_ms.
+adaptive_delay=1
+delay_max_ms=400
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
+; place_offset=0: a remote ped placed (far off, or part of the way when it lags 3 m) is put at its pose's height
+; (SET_ENTITY_COORDS_NO_OFFSET); 1: SET_ENTITY_COORDS, which lifts it ~1 m (it flew, then fell), as before.
+place_offset=0
+; A remote car more than car_snap m off is put back at once, car_snap_lift m above its pose when standing and
+; car_snap_lift_moving m when moving (0.3 lifted a moving car off its wheels: a bounce each time).
+car_snap_lift=0.3
+car_snap_lift_moving=0.05
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0
@@ -50,6 +62,9 @@ freeroam_spawn=
 ; freeroam_kill=hash,hash: script threads (hex, as vimp.log lists them) to end whenever they run.
 ; F024C932 is the prologue, which a new game (vimp play with no save) starts.
 freeroam_kill=F024C932
+; freeroam_kill_ms: how often those are looked for. 0: every frame, so the story's script never gets to run
+; (it took the player's tasks away: getting into a car was cancelled); 1000: once a second, as before 0.2.7.
+freeroam_kill_ms=0
 ; freeroam_wanted=1 keeps the police; freeroam_peds / freeroam_cars (0..1) thin out people and traffic
 freeroam_wanted=0
 freeroam_peds=
@@ -75,6 +90,8 @@ clear_world_every=0
 ; same as degrees, if the log's "car N: rot sent ... vs shown ..." says SET_ENTITY_ROTATION wants them) or flat
 ; (heading only, its wheels on our ground do the rest).
 car_rot=rad
+; car_lift: how hard a copy on its wheels is pulled to its driver's height (1/s, 1 m/s at most; 0: off).
+car_lift=2
 ; Text chat (1/0) and the key that opens it: Enter (default), a letter, a digit or F1-F24.
 chat=1
 chat_key=Enter
@@ -94,6 +111,9 @@ ped_guard=1
 ; enter_anim=1: a remote player getting into a car near you walks in with the animation (TASK_ENTER_VEHICLE),
 ; and gets out with it (TASK_LEAVE_VEHICLE with leave_flags, 1 or 0); 0: put in and out at once. [enter anim:] [leave anim:]
 enter_anim=1
+; enter_keep=1: a copy that sits down before its sender (its animation was quicker) stays in until the sender's
+; VEHICLE node comes; 0: pulled out and told to get in again, as before.
+enter_keep=1
 leave_flags=1
 ; Jumps: rising faster than jump_vz m/s on foot counts as a jump too (IS_PED_JUMPING misses some; 0: only it).
 ; jump_mode=15: a remote jumps with TASK_JUMP and is left alone jump_hold_ms. [jump:] [jump test:]
@@ -106,13 +126,74 @@ stance_sync=0
 ; melee_sync=1: a remote player punching a player is played with the game's own fighting (TASK_COMBAT_PED, real AI:
 ; it may hurt). Your punches are always sent. [melee:]
 melee_sync=0
-; car_controls=1: the driver's steering, throttle, brake and handbrake go with their car and are written into its
-; copy (the game's own controls store, under its script lock; each function is checked against the dump first).
-; car_controls=bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: off. [car controls:]
+; car_controls: what is done here with the steering and pedals of the other players' cars. 1: all of them are
+; written into the car's copy (the game's own controls store, under its script lock; each function is checked
+; against the dump first). bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: nothing. [car controls:]
 car_controls=0
+; car_controls_send=1: your own are read while you drive and sent with your car, for the others to use as their
+; car_controls says. 0: not read, not sent.
+car_controls_send=1
+; pad: for two games on one PC, which XInput controller this game sees. Empty or all: all of them (nothing is
+; changed). none: no controllers (mouse and keyboard). 1 to 4: only that one. Read when the game starts. [pads:]
+pad=
 ; jack_guard=1: getting into a seat another player sits in, you go for a free seat instead of pulling them out.
 ; [jack guard:]
 jack_guard=1
+
+; pending_guard=1: the game lists each new car in a table of 100 until it has finished making it, and the 101st
+; hangs it. No car is asked for while 60 are listed, and a car of ours still listed 3 s after it appeared, or about
+; to be deleted, is taken off with the game's own function. watch: look and log only. 0: off. [pending guard:] [ref pool:]
+pending_guard=1
+
+; A vehicle's look and state between games, from whoever drives it. veh_state=0: all of it off.
+; veh_look=1: its variant, paint and fitted parts (the game's preset); a copy that differs applies it. [veh look:]
+; veh_parts=1: doors open or broken off, burst tyres, broken windows, body and engine health. veh_burnout=1:
+; spinning the wheels on the spot. veh_lights=1: headlights and high beams (read as the game's own code reads them,
+; each function checked against the dump first). [veh state:] [veh lights:]
+veh_state=1
+veh_look=1
+veh_parts=1
+veh_burnout=1
+veh_lights=1
+
+; weapon_give=1: the weapon another player holds is given to their copy here (into its inventory, 120 rounds, with
+; the game's own function, checked against the dump first), drawn, and put away when they hold none; a weapon this
+; game does not define is logged and left alone. Yours goes out as its item hash. 0: the copy is only told
+; SET_CURRENT_PED_WEAPON, which works only if it already has the weapon. No shots or damage from it. [weapon:]
+weapon_give=1
+
+; outfit_sync=1: what you wear is read once a second and sent when it changes; another player's copy here is dressed
+; in theirs (the game's own outfit commands, checked against the dump first), one copy at a time, read back and dressed
+; again while items are missing. A copy made as fallback_model (its player's model could not be made here) is not
+; dressed. 0: nothing read, sent or put on. [outfit:]
+outfit_sync=1
+; outfit_body=1: a copy's own body goes into the outfit first (the game's _0xC4A66B60B1AB2291) and only the items the
+; game gives a slot are put in, as the game's own scripts dress a ped. 2: also only the items the game says fit that
+; body (it knows only items already loaded, so the test is skipped when it would leave nothing). 0: every item put in.
+outfit_body=1
+; outfit_allow=1: before a copy is dressed, the body each of its items is made for goes on the game's list of allowed
+; bodies (the game's own add, checked against the dump first). The game fills that list for its two lead characters
+; only and drops every other such item: without it a copy wore 13 to 17 of its player's 33 items. 0: list left alone.
+outfit_allow=1
+
+; PvP (docs/PROTOCOL.md, "PvP"). The server decides who may hurt whom (vimp_pvp in its server.cfg; /passive, /pvp).
+; copy_target=1: copies of other players join the civilians' group, so they can be aimed at (a story character's
+; model comes up as our ally and the game will not let us aim at it), and can be hurt while the server's PvP is on;
+; with an older server, or 0, they stay invincible.
+copy_target=1
+; damage_sync=1: health a copy loses to our shot, blow or car goes to its player (it is put back here: a copy only
+; dies when its player does), and a copy's health follows its player's; a hit on us from another player is taken.
+damage_sync=1
+; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
+; take within 0.3 s. 0: our health is set at once.
+hurt_apply=1
+; shot_sync=1: another player's shot fires a bullet of 0 damage from their copy's gun hand to where theirs went (flash,
+; sound, tracer, impacts here; the copy turns to it). It hurts nobody: their hits come as damage_sync. 0: only logged.
+shot_sync=1
+; death_sync=1: when a player dies, their copy here is killed and lies where it fell (no orders, not moved); when they
+; are alive again, or their copy died here of something else (a car, an explosion) while they live, it is made again
+; 1.5 s later where they are. 0: copies are left to the game.
+death_sync=1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
@@ -147,7 +228,7 @@ dev=0
 ;mirror_vehicle_offset=5,0
 ; record=1: your pose and flags at 20 Hz into vimp-rec-<name>.csv (vimp-bot --replay plays it back).
 ;record=1
-; autotest=1 (with autotest_car, autotest_weapon, autotest_tp, autotest_bump, autotest_sweep, autotest_at):
+; autotest=1 (with autotest_car, autotest_enter, autotest_weapon, autotest_tp, autotest_bump, autotest_sweep, autotest_at):
 ; walks you through a fixed route and measures the mirror. observe=1: goes beside a remote player and measures it.
 ; vista=1 and top_cam=<m>: a camera from above for the tests. jump_mode=test: each jump way in turn
 ; (6, 7, 8, 9, 5 and 15).

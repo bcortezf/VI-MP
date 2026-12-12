@@ -50,6 +50,11 @@ impl Timeline {
         self.samples.back().map(|s| s.0)
     }
 
+    /// The `i`-th pose kept, oldest first, with its time.
+    pub fn nth(&self, i: usize) -> Option<(u32, Pose)> {
+        self.samples.get(i).copied()
+    }
+
     /// The pose at shared-clock time `t`.
     pub fn at(&self, t: u32) -> Option<Pose> {
         let (first_t, first) = *self.samples.front()?;
