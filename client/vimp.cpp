@@ -91,6 +91,8 @@ struct Settings {
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
+    int carLeadMs = 80;                      // car_lead_ms: a remote car aims this far past the shown time (0: as before)
+    int carLeadPastMs = 60;                  // car_lead_past_ms: but at most this far past its newest pose
     float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
     float carSnapLiftMoving = 0.05f;         // car_snap_lift_moving: and moving (over 2 m/s); 0.3 as before lifted it off its wheels
     bool placeOffset = false;                // place_offset=1: remote peds placed with SET_ENTITY_COORDS (~1 m higher), as before
@@ -152,6 +154,7 @@ struct Settings {
     int duckDetect = 0;                      // duck_detect: how we tell we crouch: 0 ducking (IS_PED_DUCKING), 1 crouch, 2 height
     float duckHeight = 0.70f;                // duck_height: duck_detect=height, crouched below this height above the ground
     bool meleeSync = true;                   // melee_sync: a remote's punches are played (TASK_COMBAT_PED: real AI); 0 off
+    bool duckMoving = false;                 // duck_moving=slide: a crouched copy stays ducked moving too, slid along
     bool copyHitGuard = true;                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
@@ -421,6 +424,8 @@ void loadSettings() {
     g_cfg.carCommand = iniString("car_command", "1") != "0";
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
+    g_cfg.carLeadMs = std::clamp(std::atoi(iniString("car_lead_ms", "80").c_str()), 0, 250);
+    g_cfg.carLeadPastMs = std::clamp(std::atoi(iniString("car_lead_past_ms", "60").c_str()), 0, 250);
     g_cfg.carSnapLift = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift", "0.3").c_str())), 0.0f, 1.0f);
     g_cfg.carSnapLiftMoving = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift_moving", "0.05").c_str())), 0.0f, 1.0f);
     g_cfg.placeOffset = iniString("place_offset", "0") == "1";
@@ -483,7 +488,8 @@ void loadSettings() {
     {
         bool all = iniString("stance_sync", "0") == "1";
         g_cfg.downSync = iniString("down_sync", all ? "1" : "0") == "1";
-        g_cfg.duckSync = iniString("duck_sync", "1") == "1";  // on by default now (a crouched sender's copy ducks)
+        g_cfg.duckSync = iniString("duck_sync", "1") == "1";
+        g_cfg.duckMoving = iniString("duck_moving", "0") == "slide";  // on by default now (a crouched sender's copy ducks)
         (void)all;
         g_cfg.climbSync = iniString("climb_sync", all ? "1" : "0") == "1";
     }
@@ -2468,6 +2474,18 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
 
 // A remote vehicle: placed on its timeline every frame (position, pitch, roll, heading), with its
 // velocity so it moves between placings.
+// car_lead_ms: a car is steered by its velocity and its physics smooths its way, so it needs no pose on both sides of
+// its moment: it aims car_lead_ms past the time the others are shown at, never more than car_lead_past_ms past its
+// newest pose (a car carried on by its velocity). At 30 m/s each 10 ms is 30 cm nearer where its driver is.
+uint32_t carTime(const Remote& rm, uint64_t now) {
+    uint32_t rt = renderTime(rm, now);
+    if (g_cfg.carLeadMs <= 0 || rm.localClock || rm.samples.empty()) return rt;
+    uint32_t t = rt + static_cast<uint32_t>(g_cfg.carLeadMs);
+    uint32_t cap = rm.samples.back().first + static_cast<uint32_t>(g_cfg.carLeadPastMs);
+    if (tdiff(t, cap) > 0) t = cap;
+    return tdiff(t, rt) > 0 ? t : rt;
+}
+
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         logf("vehicle %u: the game removed our copy; creating it again", id);
@@ -2477,7 +2495,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         return;
     }
     Pose p;
-    if (!poseAt(rm, renderTime(rm, now), p)) return;
+    if (!poseAt(rm, carTime(rm, now), p)) return;
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
     float err = std::sqrt(dx * dx + dy * dy + dz * dz), errH = std::sqrt(dx * dx + dy * dy);

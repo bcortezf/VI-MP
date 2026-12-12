@@ -34,6 +34,11 @@ place_offset=0
 ; car_snap_lift_moving m when moving (0.3 lifted a moving car off its wheels: a bounce each time).
 car_snap_lift=0.3
 car_snap_lift_moving=0.05
+; car_lead_ms: a remote car aims this far past the time players are shown at (its velocity and physics keep it smooth),
+; never more than car_lead_past_ms past its newest pose. A car simulated through turns and brakes: off where its driver
+; really is, LAN 1.14 -> 0.37 m, near 2.33 -> 0.90 m, internet 3.34 -> 1.90 m. 0: as before 0.2.7-beta.5.
+car_lead_ms=80
+car_lead_past_ms=60
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0
@@ -133,6 +138,9 @@ stance_sync=0
 ; of all three goes to the log either way, to see which one works in this build. [crouch:]
 duck_detect=ducking
 duck_height=0.70
+; duck_moving=slide: a crouched player moving (under 3 m/s) is shown ducked too, slid along its way (this build names
+; no native for a crouched walk). 0 (default): ducked only while still, walking upright as before.
+duck_moving=0
 ; melee_sync=1 (default since 0.2.7-beta.5): a remote player punching a player is played with the game's own fighting
 ; (TASK_COMBAT_PED, real AI). Your punches are always sent. 0: not played (as before). [melee:]
 melee_sync=1
