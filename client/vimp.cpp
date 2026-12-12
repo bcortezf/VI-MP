@@ -43,6 +43,7 @@
 #include "arm.h"
 #include "outfit.h"
 #include "combat.h"
+#include "aim.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -173,6 +174,9 @@ struct Settings {
     int hurtApply = 1;                       // hurt_apply: 1 APPLY_DAMAGE_TO_PED, then set if it did not take; 0 set
     bool shotSync = true;                    // shot_sync=0: the others' shots are only logged, not fired from their copy
     bool deathSync = true;                   // death_sync=0: a copy neither dies with its player nor is made again
+    // Copies that aim (aimsync.h).
+    bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
+    bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -501,6 +505,8 @@ void loadSettings() {
     g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
     g_cfg.shotSync = iniString("shot_sync", "1") != "0";
     g_cfg.deathSync = iniString("death_sync", "1") != "0";
+    g_cfg.aimSync = iniString("aim_sync", "1") != "0";
+    g_cfg.shotTask = iniString("shot_task", "0") == "1";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -544,8 +550,8 @@ void loadSettings() {
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
          (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
          (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
-    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d, death_sync %d", (int)g_cfg.copyTarget,
-         (int)g_cfg.damageSync, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync);
+    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d", (int)g_cfg.copyTarget,
+         (int)g_cfg.damageSync, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -644,6 +650,11 @@ struct Remote {
     bool dead = false, haveHealth = false;
     uint64_t lastShot = 0;
     int shotsLogged = 0;
+    float shotAt[3] = {};      // where its last shot went and when (aimsync.h: the copy keeps its weapon up at it)
+    uint64_t shotAtWhen = 0;
+    aim::State aimState;       // aim_sync: the aim order its ped has, for ped aimPed
+    Ped aimPed;
+    uint64_t aimCheckAt = 0;   // when to look whether the gun task took
     int jumpWay = -1;          // the way of the jump playing now
     follow::State follow;      // walk orders and standing (follow.h)
     float prevZ = 0;
@@ -2897,6 +2908,7 @@ namespace {
 #include "vehsync.h"
 #include "weaponsync.h"
 #include "outfitsync.h"
+#include "aimsync.h"
 #include "combatsync.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
@@ -3203,7 +3215,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             rm.follow.lastIssued = 0;  // the next frame gives the real order
         }
     }
-    if (o.task) {
+    // aim_sync: an aiming copy keeps its weapon up; its walk and stand orders become aim orders.
+    bool aimHolds = aimsync::frame(id, rm, o, curA, p.pos[2], now);
+    if (o.task && !aimHolds) {
         // blend_as=speed: give the walk order the speed itself (m/s, a little more while behind), in case
         // this build reads that argument as a speed; gait (default): 1 walk, 2 run, 3 sprint as in GTA V.
         float b = o.blend;
@@ -3214,7 +3228,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         bb(id, "goto", o.goal, b);
         TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(o.goal[0], o.goal[1], o.goal[2]), b, Entity{}, FALSE, 0, g_cfg.anyMeansRange);
     }
-    if (o.stand) {
+    if (o.stand && !aimHolds) {
         bb(id, "stand");
         TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
         TASK::TASK_STAND_STILL(rm.ped, -1);
@@ -4046,6 +4060,9 @@ void sendStage2(Ped me, uint64_t now) {
         std::vector<uint8_t> d(12);
         std::memcpy(d.data(), at, 12);
         if (connected) pushEvent(EVENT_SHOOT, d, now);
+        static uint32_t sent = 0;
+        if (connected && (++sent <= 8 || (sent & (sent - 1)) == 0))
+            logf("shot: ours sent, at %.1f %.1f %.1f (%u so far)", at[0], at[1], at[2], sent);
         if (mirror) mirror->events.push_back({static_cast<uint32_t>(now), EVENT_SHOOT, d});
         g_lastShotSent = now;
         ++g_mtotal.shotsOut;

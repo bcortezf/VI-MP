@@ -352,14 +352,24 @@ void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
     Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float copy[3] = {c.x, c.y, c.z}, hand[3], h = 0;
     combat::gunHand(copy, at, hand, h);
-    ENTITY::SET_ENTITY_HEADING(rm.ped, h);
-    Vector3 from = vec(hand[0], hand[1], hand[2]);
+    // aim_sync: the copy keeps its weapon up at the shot; with shot_task=1 an aiming copy fires its own weapon.
+    bool wasAiming = rm.aimState.on && rm.aimPed == rm.ped;
     Hash w = static_cast<Hash>(rm.weapon & 0xFFFFFFFFull);
+    if (aimsync::shot(id, rm, at, now)) {
+        if (often(++g_shots.played))
+            logf("shot: player %u (%s) fires at %.1f %.1f %.1f with its own weapon (%u shown so far)", id, rm.name.c_str(), at[0], at[1], at[2], g_shots.played);
+        return;
+    }
+    if (!wasAiming) ENTITY::SET_ENTITY_HEADING(rm.ped, h);  // an aiming copy is turned by its aim order
+    // From the muzzle of the weapon in its hand, passing that weapon (gecko-vimp's copy_bullet); else the gun hand.
+    Entity gun{};
+    bool fromMuzzle = aimsync::muzzle(rm.ped, copy, at, hand, gun);
+    Vector3 from = vec(hand[0], hand[1], hand[2]);
     MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(from, vec(at[0], at[1], at[2]), 0, TRUE, w ? w : kDefaultGun, Entity{}, TRUE,
-                                                          -1.0f, FALSE, Entity{}, Entity{});
+                                                          -1.0f, FALSE, gun, Entity{});
     if (often(++g_shots.played))
-        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0], at[1],
-             at[2], w ? w : kDefaultGun, g_shots.played);
+        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X, from %s %.1f %.1f %.1f (%u shown so far)", id, rm.name.c_str(),
+             at[0], at[1], at[2], w ? w : kDefaultGun, fromMuzzle ? "the muzzle" : "the gun hand", hand[0], hand[1], hand[2], g_shots.played);
 }
 
 // ---- D4: a dead player's copy stays down --------------------------------------------------------------------------
