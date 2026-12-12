@@ -349,6 +349,17 @@ void forgetAll() {
 }
 
 // A session ends (a new one starts): copies and what the server has of ours start over.
+// outfit_mode changed while playing (the settings menu): MetaPed is looked up if the new mode uses it, and every
+// copy not being dressed now is dressed again the new way.
+void modeChanged() {
+    if (g_cfg.outfitMode == 1 || g_cfg.outfitMode == 2) (void)ometa::ready();
+    int n = 0;
+    for (auto& [id, c] : g_copies)
+        if (!c.busy) { c.dressedFold = 0; c.metapedTried = false; ++n; }
+    logf("outfit: mode %s (outfit_mode=%d, from the settings menu): %d copies dressed again",
+         g_cfg.outfitMode == 1 ? "metaped" : g_cfg.outfitMode == 2 ? "auto" : "pool", g_cfg.outfitMode, n);
+}
+
 void reset() {
     forgetAll();
     g_allowSeen.clear();  // the game keeps its list; its add skips what it has
