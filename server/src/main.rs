@@ -36,7 +36,7 @@ fn usage() -> ! {
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
-         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking and vimp_resources); resources come from
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_relay and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
          Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
          (sv_masterUrl changes where to).
@@ -115,6 +115,13 @@ fn config() -> (String, Config, Opts) {
                     match vimp_server::pvp::Rule::parse(r) {
                         Some(rule) => c.pvp = rule,
                         None => log(&format!("server.cfg: vimp_pvp {r} is not off, opt-in, on or teams: keeping {}", c.pvp.name())),
+                    }
+                }
+                if let Some(r) = cfg.var("vimp_relay").filter(|s| !s.trim().is_empty()) {
+                    match r.trim().to_ascii_lowercase().as_str() {
+                        "instant" => c.relay_instant = true,
+                        "tick" => c.relay_instant = false,
+                        _ => log(&format!("server.cfg: vimp_relay {r} is not instant or tick: keeping {}", if c.relay_instant { "instant" } else { "tick" })),
                     }
                 }
                 if let Some(j) = cfg.var("vimp_jacking").filter(|s| !s.trim().is_empty()) {

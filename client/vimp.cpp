@@ -63,7 +63,7 @@ struct Settings {
     follow::Mode move = follow::LEAD;        // move=lead (default, best in the autotest), blend, task, set
     bool tags = true;
     float tagHeight = 1.0f;
-    int delayMs = 120;                       // interpolation delay (with adaptive_delay: the least)
+    int delayMs = 70;                        // interpolation delay (with adaptive_delay: the least); 120 before 0.2.7-beta.5
     bool adaptiveDelay = true;               // adaptive_delay=1: each sender drawn as far behind as its poses need (jitter.h)
     int delayMaxMs = 400;                    // delay_max_ms: the most adaptive_delay goes to
     float teleportM = 8.0f;
@@ -521,7 +521,7 @@ void loadSettings() {
     g_cfg.shotTask = iniString("shot_task", "0") == "1";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
-    g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
+    g_cfg.delayMs = std::atoi(iniString("delay_ms", "70").c_str());
     g_cfg.adaptiveDelay = iniString("adaptive_delay", "1") != "0";
     g_cfg.delayMaxMs = std::max(g_cfg.delayMs, std::atoi(iniString("delay_max_ms", "400").c_str()));
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
@@ -1838,7 +1838,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     }
     case ACK: {
         uint32_t upto = r.get<uint32_t>(), mask = r.get<uint32_t>();
-        if (r.ok) g_relSend.onAck(upto, mask);
+        if (r.ok) g_relSend.onAck(upto, mask, now);
         break;
     }
     default:
@@ -3897,9 +3897,9 @@ void diagFrame(Ped me, uint64_t now) {
         uint32_t resent = g_relSend.resent - g_resentSeen;
         g_resentSeen = g_relSend.resent;
         if (g_net.got || g_net.sent)
-            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again | ping %d ms | clock %s %lld ms",
+            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again, resend after %llu ms | ping %d ms | clock %s %lld ms",
                  g_net.sent, (unsigned long long)g_net.sentBytes, g_net.got, (unsigned long long)g_net.gotBytes,
-                 g_relSend.pending.size(), resent, g_clock.rttMs, g_clock.have ? "offset" : "not synced",
+                 g_relSend.pending.size(), resent, (unsigned long long)g_relSend.resendAfter(), g_clock.rttMs, g_clock.have ? "offset" : "not synced",
                  (long long)g_clock.offset);
         g_net = {};
     }

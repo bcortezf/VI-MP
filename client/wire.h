@@ -146,21 +146,38 @@ struct Reader {
 };
 
 // The reliable channel (proto/src/lib.rs, RelSend and RelRecv): items numbered from 1, sent
-// again every 200 ms until an ACK covers them; the receiver hands them over once, in order.
+// again until an ACK covers them; the receiver hands them over once, in order. The wait before an item goes again
+// follows the round trip measured from acks (twice it plus 30 ms, 60 to 200 ms; adaptive=false: 200 ms): a lost
+// item holds back every item after it, and on a 40 ms round trip that was 200 ms, now 110.
 struct RelSend {
     uint32_t next = 1;
-    uint32_t resent = 0;  // items sent again (no ack within 200 ms), for the client's "net:" line
+    uint32_t resent = 0;  // items sent again (no ack in time), for the client's "net:" line
     std::map<uint32_t, std::pair<Item, uint64_t>> pending;  // seq -> item, when last sent (0: never)
+    std::map<uint32_t, uint64_t> firstSent;                  // items sent only once: when (they measure the round trip)
+    double srtt = -1;                                        // smoothed round trip, ms (-1: none yet)
+    bool adaptive = true;
+    uint64_t resendMs = 200, minResendMs = 60;
     uint32_t push(const Item& it) {
         pending[next] = {it, 0};
         return next++;
     }
+    uint64_t resendAfter() const {
+        if (!adaptive || srtt < 0) return resendMs;
+        uint64_t w = static_cast<uint64_t>(srtt * 2.0) + 30;
+        return w < minResendMs ? minResendMs : w > resendMs ? resendMs : w;
+    }
     template <typename F> void due(uint64_t now, size_t max, F send) {
         size_t n = 0;
+        uint64_t wait = resendAfter();
         for (auto& [seq, e] : pending) {
             if (n >= max) break;
-            if (e.second && now - e.second < 200) continue;
-            if (e.second) ++resent;
+            if (e.second && now - e.second < wait) continue;
+            if (e.second) {
+                ++resent;
+                firstSent.erase(seq);
+            } else {
+                firstSent[seq] = now;
+            }
             e.second = now ? now : 1;
             Writer w(REL);
             w.put<uint32_t>(seq);
@@ -169,10 +186,23 @@ struct RelSend {
             ++n;
         }
     }
-    void onAck(uint32_t upto, uint32_t mask) {
-        pending.erase(pending.begin(), pending.upper_bound(upto));
+    void ackOne(uint32_t seq, uint64_t now) {
+        if (!pending.erase(seq)) return;
+        auto f = firstSent.find(seq);
+        if (f == firstSent.end()) return;
+        if (now) {
+            double rtt = static_cast<double>(now - f->second);
+            srtt = srtt < 0 ? rtt : srtt * 0.875 + rtt * 0.125;
+        }
+        firstSent.erase(f);
+    }
+    // now 0: no round trip sample (an older caller).
+    void onAck(uint32_t upto, uint32_t mask, uint64_t now = 0) {
+        std::vector<uint32_t> acked;
+        for (auto it = pending.begin(); it != pending.end() && it->first <= upto; ++it) acked.push_back(it->first);
         for (uint32_t i = 0; i < 32; ++i)
-            if (mask & (1u << i)) pending.erase(upto + 2 + i);
+            if (mask & (1u << i)) acked.push_back(upto + 2 + i);
+        for (uint32_t s : acked) ackOne(s, now);
     }
 };
 
