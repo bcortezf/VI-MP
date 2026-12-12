@@ -86,6 +86,15 @@ fn config() -> (String, Config, Opts) {
             _ => usage(),
         }
     }
+    if o.cfg_path.is_none() {
+        // Nothing is created: only say where the settings are, so a host does not wonder why they do nothing.
+        let found = ["server.cfg"].iter().any(|f| std::path::Path::new(f).is_file());
+        if found {
+            log("server.cfg found here but not used: start with --cfg server.cfg to load it");
+        } else {
+            log("no --cfg and no server.cfg: running with defaults. Copy server.cfg.example (next to vimp-server) to server.cfg, edit it and start with --cfg server.cfg");
+        }
+    }
     // server.cfg first, then the flags over it.
     if let Some(p) = &o.cfg_path {
         match ServerCfg::load(std::path::Path::new(p)) {

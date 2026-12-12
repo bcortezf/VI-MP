@@ -1,0 +1,104 @@
+# VI:MP server.cfg: every setting vimp-server reads, with its default.
+#
+# To use it: copy this file to server.cfg, edit it, and start the server with
+#     vimp-server --cfg server.cfg --bind 0.0.0.0:7788
+# Lines starting with # or // are comments. Remove the leading # to turn a line on.
+# Command-line flags (--name, --max, --password, --range, --hz, --spawn, --bind, --resources)
+# win over this file. Same syntax as FiveM's server.cfg, so most of its habits work here.
+
+# ---------------------------------------------------------------- Network
+# Where to listen. UDP carries the game and voice; TCP on the same port serves the server info.
+# Open both in the firewall / the host's port allocations. The first endpoint_add_udp is used
+# (the --bind flag wins). Default without it: 127.0.0.1:7788 (this PC only).
+#endpoint_add_udp "0.0.0.0:7788"
+#endpoint_add_tcp "0.0.0.0:7788"
+
+# ---------------------------------------------------------------- Server list
+# Name shown in the server list. Default: "VI:MP".
+#set sv_hostname "My VI:MP server"
+# Most players at once. Default: 32.
+#set sv_maxclients 32
+# Players must type this to join; the list shows the server as locked. Default: none.
+#set sv_password ""
+
+# Public list. OFF by default: a private server must not show up in the Public tab by accident.
+# 1 sends a heartbeat to the masterlist so the server appears in everyone's Public tab.
+#set sv_master 0
+# Only to use another masterlist (an http or https URL). Default: https://masterlist.vimp.app/heartbeat
+#set sv_masterUrl "https://masterlist.vimp.app/heartbeat"
+
+# Extra info the server list shows next to the name: "sets" is like "set" but public.
+#sets tags "freeroam, english"
+
+# ---------------------------------------------------------------- Gameplay
+# Who may hurt whom: on, opt-in, teams or off. Default: on.
+#   on = everyone can shoot everyone; opt-in = only players who typed /pvp;
+#   teams = /team N groups players and friendly fire is off; off = nobody gets hurt.
+# Players change it with /passive, /pvp, /pvp status (and /team N).
+#set vimp_pvp "on"
+# Where freeroam players start: x,y,z or x,y,z,heading. Default: the game's own start.
+#set vimp_spawn "0.0,0.0,0.0,0.0"
+# Metres within which players see each other. 50 to 1000. Default: 300.
+#set vimp_range 300
+# Snapshots a second the server sends. 10 to 30. Default: 20. (Clients send 20 a second.)
+#set vimp_tick_hz 20
+
+# ---------------------------------------------------------------- Resources
+# Folder with the resources. Default: the "resources" folder next to this file.
+#set vimp_resources "resources"
+# 1 restarts a started resource when its files change. For development; leave off in production.
+#set vimp_autoreload 0
+# Seconds a resource's playerConnecting handler has to let a player in (deferrals). Default: 120.
+#set vimp_deferral_timeout 120
+
+# Resources to start, in this order. Each is a folder in the resources folder with an fxmanifest.lua.
+# "[category]" folders may group them. `stop <name>` here removes one from the list.
+ensure sessionmanager
+ensure spawnmanager
+ensure hardcap
+ensure playerblips
+ensure admin
+#ensure hello
+
+# Convars for your own resources: set is server-only, setr is also sent to clients, sets is
+# also shown in the server list. Resources read them with GetConvar / GetConvarInt.
+#set my_setting "value"
+#setr my_shared_setting "value"
+
+# Other cfg files: runs the lines of that file here (up to 8 levels deep).
+#exec extra.cfg
+
+# ---------------------------------------------------------------- Event rate limits
+# Per player, as token buckets: the rate is events (or bytes) refilled a second, the burst is
+# what can be spent at once. A player over the limit has events ignored; far over it, they are kicked.
+# Raise these only if a resource of yours legitimately sends a lot.
+# TriggerServerEvent calls (and latent ones): default 50 a second, burst 200.
+#set rateLimiter_netEvent_rate 50
+#set rateLimiter_netEvent_burst 200
+# Extra room for floods before the player is dropped: default 75 a second, burst 300.
+#set rateLimiter_netEventFlood_rate 75
+#set rateLimiter_netEventFlood_burst 300
+# Bytes of event name + arguments: default 131072 a second, burst 393216.
+#set rateLimiter_netEventSize_rate 131072
+#set rateLimiter_netEventSize_burst 393216
+
+# ---------------------------------------------------------------- Admins (ACE)
+# /players, /tp, /bring, /announce, kick and ban: only for who you say. Give the commands to a
+# group, then put your license in it. To see your license, type `players` in the server console
+# while you are in the game.
+#add_ace group.admin command.players allow
+#add_ace group.admin command.tp allow
+#add_ace group.admin command.bring allow
+#add_ace group.admin command.announce allow
+#add_ace group.admin command.kick allow
+#add_ace group.admin command.ban allow
+#add_ace group.admin command.unban allow
+#add_ace group.admin command.banlist allow
+#add_principal identifier.license:<license> group.admin
+# Everything on that group at once: add_ace group.admin command allow
+# Other forms: add_ace <principal> <object> allow|deny, remove_ace, remove_principal,
+# test_ace, list_aces, list_principals (also in the server console).
+
+# ---------------------------------------------------------------- Server console (not cfg lines)
+# start/stop/restart/ensure <resource>, refresh, say <text>, kick <id> [reason],
+# ban <id|identifier> [minutes] [reason], unban <identifier|#n>, banlist (bans.json beside this file).
