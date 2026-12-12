@@ -1216,7 +1216,12 @@ int h_register_command(lua_State* L) { g_commands[luaL_checkstring(L, 1)] = vmOf
 int h_execute(lua_State* L) { runCommand(luaL_checkstring(L, 1)); return 0; }
 
 int h_get_convar(lua_State* L) {
-    auto f = g_convars.find(luaL_checkstring(L, 1));
+    const char* name = luaL_checkstring(L, 1);
+    if (g_env.clientConvar && !std::strncmp(name, "vimp_client_", 12)) {
+        std::string v = g_env.clientConvar(name);
+        if (!v.empty()) { lua_pushstring(L, v.c_str()); return 1; }
+    }
+    auto f = g_convars.find(name);
     if (f == g_convars.end()) lua_pushnil(L);
     else lua_pushstring(L, f->second.c_str());
     return 1;
@@ -1483,6 +1488,19 @@ int h_spawn_result(lua_State* L) {
     else lua_pushinteger(L, handleOf(e));
     return 1;
 }
+// GiveWeaponToPed(ped, item, ammo): true once the game took the request; false and why otherwise.
+int h_give_weapon(lua_State* L) {
+    Entity e = entityOf(luaL_checkinteger(L, 1));
+    uint32_t item = argInt(L, 2);
+    lua_Integer ammo = luaL_optinteger(L, 3, 120);
+    if (ammo < 0) ammo = 0;
+    if (ammo > 9999) ammo = 9999;
+    int r = (g_env.giveWeapon && e.valid() && item) ? g_env.giveWeapon(e, item, static_cast<uint32_t>(ammo)) : -2;
+    lua_pushboolean(L, r == 1);
+    if (r == 1) return 1;
+    lua_pushstring(L, r == 0 ? "refused" : r == -1 ? "unknown weapon" : "not allowed");
+    return 2;
+}
 // DELETE_ENTITY takes the reference by pointer (FiveM's Lua hides that).
 int h_delete_entity(lua_State* L) {
     Entity e = entityOf(luaL_checkinteger(L, 1));
@@ -1607,7 +1625,7 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         {"voice", h_voice}, {"voice_ptt", h_voice_ptt}, {"voice_talking", h_voice_talking},
         {"key_mapping", h_key_mapping}, {"raw_keymap", h_raw_keymap}, {"kvp_get", h_kvp_get}, {"kvp_set", h_kvp_set},
         {"nui_message", h_nui_message}, {"nui_focus", h_nui_focus}, {"nui_reply", h_nui_reply},
-        {"nui_has_page", h_nui_has_page}, {"spawn_vehicle", h_spawn_vehicle}, {"spawn_result", h_spawn_result},
+        {"nui_has_page", h_nui_has_page}, {"spawn_vehicle", h_spawn_vehicle}, {"give_weapon", h_give_weapon}, {"spawn_result", h_spawn_result},
         {"delete_entity", h_delete_entity}, {"ground_z", h_ground_z}, {"entity_model", h_entity_model},
     };
     lua_newtable(L);

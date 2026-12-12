@@ -5,7 +5,7 @@
 // It stands in for ViceHook's overlay: rectangles, Segoe UI text and images, painted with GDI+ in the same
 // order. Scenes: 0 everything (every part with sample players), 1 joining, 2 no answer, 4 the settings menu,
 // 5 voice (we talk, two others talk), 6 the menu's voice rows, 7 voice problems (no reply, silent microphone),
-// 8 waiting on playerConnecting, 9 refused with a long reason.
+// 8 waiting on playerConnecting, 9 refused with a long reason, 10 the menu's debug page (more rows than fit: scrolled).
 #include <windows.h>
 
 #include <algorithm>
@@ -169,6 +169,31 @@ int wmain(int argc, wchar_t** argv) {
                       {"Microphone and speakers", "Microphone level", "", "Speak: the bar moves. The tick is where the open microphone starts.", -1, -1, 0.62f, 0.45f},
                       {"Microphone and speakers", "Hear yourself", "", "", 1},
                       {"Microphone and speakers", "Test the speakers", "Play", "", -1, -1, -1, -1, true}};
+            menu(v);
+        } else if (scene == 10) {
+            badge({1, "Leonida Roleplay", "Alex", "", 38});
+            MenuView v;
+            v.title = "DEBUG · TESTS";
+            v.pages = "TAB SETTINGS";
+            v.keyName = "F2";
+            v.status = "Saved: restart the game";
+            const char* P = "Players and world"; const char* C = "Combat"; const char* W = "Weapons";
+            const char* V = "Vehicles"; const char* O = "Outfits"; const char* N = "Connection";
+            v.rows = {{P, "Player blips", "", "", 1}, {P, "Players only", "", "", 1}, {P, "Empty world", "", "", 1},
+                      {P, "Interpolation", "Hermite", ""}, {P, "Adaptive delay", "", "", 1},
+                      {C, "Damage by me", "1: record or shot", ""}, {C, "Damage sync", "", "", 1}, {C, "Melee sync", "", "", 1},
+                      {C, "Melee blame", "", "", 1}, {C, "Melee react", "", "", 1}, {C, "Hurt apply", "1: game damage", ""},
+                      {C, "Copy hit guard", "", "", 1}, {C, "Shot sync", "", "", 1}, {C, "Drive-by shots", "", "", 1},
+                      {C, "Aim sync", "", "", 1}, {C, "Shot task", "", "", 0}, {C, "Death sync", "", "", 1},
+                      {W, "Weapon give", "", "", 1}, {W, "Weapon give, second way", "", "", 1}, {W, "Weapon drops", "", "", 1},
+                      {W, "Drop on death", "", "", 1}, {W, "Drop key", "None", ""}, {W, "Pick up key", "E", ""},
+                      {V, "Sirens", "", "", 0}, {V, "Vehicle damage", "", "", 1}, {V, "Burnouts", "", "", 1},
+                      {O, "Outfit mode", "0: pool", "How copies are dressed; changing it dresses them again."},
+                      {O, "Outfit sync (restart)", "", "", 1}, {O, "Outfit body (restart)", "1", ""},
+                      {O, "Outfit allowed bodies (restart)", "", "", 1},
+                      {N, "Connection lost after", "3 s", "", -1, 2 / 6.f}, {N, "Countdown", "15 s", "", -1, 2 / 5.f},
+                      {N, "Close the game", "", "", 0}};
+            v.sel = 26;
             menu(v);
         } else if (scene == 8) {
             badge({0, "Leonida Roleplay", "Alex", "queue: You are number 3 of 12 in the queue.\nallowlist: Checking your account...", 0});

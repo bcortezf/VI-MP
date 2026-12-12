@@ -31,15 +31,32 @@
 #sets tags "freeroam, english"
 
 # ---------------------------------------------------------------- Gameplay
+# World on each client: empty (default, players only + empty map sphere) or local (the game's own NPCs/traffic).
+#set vimp_world_mode "empty"
 # Who may hurt whom: on, opt-in, teams or off. Default: on.
 #   on = everyone can shoot everyone; opt-in = only players who typed /pvp;
 #   teams = /team N groups players and friendly fire is off; off = nobody gets hurt.
 # Players change it with /passive, /pvp, /pvp status (and /team N).
 #set vimp_pvp "on"
+# Whether a player may pull another player out of a car seat and take it (as in the game): on or off.
+# Off: that seat is refused, and the player is sent to a free seat. Default: on.
+#set vimp_jacking "on"
+# Weapons dropped by players lie on the ground for everyone and the first to pick one up gets it: on or off.
+# Default: on.
+#set vimp_weapon_drops "on"
+# A chat line to everyone when a player dies: "Ana killed Beto" (the last player whose hit reached them, within
+# 10 s), "Ana ran over Beto" (with their car), or "Beto died" (anything else). Default: on.
+#set vimp_death_messages "on"
 # Where freeroam players start: x,y,z or x,y,z,heading. Default: the game's own start.
 #set vimp_spawn "0.0,0.0,0.0,0.0"
 # Metres within which players see each other. 50 to 1000. Default: 300.
 #set vimp_range 300
+# How poses and events go on: instant (as they come, the least delay) or tick (with the next snapshot, up to
+# 50 ms later at 20 Hz; as before 0.2.7). Default: instant.
+#set vimp_relay "instant"
+# With instant: poses that come within this many ms go on together, one datagram per player (with 32 players, at
+# most 100 a second per player instead of ~620). 0 to 50; 0: each pose at once. Default: 10.
+#set vimp_relay_batch_ms 10
 # Snapshots a second the server sends. 10 to 30. Default: 20. (Clients send 20 a second.)
 #set vimp_tick_hz 20
 

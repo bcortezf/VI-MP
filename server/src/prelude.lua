@@ -458,9 +458,13 @@ if IS_SERVER then
 	end
 	function GetPlayerName(id) return host.player_name(tonumber(id) or 0) end
 	function GetPlayerPed(id) return tonumber(id) or 0 end
-	function DoesEntityExist(ent) return host.player_pos(tonumber(ent) or 0) ~= nil end
+	function DoesEntityExist(ent)
+		local id = tonumber(ent) or 0
+		return host.entity_exists(id) or host.player_pos(id) ~= nil
+	end
 	function GetEntityCoords(ent)
-		local p = host.player_pos(tonumber(ent) or 0)
+		local id = tonumber(ent) or 0
+		local p = host.entity_pos(id) or host.player_pos(id)
 		if not p then return vector3(0.0, 0.0, 0.0) end
 		return vector3(p[1], p[2], p[3])
 	end
@@ -624,7 +628,7 @@ if not IS_SERVER then
 	local hasPage = host.nui_has_page and host.nui_has_page() or false
 	function SendNUIMessage(msg)
 		if not host.nui_message then return end
-		host.nui_message(type(msg) == 'string' and msg or json.encode(msg))
+		host.nui_message(json.encode(msg))
 	end
 	SendNuiMessage = SendNUIMessage
 	function RegisterNUICallback(name, cb)
@@ -644,9 +648,9 @@ if not IS_SERVER then
 			if answered then return end
 			answered = true
 			if r == nil then r = {} end
-			host.nui_reply(id, type(r) == 'string' and r or json.encode(r))
+			host.nui_reply(id, json.encode(r))
 		end
-		if not cb then return answer('') end
+		if not cb then return answer({}) end
 		local data = {}
 		if body and body ~= '' then
 			local ok, v = pcall(json.decode, body)
@@ -674,6 +678,12 @@ if not IS_SERVER then
 			if r ~= nil then return r or 0 end
 			Wait(0)
 		end
+	end
+	-- GTA VI keeps weapons as inventory items: `weapon` is the item's hash (joaat of its WEAPONSPEC_* name, or
+	-- that name), not a GTA V weapon hash. Only the player's own ped can be given one; the others see it once
+	-- it is in the hand, as any weapon. Returns true, or false and why ("unknown weapon", "refused", "not allowed").
+	function GiveWeaponToPed(ped, weapon, ammo)
+		return host.give_weapon(ped, weapon, math.floor(tonumber(ammo) or 120))
 	end
 	function DeleteEntity(e) host.delete_entity(e) end
 	DeleteVehicle = DeleteEntity

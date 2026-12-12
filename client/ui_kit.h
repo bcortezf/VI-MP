@@ -594,9 +594,11 @@ inline std::vector<std::string> wrap(const std::string& s, float size, Font f, f
 
 // The connection badge, bottom left: the wordmark on a light block, then the server.
 struct BadgeView {
-    int link = 1;                // 0 joining, 1 connected, 2 no answer, 3 refused
+    int link = 1;                // 0 joining, 1 connected, 2 no answer, 3 refused, 4 left (the server stopped answering)
     std::string server, name, reason;
     int ping = 0;
+    std::string ver;             // "v0.2.7": this client's, plus the server's when it differs
+    bool verWarn = false;        // the server runs another version
 };
 
 inline void badge(const BadgeView& v) {
@@ -610,6 +612,7 @@ inline void badge(const BadgeView& v) {
         case 0: main = "Connecting to " + v.server; break;
         case 2: main = "No answer from " + v.server; break;
         case 3: main = "Refused: " + v.reason; break;
+        case 4: main = "Disconnected from " + v.server; break;
         default: main = v.server; extra = v.name; ping = std::to_string(v.ping) + " ms";
     }
     // What the server says while it decides (link 0), and a refusal too long for the badge, go above it.
@@ -635,7 +638,8 @@ inline void badge(const BadgeView& v) {
     float g = u(14), dotD = u(9);
     float wMain = measure(main, size, SEMI, 20), wExtra = extra.empty() ? 0 : measure(extra, size, SEMI, 20) + g;
     float wPing = ping.empty() ? 0 : measure(ping, size, BOLD, 20) + g;
-    float datW = lean(h) + u(12) + dotD + g + wMain + wExtra + wPing + u(16);
+    float wVer = v.ver.empty() ? 0 : measure(v.ver, u(15), SEMI, 20) + g;
+    float datW = lean(h) + u(12) + dotD + g + wMain + wExtra + wPing + wVer + u(16);
     rect(x + logoBox - lean(h), y, datW, h, kNight0, 0.86f);
     plate(x, y, logoBox, h, kSand, 1);
     logo(x + u(11), y + (h - u(26) * 1.2f) / 2, u(26), kNight0, true);
@@ -644,7 +648,39 @@ inline void badge(const BadgeView& v) {
     tx += dotD + g;
     tx += text(main, tx, ty, size, SEMI, kSand, 1, 0, false, 20);
     if (!extra.empty()) tx += g + text(extra, tx + g, ty, size, SEMI, kMist, 1, 0, false, 20);
-    if (!ping.empty()) text(ping, tx + g, ty, size, BOLD, pingColour(v.ping), 1, 0, false, 20);
+    if (!ping.empty()) tx += g + text(ping, tx + g, ty, size, BOLD, pingColour(v.ping), 1, 0, false, 20);
+    if (!v.ver.empty()) text(v.ver, tx + g, ty + u(2), u(15), SEMI, v.verWarn ? kWarn : kMist, 1, 0, false, 20);
+}
+
+// The connection-lost box, centred in the upper third (netlost.h): the server stopped answering, and we leave in
+// `left` seconds unless it answers again; `dropped`: we left. A bar under the text runs down with the time.
+struct LostView {
+    std::string server;
+    int left = 0;            // whole seconds to go
+    float frac = 1.0f;       // the time left, 1 to 0 (the bar)
+    bool dropped = false;    // the countdown ran out: disconnected
+    bool quitting = false;   // conn_lost_quit=1: the game closes at 0
+};
+
+inline void lostBox(const LostView& v) {
+    const std::string title = v.dropped ? "DISCONNECTED" : "CONNECTION LOST";
+    const std::string line = v.dropped
+        ? v.server + " stopped answering. Join again from the launcher."
+        : "No answer from " + v.server + ". " + (v.quitting ? "The game closes" : "Disconnecting") + " in " +
+              std::to_string(v.left) + " s unless it comes back.";
+    const float tSize = u(30), lSize = u(21), pad = u(26), edge = u(8);
+    const float wide = std::max(measure(title, tSize, XBOLD, 40), measure(line, lSize, SEMI, 15)) + 2 * pad + edge;
+    const float h = u(132), x = std::round((W - wide) / 2), y = std::round(H * 0.22f);
+    plate(x, y, wide, h, kNight0, 0.9f);
+    slant(x - lean(h) * 0.5f, y, edge + lean(h), h, kDanger, 1);
+    float tx = x + edge + pad;
+    text(title, tx, y + u(20), tSize, XBOLD, kSand, 1, 0, false, 40);
+    text(line, tx, y + u(66), lSize, SEMI, kSand, 1, 0, false, 15);
+    if (!v.dropped) {
+        const float bw = wide - edge - 2 * pad - lean(h), by = y + h - u(22);
+        rect(tx, by, bw, u(5), kMist2, 0.6f);
+        rect(tx, by, std::round(bw * std::clamp(v.frac, 0.0f, 1.0f)), u(5), kDanger, 1);
+    }
 }
 
 // Notices, top left: a slanted coloured edge and a dark plate. `strong` (a name) goes first, heavier.
@@ -872,6 +908,7 @@ struct MenuRow {
 };
 struct MenuView {
     std::string title = "SETTINGS", keyName, status;
+    std::string pages;           // "" or the other pages' keys and names, in the footer ("TAB DEBUG · TESTS")
     std::vector<MenuRow> rows;
     int sel = 0;
 };
@@ -879,12 +916,28 @@ struct MenuView {
 inline void menu(const MenuView& v) {
     rect(0, 0, static_cast<float>(W), static_cast<float>(H), 0x000000, 0.35f);
     float w = u(620), pad = u(22), rowH = u(42), groupH = u(36), band = u(5), headH = u(62), footH = u(54);
-    float h = band + headH + footH + u(6);
-    std::string last;
-    for (auto& r : v.rows) {
-        if (r.group != last) { h += groupH; last = r.group; }
-        h += rowH;
+    // Rows first..end are shown: all when they fit the screen, else a window around the chosen row (scrolling).
+    const int n = static_cast<int>(v.rows.size());
+    const float room = static_cast<float>(H) - u(60) - (band + headH + footH + u(6));
+    auto span = [&](int a, int b) {  // the height of rows a..b-1, a group heading before a and at each change
+        float t = 0;
+        for (int i = a; i < b; ++i) t += rowH + ((i == a || v.rows[i].group != v.rows[i - 1].group) ? groupH : 0);
+        return t;
+    };
+    int first = 0, end = n;
+    if (span(0, n) > room) {
+        int sel = std::clamp(v.sel, 0, std::max(0, n - 1));
+        first = sel;
+        end = sel + 1;
+        while (true) {  // grow the window both ways, the row before the chosen one first
+            bool grew = false;
+            if (first > 0 && span(first - 1, end) <= room) { --first; grew = true; }
+            if (end < n && span(first, end + 1) <= room) { ++end; grew = true; }
+            if (!grew) break;
+        }
     }
+    float h = band + headH + footH + u(6) + span(first, end);
+    std::string last;
     float x = std::round((W - w) / 2), y = std::round((H - h) / 2);
     rect(x, y, w, h, kNight0, 0.92f);
     stripe(x, y, w, band);
@@ -900,15 +953,16 @@ inline void menu(const MenuView& v) {
     logo(right - logoWidth(u(20)), ty + u(20), u(20), kMist2, true);
     float ry = ty + headH;
     last.clear();
-    for (size_t i = 0; i < v.rows.size(); ++i) {
+    if (first > 0) text("↑ MORE", x + w / 2, ty + headH - u(18), u(14), BOLD, kMist, 1, 1, false);
+    for (int i = first; i < end; ++i) {
         const MenuRow& r = v.rows[i];
-        if (r.group != last) {
+        if (i == first || r.group != last) {
             last = r.group;
             text(upper(r.group), x + pad, ry + u(12), u(15), BOLD, kMist, 1, 0, false, 140);
             rect(x + pad, ry + groupH - u(5), w - 2 * pad, u(1), kMist2, 0.5f);
             ry += groupH;
         }
-        bool on = static_cast<int>(i) == v.sel;
+        bool on = i == v.sel;
         float cy = ry + rowH / 2;
         if (on) {
             plate(x + u(8), ry + u(2), w - u(16), rowH - u(4), 0xFFFFFF, 0.08f);
@@ -947,10 +1001,12 @@ inline void menu(const MenuView& v) {
     }
     // The chosen row's hint, then the keys and the status.
     float fy = ry + u(8);
+    if (end < n) text("↓ MORE", x + w / 2, ry - u(15), u(14), BOLD, kMist, 1, 1, false);
     rect(x, fy - u(2), w, u(1), kMist2, 0.5f);
     if (v.sel >= 0 && v.sel < static_cast<int>(v.rows.size()) && !v.rows[v.sel].hint.empty())
         text(v.rows[v.sel].hint, x + pad, fy + u(6), u(17), SEMI, kMist, 1, 0, false);
-    text("↑↓ CHOOSE · ←→ CHANGE · ESC CLOSE", x + pad, fy + u(30), u(14), SEMI, kMist2, 1, 0, false, 100);
+    text("↑↓ CHOOSE · ←→ CHANGE · ESC CLOSE" + (v.pages.empty() ? std::string() : " · " + v.pages), x + pad, fy + u(30),
+         u(14), SEMI, kMist2, 1, 0, false, 100);
     if (!v.status.empty()) text(upper(v.status), x + w - pad, fy + u(30), u(14), BOLD, kOk, 1, 2, false, 100);
 }
 

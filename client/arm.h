@@ -8,6 +8,7 @@
 // (https://github.com/Geckomacabre/vimp, commit c4a47fe), crates/vimp-asi/src/game.rs, GPL-3.0-or-later.
 // Changed: written in C++ as a state machine fed with what the game says; no stand-in pistol for a weapon this game
 // does not define (it is logged and left alone); the drawn weapon is read back once and drawn again at most twice.
+// The second way of giving (`backupDue`, `backupGiven`; weaponsync.h's giveInternal, weapon_give_internal) is VI:MP's.
 #pragma once
 #include <cstdint>
 
@@ -22,6 +23,17 @@ constexpr uint64_t kGiveWait = 5000;
 // When a drawn weapon is read back (ms after the draw), and how often it is drawn again if the copy holds another.
 constexpr uint64_t kCheckAfter = 1500;
 constexpr int kRedraws = 2;
+// A weapon given up on is given again this often (ms), kQuickRetries times, then every kSlowRetry: a copy just made,
+// or a weapon whose data was not loaded yet, is not left empty-handed for good.
+constexpr uint64_t kRetryEvery = 10000, kSlowRetry = 60000;
+constexpr int kQuickRetries = 6;
+// An armed copy's hand is read this often (ms): the game may have put its weapon away or taken it.
+constexpr uint64_t kVerifyEvery = 5000;
+// A weapon given up on that the second way of giving (weapon_give_internal) took: looked for again this soon (ms).
+constexpr uint64_t kBackupLook = 1000;
+// What a give asks for, in order, until the inventory takes one: the rounds, then no ammo (-1, as the title's scripts
+// give a flashlight or binoculars, which have none: gecko-vimp's give_ammo), then 0.
+constexpr uint32_t kGiveAmmo[3] = {kAmmo, 0xFFFFFFFFu, 0};
 
 // The weapon node's u64 as an item hash; 0 for none (0, unarmed or empty hands).
 inline uint32_t normalize(uint64_t weapon) {
@@ -65,6 +77,54 @@ struct State {
     uint64_t since = 0;       // when it was given
     uint64_t checkAt = 0;     // a drawn weapon is read back then (0: no check due)
     int redraws = 0;
+    uint32_t target = 0;      // the weapon the tries below are for
+    bool failed = false;      // given up on (tried again later), and when
+    uint64_t failedAt = 0;
+    int retries = 0;
+    bool unknown = false;     // this game does not define it
+    bool stuck = false;       // drawn kRedraws + 1 times and the copy still holds another
+    uint64_t verifyAt = 0;    // when the hand is read next (0: not armed)
+    bool backupTried = false; // the second way of giving was tried for target (once per weapon)
+    bool lookSoon = false;    // ... and took it: tried again after kBackupLook, not kRetryEvery
+
+    // The copy does not hold what its player does, and the last try to make it failed.
+    bool wrong() const { return failed || unknown || stuck; }
+
+    // A weapon given up on: true when it is time to give it again (step() then gives it).
+    bool retry(uint32_t want, uint64_t now) {
+        if (!failed || !want || want != shown || arming) return false;
+        if (now - failedAt < (lookSoon ? kBackupLook : retries < kQuickRetries ? kRetryEvery : kSlowRetry)) return false;
+        if (!lookSoon) ++retries;
+        lookSoon = false;
+        failed = false;
+        shown = 0;
+        return true;
+    }
+
+    // Given up on, and the second way of giving not tried yet for this weapon: weaponsync.h tries it now.
+    bool backupDue() const { return failed && !backupTried && target && target == shown; }
+    // The second way was tried (at a give the inventory refused, or after a give-up); `took`: it says it gave the
+    // weapon, so a give-up is looked at again in kBackupLook.
+    void backupGiven(bool took) {
+        backupTried = true;
+        lookSoon = took && failed;
+    }
+
+    // An armed copy at rest: whether its hand is due a look, and the look. true: it holds something else, draw again.
+    bool verifyDue(uint64_t now) const { return shown && !arming && !wrong() && !checkAt && verifyAt && now >= verifyAt; }
+    bool verify(uint32_t held, uint64_t now) {
+        verifyAt = now + kVerifyEvery;
+        if (held == shown) return false;
+        redraws = 0;
+        checkAt = now + kCheckAfter;
+        return true;
+    }
+    // The weapon is gone from the copy's inventory: given again by the next step().
+    void lost() {
+        shown = 0;
+        checkAt = 0;
+        verifyAt = 0;
+    }
 
     // Whether step() has anything to do for `want` (normalized): the facts are only asked then.
     bool busy(uint32_t want) const { return want != shown || arming != 0; }
@@ -72,16 +132,25 @@ struct State {
     // One frame. `want` is normalized(); `f` is asked only when busy(want).
     Action step(uint32_t want, uint64_t now, const Facts& f) {
         if (!busy(want)) return SAME;
+        if (want != target) {
+            target = want;
+            retries = 0;
+            failed = unknown = stuck = false;
+            backupTried = lookSoon = false;
+        }
         if (want == 0) {
             shown = 0;
             arming = 0;
             checkAt = 0;
+            verifyAt = 0;
             return PUT_AWAY;
         }
         if (!f.exists) {
             shown = want;  // not tried again every frame
             arming = 0;
             checkAt = 0;
+            verifyAt = 0;
+            unknown = true;
             return UNKNOWN;
         }
         if (!f.inventory) return WAIT;
@@ -91,6 +160,9 @@ struct State {
                     arming = 0;
                     shown = want;
                     checkAt = 0;
+                    verifyAt = 0;
+                    failed = true;
+                    failedAt = now;
                     return GAVE_UP;
                 }
                 return WAIT;
@@ -99,6 +171,8 @@ struct State {
             shown = want;
             checkAt = now + kCheckAfter;
             redraws = 0;
+            failed = stuck = false;
+            verifyAt = now + kVerifyEvery;
             return DRAW;
         }
         arming = want;
@@ -113,6 +187,8 @@ struct State {
         if (!checkDue(now)) return false;
         if (held == shown || redraws >= kRedraws) {
             checkAt = 0;
+            stuck = held != shown;
+            verifyAt = now + kVerifyEvery;
             return false;
         }
         ++redraws;

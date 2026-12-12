@@ -20,7 +20,7 @@ to do without one.
 
 | Resource | What it does |
 |---|---|
-| `playerblips` | A minimap blip on every other player. Only for players in range (`vimp_range`, 300 m by default): further away there is no copy to put it on |
+| `playerblips` | A minimap blip on every other player. Only for players in range (`vimp_range`, 300 m by default): further away there is no copy to put it on. The client does the same itself (`player_blips=1` in vimp.ini, the default since 0.2.7): then this adds none (it reads the client convar `vimp_client_player_blips`) |
 | `hardcap` | Refuses a player while the server holds `sv_maxclients` players, also when a script lowers it while the server runs |
 | `admin` | `/players` (ids, names, distance), `/tp <id\|name>`, `/bring <id\|name>`, `/announce <text>`. Each needs ACE `command.<name>`; `players` typed in the server window also shows licenses |
 | `sessionmanager` | `exports.sessionmanager:getSession()`, `GlobalState.sessionPlayers`, `session` in the server window, and an answer to the old `hostingSession` event |
@@ -136,6 +136,10 @@ end)
 
 Client files, events, state bags and replicated convars travel as *blobs* (`docs/PROTOCOL.md`). The server only
 sends them to a vimp.asi that said HELLO_SCRIPTS.
+
+On the client, `GetConvar` also answers a few convars the client sets itself, all named `vimp_client_*`, for what it
+already does on its own (a server convar of the same name does not hide them): `vimp_client_player_blips` is `1`
+while `player_blips=1` in vimp.ini. An older client answers nothing (the default you pass).
 
 ## Testing without the game
 

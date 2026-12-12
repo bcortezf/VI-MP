@@ -11,6 +11,8 @@ pub mod admin;
 pub mod bans;
 pub mod combat;
 pub mod deferral;
+pub mod entities;
+pub mod drops;
 pub mod http;
 pub mod ident;
 pub mod luaval;
@@ -20,6 +22,7 @@ pub mod pvp;
 pub mod ratelimit;
 pub mod resources;
 pub mod script;
+pub mod sync;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -29,7 +32,7 @@ use vimp_proto::{blob, latent};
 use vimp_proto::{
     newer16, read_info_request, read_shot, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
     DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
-    NODE_VEHICLE, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
+    NODE_HEALTH, NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -81,6 +84,9 @@ pub const OWNER_REACH: f32 = 150.0;
 pub const SEAT_REACH: f32 = 12.0;
 /// A seat given on request is held this long for the player's VEHICLE node to say they sit there.
 pub const SEAT_HOLD_MS: u64 = 10_000;
+/// After a jack, how long the player pulled out may still name that seat in its VEHICLE node (its game takes a
+/// moment to get its ped out) without taking it back.
+pub const JACK_HOLD_MS: u64 = 6_000;
 /// A vehicle the server keeps (its owner left, no one near could take it) goes after this long.
 pub const KEPT_MS: u64 = 300_000;
 
@@ -100,7 +106,37 @@ pub struct Config {
     pub password: Option<String>,
     /// vimp_pvp: who may hurt whom (`pvp`).
     pub pvp: pvp::Rule,
+    /// vimp_jacking: a player may take a seat from another player (blob::SEAT_REQUEST_JACK). Off: such a request
+    /// is refused as taken, as before.
+    pub jacking: bool,
+    /// vimp_weapon_drops (on by default): weapons players drop lie on the ground for everyone and can be picked up
+    /// (`drops`). Off: the server answers no HELLO_DROPS, so clients drop nothing.
+    pub weapon_drops: bool,
+    /// vimp_client_logs (off by default): players' games that offer their log (HELLO_LOGS) are asked for it and send
+    /// it as KIND_LOG; it goes to `client_logs_dir`/<date>/<time>-<name>-id<id>.log (UTC), one file per visit, for the
+    /// server's owner to read when something went wrong. Each player is told so in the chat.
+    pub client_logs: bool,
+    /// vimp_client_logs_dir: where those files go (default client-logs, beside the server).
+    pub client_logs_dir: String,
+    /// vimp_client_log_max_mb: one file stops growing at this size (default 50).
+    pub client_log_max_mb: u64,
+    /// vimp_client_logs_total_mb: no more is written once the folder holds this much (default 2000).
+    pub client_logs_total_mb: u64,
+    /// vimp_relay instant (default): a pose goes on to the players who see its entity as it comes, and a reliable item
+    /// (an event, a node) as soon as it is queued, not at the next tick (up to 50 ms later at 20 Hz). tick: as before.
+    pub relay_instant: bool,
+    /// vimp_relay_batch_ms: with relay_instant, a player is sent poses at most once in this many ms: a pose goes at
+    /// once if the last went that long ago, else with the others at the end of the wait, one datagram (up to
+    /// PER_PACKET poses), not one per pose. With 32 players a client got ~640 datagrams a second, the server ~20 000;
+    /// 10 ms: at most ~100 a second per client, and no wait at all with a few players. 0: each at once.
+    pub relay_batch_ms: u64,
+    /// vimp_death_messages: a chat line to everyone when a player dies: who killed them (the last player whose hit
+    /// reached them, within KILL_CREDIT_MS) or that they died. Off: no line.
+    pub death_messages: bool,
 }
+
+/// A death is put down to the last player who hurt the victim this long before it, at most.
+pub const KILL_CREDIT_MS: u64 = 10_000;
 
 impl Default for Config {
     fn default() -> Self {
@@ -113,6 +149,15 @@ impl Default for Config {
             spawn: None,
             password: None,
             pvp: pvp::Rule::default(),
+            jacking: true,
+            weapon_drops: true,
+            client_logs: false,
+            client_logs_dir: "client-logs".into(),
+            client_log_max_mb: 50,
+            client_logs_total_mb: 2000,
+            relay_instant: true,
+            relay_batch_ms: 10,
+            death_messages: true,
         }
     }
 }
@@ -182,6 +227,19 @@ struct Player {
     /// Its SHOOT events and HITs, rate limited (`combat`).
     shots: combat::Bucket,
     hits: combat::Bucket,
+    /// It said it drops and picks up weapons (HELLO_DROPS): it is sent KIND_DROPPED and KIND_PICKED.
+    drops: bool,
+    /// Routing bucket (FiveM: SetPlayerRoutingBucket); only entities in the same bucket are visible.
+    bucket: i32,
+    /// Dead, as its HEALTH node last said (`death_messages`).
+    dead: bool,
+    /// vimp_client_logs: the file its log goes to (relative to client_logs_dir), once it offered it and was asked.
+    log_file: Option<String>,
+    /// Its log, rate limited: the second it counts and the bytes in it; bytes dropped for the rate since the last note.
+    log_window: (u64, usize),
+    log_dropped: usize,
+    /// The last player whose hit reached it: who, when, with what (0: their car).
+    last_hurt: Option<(u16, u64, u64)>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -207,6 +265,8 @@ pub enum ScriptIn {
     /// A hit that passed the caps and the PvP rule, for the scripts' weaponDamageEvent (FiveM: cancelable).
     /// Delivered with `Core::deliver_hurt` unless a handler cancelled it.
     WeaponDamage { from: u16, target: u16, damage: u16, weapon: u64 },
+    /// Another player entered or left `for_player`'s interest range (FiveM: playerEnteredScope / playerLeftScope).
+    PlayerScope { for_player: u16, other: u16, entered: bool },
 }
 
 /// One file each client gets: (resource, path, bytes).
@@ -243,6 +303,8 @@ struct Entity {
     fresh: Vec<(u32, Pose)>,
     /// `pose` came after the last tick (it has not been in a snapshot yet).
     fresh_since_tick: bool,
+    /// relay_instant: `pose` already went on to the players who saw the entity when it came (the tick skips it for them).
+    relayed: bool,
     seq: u32,
     /// A MOVE from the owner came since it got the entity: `seq` is its own count.
     seq_known: bool,
@@ -256,8 +318,13 @@ struct Entity {
     /// Who sits where: seat (-1 the driver) -> (player, since when, said by its VEHICLE node rather than only
     /// asked for).
     seats: BTreeMap<i8, (u16, u64, bool)>,
+    /// Seats taken by a jack: seat -> (the player pulled out, until when its VEHICLE node naming that seat is not
+    /// taken as sitting there again; JACK_HOLD_MS).
+    jacked: BTreeMap<i8, (u16, u64)>,
     /// The server keeps it since then (owner 0).
     kept_since: Option<u64>,
+    /// Routing bucket; player entities use the same number as their [`Player::bucket`].
+    bucket: i32,
 }
 
 impl Entity {
@@ -268,6 +335,7 @@ impl Entity {
             pose: None,
             fresh: Vec::new(),
             fresh_since_tick: false,
+            relayed: false,
             seq: 0,
             seq_known: false,
             nodes,
@@ -275,7 +343,9 @@ impl Entity {
             handed_at: None,
             skipped: Vec::new(),
             seats: BTreeMap::new(),
+            jacked: BTreeMap::new(),
             kept_since: None,
+            bucket: entities::DEFAULT_BUCKET,
         }
     }
 }
@@ -298,6 +368,11 @@ pub struct Core {
     next_id: u16,
     tick: u32,
     out: Vec<(SocketAddr, Vec<u8>)>,
+    /// relay_instant: poses waiting for their batch, by the player they go to, with when it goes; when each player
+    /// was last sent a batch; and the soonest batch.
+    relay_out: HashMap<u16, (Vec<Moved>, u64)>,
+    relay_last: HashMap<u16, u64>,
+    relay_due: Option<u64>,
     /// Lines for the console, for the caller to take.
     pub log: Vec<String>,
     /// The client side of the started resources, in start order: their files, then they start.
@@ -329,6 +404,40 @@ pub struct Core {
     /// The combat counters last logged.
     combat_logged: (combat::CombatStats, pvp::PvpStats),
     combat_log_at: u64,
+    /// What was relayed against what each client says it drew (`sync`).
+    pub sync: sync::Audit,
+    /// Weapons on the ground (`drops`).
+    pub drops: drops::Drops,
+    drops_logged: drops::DropStats,
+    drops_log_at: u64,
+    /// vimp_client_logs: text for the players' log files (path under client_logs_dir, bytes), for the caller to append.
+    client_log_out: Vec<(String, Vec<u8>)>,
+}
+
+/// vimp_client_logs: the most of a player's log taken in one second (its game sends ~4 KB a second at most).
+pub const CLIENT_LOG_RATE: usize = 32 * 1024;
+
+/// A unix time as (year, month, day, hour, minute, second), UTC.
+pub fn utc(t: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let (days, s) = (t / 86_400, t % 86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y as u64, m as u64, d as u64, s / 3600, (s / 60) % 60, s % 60)
+}
+
+/// A player's name as a piece of a file name: letters, digits, - and _ (others become _), 32 at most.
+pub fn file_safe(name: &str) -> String {
+    let s: String =
+        name.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    if s.is_empty() { "player".into() } else { s }
 }
 
 impl Core {
@@ -342,6 +451,9 @@ impl Core {
             next_id: 0,
             tick: 0,
             out: Vec::new(),
+            relay_out: HashMap::new(),
+            relay_last: HashMap::new(),
+            relay_due: None,
             log: Vec::new(),
             client_resources: Vec::new(),
             script_in: Vec::new(),
@@ -360,6 +472,11 @@ impl Core {
             script_commands: HashSet::new(),
             combat_logged: Default::default(),
             combat_log_at: 0,
+            sync: sync::Audit::default(),
+            drops: drops::Drops::new(),
+            drops_logged: Default::default(),
+            drops_log_at: 0,
+            client_log_out: Vec::new(),
         }
     }
 
@@ -502,6 +619,12 @@ impl Core {
         std::mem::take(&mut self.out)
     }
 
+    /// vimp_client_logs: what came of the players' logs since the last call, (file under client_logs_dir, text to
+    /// append), in order.
+    pub fn take_client_logs(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.client_log_out)
+    }
+
     pub fn player_names(&self) -> Vec<String> {
         self.players.iter().map(|(id, p)| format!("{}#{id}", p.name)).collect()
     }
@@ -624,6 +747,58 @@ impl Core {
         self.entities.len()
     }
 
+    pub fn player_bucket(&self, id: u16) -> Option<i32> {
+        self.players.get(&id).map(|p| p.bucket)
+    }
+
+    pub fn entity_bucket(&self, net: u16) -> Option<i32> {
+        self.entities.get(&net).map(|e| e.bucket)
+    }
+
+    pub fn set_player_routing_bucket(&mut self, id: u16, bucket: i32) -> bool {
+        let Some(p) = self.players.get_mut(&id) else { return false };
+        p.bucket = bucket;
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.bucket = bucket;
+        }
+        true
+    }
+
+    pub fn set_entity_routing_bucket(&mut self, net: u16, bucket: i32) -> bool {
+        let Some(e) = self.entities.get_mut(&net) else { return false };
+        e.bucket = bucket;
+        if e.kind == ENTITY_PLAYER {
+            if let Some(p) = self.players.get_mut(&net) {
+                p.bucket = bucket;
+            }
+        }
+        true
+    }
+
+    pub fn entity_view(&self, net: u16) -> Option<entities::EntityView> {
+        let e = self.entities.get(&net)?;
+        Some(entities::EntityView {
+            net,
+            kind: e.kind,
+            owner: e.owner,
+            bucket: e.bucket,
+            pos: e.pose.map(|(_, p)| p.pos),
+        })
+    }
+
+    pub fn entity_views(&self) -> Vec<entities::EntityView> {
+        self.entities
+            .iter()
+            .map(|(&net, e)| entities::EntityView {
+                net,
+                kind: e.kind,
+                owner: e.owner,
+                bucket: e.bucket,
+                pos: e.pose.map(|(_, p)| p.pos),
+            })
+            .collect()
+    }
+
     /// Network ids are shared by players and entities: a player's entity has its id.
     fn free_id(&mut self) -> u16 {
         loop {
@@ -637,6 +812,7 @@ impl Core {
     /// `now`: the server's clock, in milliseconds (the shared clock).
     pub fn on_datagram(&mut self, from: SocketAddr, b: &[u8], now: u64) {
         self.now = now;
+        self.poll(now);
         // The server list and freeroam ask what we are, outside any session.
         if let Some(t) = read_info_request(b) {
             let info = ServerInfo {
@@ -743,15 +919,19 @@ impl Core {
                 let reported = e.handed_at.take().is_some();
                 e.seq = seq;
                 e.seq_known = true;
-                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next.
-                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick) {
+                let instant = self.cfg.relay_instant;
+                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next
+                // (relay_instant: it already went on as it came).
+                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick && !e.relayed) {
                     e.fresh.push(prev);
                     if e.fresh.len() > FRESH_KEPT {
                         e.fresh.remove(0);
                     }
                 }
                 e.fresh_since_tick = true;
+                e.relayed = instant;
                 e.pose = Some((t, pose));
+
                 if reported {
                     e.skipped.clear();
                     let name = self.players[&id].name.clone();
@@ -761,6 +941,21 @@ impl Core {
                     let name = self.players[&id].name.clone();
                     self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
                 }
+                if instant {
+                    // On to everyone who sees it (a player who does not yet gets it, with the entity, at the tick):
+                    // at once with relay_batch_ms 0, else with the other poses of the next few ms.
+                    let to: Vec<u16> =
+                        self.players.iter().filter(|(&i, p)| i != id && p.sees.contains(&net)).map(|(&i, _)| i).collect();
+                    let batch = self.cfg.relay_batch_ms;
+                    for i in to {
+                        let due = self.relay_last.get(&i).map_or(now, |&l| (l + batch).max(now));
+                        let q = self.relay_out.entry(i).or_insert_with(|| (Vec::new(), due));
+                        q.0.retain(|m| m.net != net);  // an older pose of the same entity still waiting: the newest goes
+                        q.0.push(Moved { net, t, pose });
+                        self.relay_due = Some(self.relay_due.map_or(q.1, |d| d.min(q.1)));
+                    }
+                    self.poll(now);
+                }
             }
             (Msg::Rel { seq, item }, Some(id)) => {
                 let items = self.players.get_mut(&id).unwrap().rx.on_rel(seq, item);
@@ -768,7 +963,7 @@ impl Core {
                     self.on_item(id, it);
                 }
             }
-            (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack(upto, mask),
+            (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack_at(upto, mask, now),
             (Msg::Bye, Some(id)) => self.drop_player(id, "left"),
             (Msg::VoiceState { channel, listens }, Some(id)) => {
                 let p = self.players.get_mut(&id).unwrap();
@@ -779,6 +974,54 @@ impl Core {
                 self.voice(id, now, seq, flags, range, &channels, &players, data)
             }
             _ => {}
+        }
+        if self.cfg.relay_instant {
+            self.flush_reliable(now, id);
+        }
+    }
+
+    /// relay_instant: the poses waiting for their batch go, when it is due. The server's loop calls it every pass
+    /// (every datagram and at least every 5 ms); a datagram and the tick call it too.
+    pub fn poll(&mut self, now: u64) {
+        if self.relay_due.is_some_and(|d| now >= d) {
+            self.flush_relay(now);
+        }
+    }
+
+    fn flush_relay(&mut self, now: u64) {
+        let ready: Vec<u16> = self.relay_out.iter().filter(|(_, (_, due))| *due <= now).map(|(&i, _)| i).collect();
+        self.relay_last.retain(|i, _| self.players.contains_key(i));
+        for i in ready {
+            let Some((mut moved, _)) = self.relay_out.remove(&i) else { continue };
+            let Some(p) = self.players.get(&i) else { continue };
+            self.relay_last.insert(i, now);
+            // Still seen and still there (a pose after its entity's GONE would bring it back).
+            moved.retain(|m| p.sees.contains(&m.net) && self.entities.contains_key(&m.net));
+            let a = p.addr;
+            for chunk in moved.chunks(PER_PACKET) {
+                let m = Msg::Snapshot { tick: self.tick, moved: chunk.to_vec() };
+                self.send(a, &m);
+            }
+        }
+        self.relay_due = self.relay_out.values().map(|(_, d)| *d).min();
+    }
+
+    /// relay_instant: the reliable items queued by this datagram (events, nodes, seats) go now, not at the next tick,
+    /// and its sender gets its ack now (its resend wait follows the round trip it measures).
+    fn flush_reliable(&mut self, now: u64, from: Option<u16>) {
+        let mut sends: Vec<(SocketAddr, Msg)> = Vec::new();
+        for (&i, p) in self.players.iter_mut() {
+            for m in p.tx.due(now, 64) {
+                sends.push((p.addr, m));
+            }
+            if Some(i) == from {
+                if let Some(a) = p.rx.take_ack() {
+                    sends.push((p.addr, a));
+                }
+            }
+        }
+        for (a, m) in sends {
+            self.send(a, &m);
         }
     }
 
@@ -934,6 +1177,13 @@ impl Core {
                 combat: false,
                 shots: combat::Bucket::new(combat::SHOT_BURST),
                 hits: combat::Bucket::new(combat::HIT_BURST),
+                drops: false,
+                bucket: entities::DEFAULT_BUCKET,
+                dead: false,
+                last_hurt: None,
+                log_file: None,
+                log_window: (0, 0),
+                log_dropped: 0,
             },
         );
         let key = self.pvp_key(id);
@@ -968,17 +1218,38 @@ impl Core {
                 if e.nodes.get(&node).is_some_and(|(v, _)| !newer16(version, *v)) {
                     return;
                 }
+                // A player's weapon, when it changes (not its aim flag): one console line, for the sync audit's reader.
+                let weapon_change = if node == NODE_WEAPON && net == id && e.kind == ENTITY_PLAYER {
+                    let was = e.nodes.get(&node).and_then(|(_, d)| sync::read_weapon_node(d)).map(|h| h.weapon);
+                    sync::read_weapon_node(&data).map(|h| h.weapon).filter(|w| Some(*w) != was)
+                } else {
+                    None
+                };
                 e.nodes.insert(node, (version, data.clone()));
+                if let Some(w) = weapon_change {
+                    let name = self.players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                    self.log.push(if w == 0 { format!("weapon: {name} (id {id}) holds nothing") } else { format!("weapon: {name} (id {id}) holds 0x{w:08X}") });
+                }
                 let player_vehicle = node == NODE_VEHICLE && net == id && e.kind == ENTITY_PLAYER;
+                let player_health = node == NODE_HEALTH && net == id && e.kind == ENTITY_PLAYER;
                 if player_vehicle {
                     self.on_vehicle_node(id, &data);
+                }
+                if player_health && data.len() >= 3 {
+                    self.on_health_node(id, data[2] != 0);
                 }
                 self.to_seers(net, Item::Node { net, node, version, data });
             }
             Item::Event { net, t, event, data } => {
                 if self.entities.get(&net).is_some_and(|e| e.owner == id) {
-                    if event == EVENT_SHOOT && net == id && !self.shot_passes(id, &data) {
-                        return;
+                    if event == EVENT_SHOOT && net == id {
+                        let taken = self.shot_passes(id, &data);
+                        let seers: Vec<u16> =
+                            if taken { self.players.iter().filter(|(_, p)| p.sees.contains(&net)).map(|(k, _)| *k).collect() } else { Vec::new() };
+                        self.sync.shot(id, taken, seers.into_iter());
+                        if !taken {
+                            return;
+                        }
                     }
                     self.to_seers(net, Item::Event { net, t, event, data });
                 }
@@ -989,7 +1260,10 @@ impl Core {
                     return;
                 }
                 let net = self.free_id();
-                self.entities.insert(net, Entity::new(id, kind, BTreeMap::new()));
+                let bucket = self.players.get(&id).map(|p| p.bucket).unwrap_or(entities::DEFAULT_BUCKET);
+                let mut ent = Entity::new(id, kind, BTreeMap::new());
+                ent.bucket = bucket;
+                self.entities.insert(net, ent);
                 self.players.get_mut(&id).unwrap().tx.push(Item::Entity { net, owner: id, kind, local });
             }
             Item::Gone { net } => {
@@ -1039,8 +1313,12 @@ impl Core {
                         }
                     }
                     blob::KIND_SEAT_REQUEST if p.vehicles => {
-                        if let Some((net, seat, take)) = blob::read_seat_request(&body) {
-                            self.on_seat_request(id, net, seat, take);
+                        if let Some((net, seat, mode)) = blob::read_seat_request_mode(&body) {
+                            if mode == blob::SEAT_REQUEST_JACK {
+                                self.on_jack_request(id, net, seat);
+                            } else {
+                                self.on_seat_request(id, net, seat, mode != blob::SEAT_REQUEST_LEAVE);
+                            }
                         }
                     }
                     blob::KIND_HELLO_COMBAT if !p.combat => {
@@ -1051,6 +1329,66 @@ impl Core {
                     blob::KIND_HIT if p.combat => {
                         if let Some((target, damage, weapon)) = blob::read_hit(&body) {
                             self.on_hit(id, target, damage, weapon);
+                        }
+                    }
+                    blob::KIND_HELLO_LOGS if p.log_file.is_none() && self.cfg.client_logs => {
+                        let (y, mo, d, h, mi, s) = utc(self.unix_at_zero + self.now / 1000);
+                        let file = format!("{y:04}-{mo:02}-{d:02}/{h:02}-{mi:02}-{s:02}-{}-id{id}.log", file_safe(&p.name));
+                        let head = format!(
+                            "# VI:MP client log of {} (id {id}{}), server \"{}\" v{}, from {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC\n",
+                            p.name,
+                            p.license.as_ref().map(|l| format!(", license:{l}")).unwrap_or_default(),
+                            self.cfg.name,
+                            env!("CARGO_PKG_VERSION"),
+                        );
+                        p.log_file = Some(file.clone());
+                        let name = p.name.clone();
+                        self.client_log_out.push((file.clone(), head.into_bytes()));
+                        self.blob_to(id, blob::KIND_HELLO_LOGS, &[]);
+                        self.log.push(format!("client log: {name} (id {id}) sends its log to {file}"));
+                        self.chat_to(id, 0, "", "This server keeps your game's log (vimp.log) to fix problems. log_upload=0 in vimp.ini stops it.");
+                    }
+                    blob::KIND_LOG => {
+                        let Some(file) = p.log_file.clone() else { return };
+                        let second = self.now / 1000;
+                        if p.log_window.0 != second {
+                            p.log_window = (second, 0);
+                        }
+                        if p.log_window.1 + body.len() > CLIENT_LOG_RATE {
+                            p.log_dropped += body.len();
+                            return;
+                        }
+                        p.log_window.1 += body.len();
+                        let mut text = Vec::with_capacity(body.len() + 64);
+                        if p.log_dropped > 0 {
+                            text.extend_from_slice(format!("# server: {} bytes of this log dropped (over {} a second)\n", p.log_dropped, CLIENT_LOG_RATE).as_bytes());
+                            p.log_dropped = 0;
+                        }
+                        // Text only: control characters other than tab and newline become '?'.
+                        text.extend(body.iter().map(|&b| if b < 0x20 && b != b'\n' && b != b'\t' { b'?' } else { b }));
+                        self.client_log_out.push((file, text));
+                    }
+                    blob::KIND_HELLO_DROPS if !p.drops && self.cfg.weapon_drops => {
+                        p.drops = true;
+                        self.blob_to(id, blob::KIND_HELLO_DROPS, &[]);
+                        // What lies on the ground now: a player who joins late sees it too.
+                        for d in self.drops.all() {
+                            self.blob_to(id, blob::KIND_DROPPED, &blob::dropped(&d));
+                        }
+                    }
+                    blob::KIND_DROP if p.drops => {
+                        if let Some((weapon, ammo, pos)) = blob::read_drop(&body) {
+                            self.on_drop(id, weapon, ammo, pos);
+                        }
+                    }
+                    blob::KIND_PICKUP if p.drops => {
+                        if let Some(drop_id) = blob::read_pickup(&body) {
+                            self.on_pickup(id, drop_id);
+                        }
+                    }
+                    blob::KIND_SYNC_REPORT => {
+                        if let Some(r) = blob::read_sync_report(&body) {
+                            self.on_sync_report(id, &r);
                         }
                     }
                     blob::KIND_STATE => {
@@ -1074,6 +1412,108 @@ impl Core {
             },
             None => String::new(),
         }
+    }
+
+    /// Every player who takes part in weapon drops (HELLO_DROPS).
+    fn drop_players(&self) -> Vec<u16> {
+        self.players.iter().filter(|(_, p)| p.drops).map(|(k, _)| *k).collect()
+    }
+
+    /// Player `id` dropped a weapon: on the ground for everyone, if `drops` lets it.
+    fn on_drop(&mut self, id: u16, weapon: u64, ammo: u16, pos: [f32; 3]) {
+        let at = self.player_pos(id);
+        match self.drops.drop(id, at, weapon, ammo, pos, self.now) {
+            drops::Verdict::Dropped { drop, gone } => {
+                let name = self.players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                self.log.push(format!(
+                    "drops: {name} (id {id}) dropped weapon 0x{weapon:X} ({ammo} rounds) at {:.1} {:.1} {:.1}: #{}",
+                    pos[0], pos[1], pos[2], drop.id
+                ));
+                for to in self.drop_players() {
+                    for g in &gone {
+                        self.blob_to(to, blob::KIND_PICKED, &blob::picked(*g, 0));
+                    }
+                    self.blob_to(to, blob::KIND_DROPPED, &blob::dropped(&drop));
+                }
+            }
+            drops::Verdict::Refused(why) => self.log.push(format!("drops: a drop by id {id} refused: {why}")),
+            drops::Verdict::Picked { .. } => {}
+        }
+    }
+
+    /// Player `id` asks for weapon `drop_id`: the first near enough gets it, and everyone is told it is gone.
+    fn on_pickup(&mut self, id: u16, drop_id: u32) {
+        let at = self.player_pos(id);
+        match self.drops.pickup(id, at, drop_id, self.now) {
+            drops::Verdict::Picked { drop } => {
+                let name = self.players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                self.log.push(format!("drops: {name} (id {id}) picked up #{drop_id} (weapon 0x{:X})", drop.weapon));
+                for to in self.drop_players() {
+                    self.blob_to(to, blob::KIND_PICKED, &blob::picked(drop_id, id));
+                }
+            }
+            drops::Verdict::Refused(why) => {
+                self.log.push(format!("drops: id {id} may not pick up #{drop_id}: {why}"));
+                // It may have missed that the weapon went: tell it alone (by 0: gone, not yours).
+                if self.drops.all().iter().all(|d| d.id != drop_id) {
+                    self.blob_to(id, blob::KIND_PICKED, &blob::picked(drop_id, 0));
+                }
+            }
+            drops::Verdict::Dropped { .. } => {}
+        }
+    }
+
+    /// Weapons that lay too long go; a line when drops were counted since the last one, at most once a minute.
+    fn drops_step(&mut self, now: u64) {
+        let old = self.drops.expire(now);
+        if !old.is_empty() {
+            for to in self.drop_players() {
+                for g in &old {
+                    self.blob_to(to, blob::KIND_PICKED, &blob::picked(*g, 0));
+                }
+            }
+        }
+        if now.saturating_sub(self.drops_log_at) < 60_000 || self.drops_logged == self.drops.stats {
+            return;
+        }
+        self.drops_log_at = now;
+        self.drops_logged = self.drops.stats;
+        let s = self.drops.stats;
+        self.log.push(format!(
+            "drops: {} dropped, {} picked up, {} gone by time, {} refused; {} on the ground",
+            s.dropped,
+            s.picked,
+            s.expired,
+            s.refused,
+            self.drops.len()
+        ));
+    }
+
+    /// A client's report of what it sent and drew: compared with what was relayed, the differences to the console.
+    fn on_sync_report(&mut self, id: u16, r: &blob::SyncReport) {
+        // At most one entry per player there is: a longer report is not a client's.
+        if r.entries.len() > self.players.len() + 8 {
+            return;
+        }
+        let names: HashMap<u16, String> = self.players.iter().map(|(k, p)| (*k, format!("{} (id {k})", p.name))).collect();
+        let held: HashMap<u16, sync::Held> = self
+            .players
+            .keys()
+            .map(|k| {
+                let h = self.entities.get(k).and_then(|e| e.nodes.get(&NODE_WEAPON)).and_then(|(_, d)| sync::read_weapon_node(d));
+                (*k, h.unwrap_or_default())
+            })
+            .collect();
+        let name = |k: u16| names.get(&k).cloned().unwrap_or_else(|| format!("id {k}"));
+        let lines = self.sync.report(id, r, &name, &|k| held.get(&k).copied());
+        self.log.extend(lines);
+    }
+
+    /// The audit's summary, when it has one.
+    fn sync_log(&mut self, now: u64) {
+        let names: HashMap<u16, String> = self.players.iter().map(|(k, p)| (*k, p.name.clone())).collect();
+        let lines = self.sync.summary(now, &|k| names.get(&k).cloned().unwrap_or_else(|| format!("id {k}")));
+        self.log.extend(lines);
     }
 
     /// A player's own SHOOT: within the caps of `combat` (rate, a finite target near the shooter).
@@ -1129,7 +1569,38 @@ impl Core {
         let key = self.pvp_key(from);
         self.pvp.hurt_someone(&key, self.now);
         self.combat.hits_delivered += 1;
+        let now = self.now;
+        if let Some(p) = self.players.get_mut(&target) {
+            p.last_hurt = Some((from, now, weapon));
+        }
         self.blob_to(target, blob::KIND_HURT, &blob::hurt(from, damage.min(combat::DAMAGE_CAP), weapon));
+    }
+
+    /// A player's HEALTH node: when it says they died, the chat line (`death_messages`) and the console's.
+    fn on_health_node(&mut self, id: u16, dead: bool) {
+        let now = self.now;
+        let Some(p) = self.players.get_mut(&id) else { return };
+        let was = std::mem::replace(&mut p.dead, dead);
+        if !dead {
+            if was {
+                p.last_hurt = None;  // alive again: an old hit kills no one
+            }
+            return;
+        }
+        if was {
+            return;
+        }
+        let victim = p.name.clone();
+        let by = p.last_hurt.take().filter(|&(k, at, _)| k != id && now.saturating_sub(at) <= KILL_CREDIT_MS);
+        let line = match by.and_then(|(k, _, w)| self.players.get(&k).map(|kp| (kp.name.clone(), w))) {
+            Some((killer, 0)) => format!("{killer} ran over {victim}"),
+            Some((killer, _)) => format!("{killer} killed {victim}"),
+            None => format!("{victim} died"),
+        };
+        self.log.push(format!("death: {line}"));
+        if self.cfg.death_messages {
+            self.say(&line);
+        }
     }
 
     /// A hit a weaponDamageEvent handler cancelled.
@@ -1251,6 +1722,8 @@ impl Core {
         self.pvp.leave(&key, self.now);
         self.by_addr.remove(&p.addr);
         self.limits.forget(id);
+        self.sync.forget(id);
+        self.drops.forget(id);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
         if why != RECONNECTED {
             self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
@@ -1388,8 +1861,15 @@ impl Core {
     /// A player's VEHICLE node: the seats it held elsewhere go free, the one it names is its, and a driver who
     /// takes vehicles becomes the owner (an older client keeps its own vehicle).
     fn on_vehicle_node(&mut self, id: u16, data: &[u8]) {
-        let Some((vnet, seat)) = read_vehicle(data) else { return };
+        let Some((mut vnet, seat)) = read_vehicle(data) else { return };
         let now = self.now;
+        // Just pulled out of that seat by a jack: its game still names it until its ped is out.
+        if let Some(e) = self.entities.get_mut(&vnet) {
+            e.jacked.retain(|_, j| now < j.1);
+            if e.jacked.get(&seat).is_some_and(|j| j.0 == id) {
+                vnet = 0;
+            }
+        }
         let mut news = Vec::new();
         let mut left_driving = Vec::new();
         for (&net, e) in self.entities.iter_mut() {
@@ -1499,6 +1979,43 @@ impl Core {
         }
     }
 
+    /// A player asks to take a seat from the player in it (a jack). With vimp_jacking on and the asker within
+    /// SEAT_REACH, the seat is theirs: the one pulled out is told (blob::SEAT_JACKED, their game gets their ped out),
+    /// everyone who sees the vehicle is told who sits there now, and the wheel makes the asker its owner. A free
+    /// seat is simply given. Otherwise it is refused as an ordinary request would be.
+    fn on_jack_request(&mut self, id: u16, net: u16, seat: i8) {
+        let now = self.now;
+        let holder = self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE).and_then(|e| e.seats.get(&seat).copied());
+        let victim = match holder {
+            Some((h, since, said)) if h != id && self.players.contains_key(&h) && (said || now.saturating_sub(since) < SEAT_HOLD_MS) => h,
+            _ => return self.on_seat_request(id, net, seat, true),
+        };
+        if !self.cfg.jacking {
+            let name = self.who(id);
+            self.log.push(format!("vehicle {net}: seat {seat} refused to {name}: jacking is off (vimp_jacking)"));
+            self.blob_to(id, blob::KIND_SEAT, &blob::seat(net, seat, victim, blob::SEAT_TAKEN));
+            return;
+        }
+        let vp = self.entities.get(&net).and_then(|e| e.pose).map(|p| p.1.pos);
+        let near = match (vp, self.player_pos(id)) {
+            (Some(v), Some(me)) => (me[0] - v[0]).powi(2) + (me[1] - v[1]).powi(2) + (me[2] - v[2]).powi(2) <= SEAT_REACH * SEAT_REACH,
+            _ => false,
+        };
+        if !near {
+            return self.on_seat_request(id, net, seat, true); // refused: too far (or no such vehicle)
+        }
+        let e = self.entities.get_mut(&net).unwrap();
+        e.seats.insert(seat, (id, now, false));
+        e.jacked.insert(seat, (victim, now + JACK_HOLD_MS));
+        let (a, b) = (self.who(id), self.who(victim));
+        self.log.push(format!("vehicle {net}: {a} takes seat {seat} from {b} (a jack)"));
+        self.blob_to(victim, blob::KIND_SEAT, &blob::seat(net, seat, id, blob::SEAT_JACKED));
+        self.seat_news(net, seat, id);
+        if seat == -1 {
+            self.driver_takes(net, id);
+        }
+    }
+
     /// Each tick: hand-overs no one answered, seats asked for and never sat in, vehicles kept too long.
     fn vehicles_step(&mut self, now: u64) {
         let late: Vec<u16> = self
@@ -1544,6 +2061,7 @@ impl Core {
     /// One tick (`Config::tick_hz`, 20 a second by default): timeouts, who sees what, snapshots, reliable items due, acks.
     pub fn step(&mut self, now: u64) {
         self.now = now;
+        self.poll(now);
         self.tick = self.tick.wrapping_add(1);
         let gone: Vec<u16> =
             self.players.iter().filter(|(_, p)| now.saturating_sub(p.last_seen) > TIMEOUT_MS).map(|(&id, _)| id).collect();
@@ -1554,17 +2072,25 @@ impl Core {
         self.connecting_step(now);
         self.vehicles_step(now);
         self.combat_log(now);
+        self.drops_step(now);
+        self.sync_log(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);
         let ids: Vec<u16> = self.players.keys().copied().collect();
         for id in ids {
             let me = self.entities.get(&id).and_then(|e| e.pose).map(|p| p.1);
+            let my_bucket = self.players.get(&id).map(|p| p.bucket).unwrap_or(entities::DEFAULT_BUCKET);
             let p = self.players.get_mut(&id).unwrap();
             let mut moved = Vec::new();
             let mut sees = HashSet::new();
+            let mut scope_in = Vec::new();
+            let mut scope_out = Vec::new();
             for (&net, e) in &self.entities {
                 let Some((t, pose)) = e.pose else { continue };
                 if e.owner == id {
+                    continue;
+                }
+                if e.bucket != my_bucket {
                     continue;
                 }
                 // A player with no pose yet sees everyone; then within range, with hysteresis.
@@ -1573,13 +2099,22 @@ impl Core {
                     continue;
                 }
                 sees.insert(net);
+                let dist_sq = me.map(|m| m.dist2(&pose)).unwrap_or(0.0);
+                let lod_skip = p.sees.contains(&net) && entities::pose_lod_skip(self.tick as u64, net, dist_sq);
+                // relay_instant: this tick's newest pose already reached the players who saw the entity.
+                let relayed = e.relayed && e.fresh_since_tick && p.sees.contains(&net);
                 // The poses that came since the last tick before the newest, oldest first (the receiver puts each in
                 // time order and ignores a repeat; an older client does the same).
-                for &(ft, fpose) in &e.fresh {
-                    moved.push(Moved { net, t: ft, pose: fpose });
+                if !relayed && !lod_skip {
+                    for &(ft, fpose) in &e.fresh {
+                        moved.push(Moved { net, t: ft, pose: fpose });
+                    }
+                    moved.push(Moved { net, t, pose });
                 }
-                moved.push(Moved { net, t, pose });
                 if !p.sees.contains(&net) {
+                    if e.kind == ENTITY_PLAYER && net != id {
+                        scope_in.push(net);
+                    }
                     // Coming into range: the entity and everything known of it, in that order.
                     p.tx.push(Item::Entity { net, owner: e.owner, kind: e.kind, local: 0 });
                     for (&node, (version, data)) in &e.nodes {
@@ -1600,8 +2135,17 @@ impl Core {
             }
             for &net in p.sees.difference(&sees) {
                 p.tx.push(Item::Gone { net });
+                if self.entities.get(&net).is_some_and(|e| e.kind == ENTITY_PLAYER) {
+                    scope_out.push(net);
+                }
             }
             p.sees = sees;
+            for other in scope_in {
+                self.script_in.push(ScriptIn::PlayerScope { for_player: id, other, entered: true });
+            }
+            for other in scope_out {
+                self.script_in.push(ScriptIn::PlayerScope { for_player: id, other, entered: false });
+            }
             // The next pieces of its latent events, behind what is already waiting.
             for piece in p.latent_out.pump(now, p.tx.unacked()) {
                 for it in blob::split(blob::KIND_LATENT, &piece) {
@@ -1626,6 +2170,7 @@ impl Core {
         for e in self.entities.values_mut() {
             e.fresh.clear();
             e.fresh_since_tick = false;
+            e.relayed = false;
         }
     }
 }

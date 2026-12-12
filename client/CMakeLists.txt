@@ -21,6 +21,12 @@ if(VIMP_DIRTY)
 endif()
 add_compile_definitions(VIMP_COMMIT="${VIMP_COMMIT}")
 
+# Optional: dev=1 and observe=1 ini defaults (mirror still off). Official builds leave OFF; sync testing: -DVIMP_TEST_BUILD=ON
+option(VIMP_TEST_BUILD "When ON, dev and observe default to 1 in vimp.ini if unset" OFF)
+if(VIMP_TEST_BUILD)
+  add_compile_definitions(VIMP_TEST_BUILD=1)
+endif()
+
 # vimp.asi's version resource (version.rc.in), from cli/Cargo.toml's version: the one the release is tagged with.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../cli/Cargo.toml" VIMP_VERSION_LINE REGEX "^version *= *\"[^\"]+\"" LIMIT_COUNT 1)
 string(REGEX REPLACE "^version *= *\"([^\"]+)\".*" "\\1" VIMP_VERSION "${VIMP_VERSION_LINE}")
@@ -100,6 +106,7 @@ add_library(vimp SHARED vimp.cpp scripts.cpp script_sandbox.cpp nui.cpp native_p
 target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54 opus winmm)
 target_compile_options(vimp PRIVATE /W4 /EHsc /utf-8)
+target_compile_definitions(vimp PRIVATE VIMP_VERSION_STR="${VIMP_VERSION}")
 set_target_properties(vimp PROPERTIES SUFFIX ".asi")
 
 # wire_test: the C++ protocol (wire.h) against a real vimp-server, no game (see wire_test.cpp).
@@ -110,6 +117,14 @@ target_compile_options(wire_test PRIVATE /W4 /EHsc /utf-8)
 # follow_test: replays a recording through follow.h (how a remote ped follows its poses), no game.
 add_executable(follow_test follow_test.cpp)
 target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
+
+# interp_test: interp.h (the curve a copy is drawn on between poses) against a recorded walk, no game.
+add_executable(interp_test interp_test.cpp)
+target_compile_options(interp_test PRIVATE /W4 /EHsc /utf-8)
+
+# netlost_test: netlost.h (the connection-lost box and its countdown), no game.
+add_executable(netlost_test netlost_test.cpp)
+target_compile_options(netlost_test PRIVATE /W4 /EHsc /utf-8)
 
 # anim_test: the animation sync's pure decisions (anim.h: motion, jumps, getting in and out, seats, wire data), no game.
 add_executable(anim_test anim_test.cpp)
@@ -123,6 +138,10 @@ target_compile_options(jitter_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(pending_test pending_test.cpp)
 target_compile_options(pending_test PRIVATE /W4 /EHsc /utf-8)
 
+# logup_test: our log cut into pieces of whole lines and sent within the rate (logup.h), no game.
+add_executable(logup_test logup_test.cpp)
+target_compile_options(logup_test PRIVATE /W4 /EHsc /utf-8)
+
 # pads_test: the one-controller-per-game filter (pads.h) on this program's own XInput imports, no game.
 add_executable(pads_test pads_test.cpp)
 target_compile_options(pads_test PRIVATE /W4 /EHsc /utf-8)
@@ -135,6 +154,10 @@ target_compile_options(arm_test PRIVATE /W4 /EHsc /utf-8)
 # outfit_test: what a player wears between games and the steps of dressing a copy (outfit.h), no game.
 add_executable(outfit_test outfit_test.cpp)
 target_compile_options(outfit_test PRIVATE /W4 /EHsc /utf-8)
+
+# aim_test: a copy that aims and fires like its player (aim.h: the weapon task's block, when it is given), no game.
+add_executable(aim_test aim_test.cpp)
+target_compile_options(aim_test PRIVATE /W4 /EHsc /utf-8)
 
 # combat_test: PvP decisions with no game (combat.h: whose damage a copy's drop is, health that follows, HURTs).
 add_executable(combat_test combat_test.cpp)

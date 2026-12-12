@@ -51,6 +51,31 @@ pub const KIND_HELLO_COMBAT: u8 = 16;
 pub const KIND_HIT: u8 = 17;
 /// Server to client: another player's shot or blow took health from us (see `hurt`).
 pub const KIND_HURT: u8 = 18;
+/// Client to server, every few seconds: what it sent and what it drew of the others since its last report (see
+/// `sync_report`). The server compares it with what it relayed and logs the differences (`sync` in the server).
+/// An older server ignores it.
+pub const KIND_SYNC_REPORT: u8 = 19;
+/// Both ways, after WELCOME (body: nothing). Client: "I drop and pick up weapons". Server, in answer: the same,
+/// then a KIND_DROPPED for every weapon on the ground (a player who joins late sees them). Only such clients are
+/// sent KIND_DROPPED and KIND_PICKED, and only their KIND_DROP and KIND_PICKUP are taken (see `drop`).
+pub const KIND_HELLO_DROPS: u8 = 20;
+/// Client to server: we dropped a weapon (died, or let it go) (see `drop`).
+pub const KIND_DROP: u8 = 21;
+/// Server to client: a weapon is on the ground (see `dropped`).
+pub const KIND_DROPPED: u8 = 22;
+/// Client to server: we pick up that weapon (see `pickup`). The first to ask gets it.
+pub const KIND_PICKUP: u8 = 23;
+/// Server to client: that weapon is gone from the ground, taken by a player (0: it lay too long, or the server
+/// took it) (see `picked`). The taker's game gives the weapon to its own player.
+pub const KIND_PICKED: u8 = 24;
+/// Both ways (empty). Client to server: we can send our log (vimp.ini log_upload=1). Server to client, the answer
+/// of a server that keeps its players' logs (vimp_client_logs on): send it, from its first line, as KIND_LOG.
+pub const KIND_HELLO_LOGS: u8 = 25;
+/// Client to server, after the server's KIND_HELLO_LOGS: the next whole lines of the client's log (UTF-8, `\n` after
+/// each), at most LOG_CHUNK bytes, in order. The server appends them to that player's file.
+pub const KIND_LOG: u8 = 26;
+/// The most a KIND_LOG carries: small, so that a lost piece holds back little of the reliable channel behind it.
+pub const LOG_CHUNK: usize = 1024;
 
 /// The PvP rule in the KIND_HELLO_COMBAT answer.
 pub const PVP_OFF: u8 = 0;
@@ -72,6 +97,16 @@ pub const SEAT_OK: u8 = 0;
 pub const SEAT_TAKEN: u8 = 1;
 pub const SEAT_TOO_FAR: u8 = 2;
 pub const SEAT_NO_VEHICLE: u8 = 3;
+/// To the player pulled out of a seat by a jack (`SEAT_REQUEST_JACK`): `player` is who took it. Their game gets
+/// their ped out. An older client takes it as a refusal it did not ask for, and does nothing.
+pub const SEAT_JACKED: u8 = 4;
+
+/// KIND_SEAT_REQUEST's last byte: leave the seat, take it if free, or take it from the player in it (a jack: the
+/// server gives it when its `vimp_jacking` is on). An older server reads any byte but 0 as a take: it refuses a
+/// jack with SEAT_TAKEN, as before.
+pub const SEAT_REQUEST_LEAVE: u8 = 0;
+pub const SEAT_REQUEST_TAKE: u8 = 1;
+pub const SEAT_REQUEST_JACK: u8 = 2;
 
 /// The longest chat line, in characters; longer ones are cut.
 pub const MAX_CHAT_CHARS: usize = 150;
@@ -271,6 +306,19 @@ pub fn read_seat_request(b: &[u8]) -> Option<(u16, i8, bool)> {
     Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), *b.get(2)? as i8, *b.get(3)? != 0))
 }
 
+/// KIND_SEAT_REQUEST asking to take a seat from the player in it (`SEAT_REQUEST_JACK`).
+pub fn seat_request_jack(net: u16, seat: i8) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.push(seat as u8);
+    v.push(SEAT_REQUEST_JACK);
+    v
+}
+
+/// KIND_SEAT_REQUEST with its last byte as it came (`SEAT_REQUEST_*`; any other byte but 0 is a take).
+pub fn read_seat_request_mode(b: &[u8]) -> Option<(u16, i8, u8)> {
+    Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), *b.get(2)? as i8, *b.get(3)?))
+}
+
 /// KIND_SEAT: u16 vehicle net, i8 seat, u16 player in it (0: free), u8 result (`SEAT_*`; with a refusal the
 /// player is whoever holds the seat, 0 if no one).
 pub fn seat(net: u16, seat: i8, player: u16, result: u8) -> Vec<u8> {
@@ -316,6 +364,148 @@ pub fn read_hurt(b: &[u8]) -> Option<(u16, u16, u64)> {
     read_hit(b)
 }
 
+/// KIND_DROP: u64 the weapon (its item hash, as NODE_WEAPON has it), u16 rounds (0: the game's usual), f32 x, y, z.
+pub fn drop(weapon: u64, ammo: u16, pos: [f32; 3]) -> Vec<u8> {
+    let mut v = weapon.to_le_bytes().to_vec();
+    v.extend_from_slice(&ammo.to_le_bytes());
+    for c in pos {
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    v
+}
+
+pub fn read_drop(b: &[u8]) -> Option<(u64, u16, [f32; 3])> {
+    let weapon = u64::from_le_bytes(b.get(0..8)?.try_into().ok()?);
+    let ammo = u16::from_le_bytes(b.get(8..10)?.try_into().ok()?);
+    let mut pos = [0f32; 3];
+    for (i, c) in pos.iter_mut().enumerate() {
+        *c = f32::from_le_bytes(b.get(10 + 4 * i..14 + 4 * i)?.try_into().ok()?);
+    }
+    pos.iter().all(|c| c.is_finite()).then_some((weapon, ammo, pos))
+}
+
+/// One weapon on the ground, as KIND_DROPPED carries it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dropped {
+    /// The server's number for it (never 0, not used again while the server runs).
+    pub id: u32,
+    /// The player who dropped it.
+    pub by: u16,
+    pub weapon: u64,
+    pub ammo: u16,
+    pub pos: [f32; 3],
+}
+
+/// KIND_DROPPED: u32 id, u16 the player who dropped it, then the KIND_DROP body.
+pub fn dropped(d: &Dropped) -> Vec<u8> {
+    let mut v = d.id.to_le_bytes().to_vec();
+    v.extend_from_slice(&d.by.to_le_bytes());
+    v.extend_from_slice(&drop(d.weapon, d.ammo, d.pos));
+    v
+}
+
+pub fn read_dropped(b: &[u8]) -> Option<Dropped> {
+    let id = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?);
+    let by = u16::from_le_bytes(b.get(4..6)?.try_into().ok()?);
+    let (weapon, ammo, pos) = read_drop(b.get(6..)?)?;
+    Some(Dropped { id, by, weapon, ammo, pos })
+}
+
+/// KIND_PICKUP: u32 the id of the weapon on the ground.
+pub fn pickup(id: u32) -> Vec<u8> {
+    id.to_le_bytes().to_vec()
+}
+
+pub fn read_pickup(b: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(0..4)?.try_into().ok()?))
+}
+
+/// KIND_PICKED: u32 the id, u16 the player who took it (0: none, it is just gone).
+pub fn picked(id: u32, by: u16) -> Vec<u8> {
+    let mut v = id.to_le_bytes().to_vec();
+    v.extend_from_slice(&by.to_le_bytes());
+    v
+}
+
+pub fn read_picked(b: &[u8]) -> Option<(u32, u16)> {
+    Some((u32::from_le_bytes(b.get(0..4)?.try_into().ok()?), u16::from_le_bytes(b.get(4..6)?.try_into().ok()?)))
+}
+
+/// KIND_SYNC_REPORT's flags for one other player's copy.
+pub const SYNC_SPAWNED: u8 = 1; // the copy exists here
+pub const SYNC_COMPARABLE: u8 = 2; // on foot and read: `held` is what it has in hand
+pub const SYNC_WEAPON_FAILED: u8 = 4; // its player's weapon could not be given to it
+pub const SYNC_PLAYER_AIMS: u8 = 8; // its player aims, as this client knows it
+pub const SYNC_AIM_ON: u8 = 16; // the copy has an aim order
+pub const SYNC_GUN_TASK_MISS: u8 = 32; // since the last report the game said the copy's gun task was off
+pub const SYNC_REPORT_VERSION: u8 = 1;
+
+/// One other player in a KIND_SYNC_REPORT: counts since the last report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncEntry {
+    pub id: u16,
+    /// Its SHOOT events that arrived, were drawn, and were not drawn (copy dead, in a vehicle, too late).
+    pub got: u16,
+    pub shown: u16,
+    pub skipped: u16,
+    /// The weapon item its copy holds (0: nothing), when `SYNC_COMPARABLE`.
+    pub held: u32,
+    pub flags: u8,
+    /// Aim orders the game did not take.
+    pub aim_failed: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncReport {
+    /// Our own SHOOT events sent since the last report.
+    pub sent: u32,
+    pub entries: Vec<SyncEntry>,
+}
+
+/// KIND_SYNC_REPORT: u8 version, u32 sent, u16 count, then per player u16 id, u16 got, u16 shown, u16 skipped,
+/// u32 held, u8 flags, u8 aim_failed.
+pub fn sync_report(r: &SyncReport) -> Vec<u8> {
+    let mut v = vec![SYNC_REPORT_VERSION];
+    v.extend_from_slice(&r.sent.to_le_bytes());
+    v.extend_from_slice(&(r.entries.len() as u16).to_le_bytes());
+    for e in &r.entries {
+        v.extend_from_slice(&e.id.to_le_bytes());
+        v.extend_from_slice(&e.got.to_le_bytes());
+        v.extend_from_slice(&e.shown.to_le_bytes());
+        v.extend_from_slice(&e.skipped.to_le_bytes());
+        v.extend_from_slice(&e.held.to_le_bytes());
+        v.push(e.flags);
+        v.push(e.aim_failed);
+    }
+    v
+}
+
+pub fn read_sync_report(b: &[u8]) -> Option<SyncReport> {
+    if *b.first()? != SYNC_REPORT_VERSION {
+        return None;
+    }
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let sent = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+    let n = u16_at(5)? as usize;
+    if b.len() != 7 + n * 14 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = 7 + i * 14;
+        entries.push(SyncEntry {
+            id: u16_at(o)?,
+            got: u16_at(o + 2)?,
+            shown: u16_at(o + 4)?,
+            skipped: u16_at(o + 6)?,
+            held: u32::from_le_bytes(b.get(o + 8..o + 12)?.try_into().ok()?),
+            flags: *b.get(o + 12)?,
+            aim_failed: *b.get(o + 13)?,
+        });
+    }
+    Some(SyncReport { sent, entries })
+}
+
 /// What a player typed, made fit to show: invalid UTF-8 replaced, control characters (new lines,
 /// colour codes' escapes) turned into spaces, runs of spaces folded, cut to `MAX_CHAT_CHARS`.
 /// None when nothing is left.
@@ -349,6 +539,36 @@ pub fn clean_chat(body: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn drops_round_trip() {
+        let d = Dropped { id: 7, by: 3, weapon: 0x1B06_D571, ammo: 60, pos: [1.5, -2.0, 30.25] };
+        assert_eq!(read_dropped(&dropped(&d)), Some(d));
+        assert_eq!(read_drop(&drop(5, 0, [0.0; 3])), Some((5, 0, [0.0; 3])));
+        assert_eq!(read_drop(&drop(5, 0, [f32::NAN, 0.0, 0.0])), None, "not a place");
+        assert_eq!(read_drop(&[0; 10]), None, "too short");
+        assert_eq!(read_pickup(&pickup(9)), Some(9));
+        assert_eq!(read_picked(&picked(9, 4)), Some((9, 4)));
+        assert_eq!(read_picked(&[1, 0, 0]), None);
+    }
+
+    #[test]
+    fn sync_report_round_trip_and_layout() {
+        let r = SyncReport {
+            sent: 5,
+            entries: vec![SyncEntry { id: 11, got: 8, shown: 7, skipped: 1, held: 0x9FCA_D864, flags: SYNC_SPAWNED | SYNC_COMPARABLE, aim_failed: 2 }],
+        };
+        let b = sync_report(&r);
+        // As client/syncreport.h writes it: u8 version, u32 sent, u16 count, then 14 bytes a player.
+        assert_eq!(b, vec![1, 5, 0, 0, 0, 1, 0, 11, 0, 8, 0, 7, 0, 1, 0, 0x64, 0xD8, 0xCA, 0x9F, 3, 2]);
+        assert_eq!(read_sync_report(&b), Some(r));
+        assert_eq!(read_sync_report(&sync_report(&SyncReport::default())), Some(SyncReport::default()));
+        assert_eq!(read_sync_report(&b[..b.len() - 1]), None, "cut short");
+        let mut other = b.clone();
+        other[0] = 2;
+        assert_eq!(read_sync_report(&other), None, "another version");
+        assert_eq!(read_sync_report(&[]), None);
+    }
     use super::*;
 
     #[test]

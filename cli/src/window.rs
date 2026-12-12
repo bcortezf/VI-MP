@@ -142,6 +142,49 @@ fn probe(known: &[SocketAddr], wait: Duration) -> BTreeMap<SocketAddr, (ServerIn
     got
 }
 
+/// The VI:MP version a server says in its info.json (`"server":"VI:MP 0.2.7"`, over TCP on the same port),
+/// asked of the servers that answered, in parallel, and remembered (10 minutes; 1 minute when it did not say).
+fn server_versions(addrs: &[SocketAddr]) -> BTreeMap<SocketAddr, String> {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<SocketAddr, (Instant, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let fresh = |at: &Instant, v: &str| at.elapsed() < Duration::from_secs(if v.is_empty() { 60 } else { 600 });
+    let todo: Vec<SocketAddr> = {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        addrs.iter().filter(|a| !c.get(*a).is_some_and(|(at, v)| fresh(at, v))).copied().collect()
+    };
+    let asked: Vec<(SocketAddr, String)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = todo
+            .iter()
+            .map(|a| {
+                sc.spawn(move || {
+                    let ask = || -> Option<String> {
+                        let mut s = std::net::TcpStream::connect_timeout(a, Duration::from_millis(400)).ok()?;
+                        s.set_read_timeout(Some(Duration::from_millis(400))).ok()?;
+                        s.set_write_timeout(Some(Duration::from_millis(400))).ok()?;
+                        s.write_all(b"GET /info.json HTTP/1.0\r\nHost: vimp\r\nConnection: close\r\n\r\n").ok()?;
+                        let mut buf = Vec::new();
+                        let _ = s.take(32 * 1024).read_to_end(&mut buf);
+                        let text = String::from_utf8_lossy(&buf);
+                        let rest = text.split("\"server\":\"VI:MP ").nth(1)?;
+                        let v: String = rest.chars().take_while(|c| *c != '"').filter(|c| !c.is_control()).take(24).collect();
+                        Some(v.trim().to_string())
+                    };
+                    (*a, ask().unwrap_or_default())
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    for (a, v) in asked {
+        c.insert(a, (Instant::now(), v));
+    }
+    addrs.iter().filter_map(|a| c.get(a).filter(|(_, v)| !v.is_empty()).map(|(_, v)| (*a, v.clone()))).collect()
+}
+
 fn is_this_pc(a: &SocketAddr) -> bool {
     a.ip().is_loopback()
 }
@@ -217,6 +260,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
         public.servers.iter().filter(|_| public_open).map(|l| (l, resolve_cached(&l.addr))).collect();
     known.extend(listed.iter().filter_map(|(_, s)| *s));
     let got = probe(&known, Duration::from_millis(700));
+    let versions = server_versions(&got.keys().copied().collect::<Vec<_>>());
 
     struct Row<'a> {
         addr: String,
@@ -333,6 +377,12 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
                     None => (r.label.clone().unwrap_or_else(|| r.addr.clone()), 0, 0, "null".into(), String::new()),
                 },
             };
+            // Its own word (info.json) first, else what it told the masterlist.
+            let version = sa
+                .and_then(|s| versions.get(&s).cloned())
+                .or_else(|| pl.map(|l| l.version.clone()).filter(|v| !v.is_empty()))
+                .unwrap_or_default();
+            let other_version = !version.is_empty() && version != update::current();
             let name = match &r.label {
                 Some(l) if r.found.info.is_some() && !l.eq_ignore_ascii_case(&name) => format!("{name} ({l})"),
                 _ => name,
@@ -340,7 +390,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
             format!(
                 "{{\"id\":{a},\"addr\":{a},\"name\":{},\"sub\":{},\"mode\":\"free\",\"players\":{players},\"slots\":{slots},\"ping\":{ping},\
                  \"fav\":{},\"manual\":{},\"recent\":{},\"public\":{},\"from\":\"{}\",\"local\":{here},\"lan\":{lan},\"locked\":{locked},\
-                 \"description\":{}}}",
+                 \"version\":{},\"otherVersion\":{other_version},\"description\":{}}}",
                 jstr(&name),
                 jstr(&format!("{} · {place}", r.addr)),
                 r.fav,
@@ -348,6 +398,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
                 recent.iter().any(|x| x == &r.addr),
                 pl.is_some(),
                 r.from,
+                jstr(&version),
                 jstr(&desc),
                 a = jstr(&r.addr),
             )
@@ -378,6 +429,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
                 let (_, w, fixable) = st[i];
                 match (w, fixable) {
                     ("other version", _) => "other version, updates on Connect".into(),
+                    ("not from this release", _) => "changed, not from this release (Update or restore the zip)".into(),
                     ("missing", true) => "missing, installs on Connect".into(),
                     ("missing", false) => "missing: not beside vimp.exe".into(),
                     (w, _) => w.into(),
@@ -391,7 +443,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
     };
     let opt = |o: Option<String>| o.map(|s| jstr(&s)).unwrap_or_else(|| "null".into());
     format!(
-        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"host\":{},\"hosting\":{hosting},\"game\":{},\"client\":{},\"vicehook\":{},\"publicList\":{public_json},\"servers\":[{}]}}",
+        "{{\"profile\":{},\"profiles\":[{}],\"settings\":{},\"host\":{},\"hosting\":{hosting},\"game\":{},\"client\":{},\"vicehook\":{},\"publicList\":{public_json},\"clientVersion\":{},\"servers\":[{}]}}",
         jstr(&profile),
         profiles(ctx).iter().map(|p| jstr(p)).collect::<Vec<_>>().join(","),
         settings_json(ctx),
@@ -399,6 +451,7 @@ fn state_json(ctx: &Ctx, hosting: &str, public: &masterlist::Public, public_open
         opt(game),
         opt(client),
         opt(vicehook),
+        jstr(&update::current()),
         servers.join(",")
     )
 }
@@ -685,9 +738,22 @@ struct Host {
     public_busy: AtomicBool,
     /// The page shows Servers > Public: only then is the masterlist fetched and its servers asked.
     public_open: AtomicBool,
+    /// Read handles on client files beside vimp.exe (see client_digest::hold_client_files).
+    client_hold: Mutex<Option<crate::client_digest::ClientHold>>,
 }
 
 impl Host {
+    fn release_client_hold(&self) {
+        *self.client_hold.lock().unwrap() = None;
+    }
+
+    fn acquire_client_hold(&self) {
+        let mut g = self.client_hold.lock().unwrap();
+        if g.is_none() {
+            *g = Some(crate::client_digest::hold_client_files(&exe_dir()));
+        }
+    }
+
     fn eval(&self, js: String) {
         let _ = self.proxy.send_event(UserEvent::Eval(js));
     }
@@ -1086,6 +1152,7 @@ impl Host {
         if self.updating.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.release_client_hold();
         let dir = exe_dir();
         let last = Mutex::new(Instant::now());
         let result = update::update(
@@ -1110,6 +1177,7 @@ impl Host {
             Ok(_) => self.restart(),
             Err(e) => {
                 self.updating.store(false, Ordering::SeqCst);
+                self.acquire_client_hold();
                 self.set_update("available", &[("error", jstr(&e))]);
                 self.notice("bad", &format!("The update failed: {e}"));
             }
@@ -1524,6 +1592,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         public: Mutex::new(masterlist::Public::default()),
         public_busy: AtomicBool::new(false),
         public_open: AtomicBool::new(false),
+        client_hold: Mutex::new(Some(crate::client_digest::hold_client_files(&exe_dir()))),
     });
 
     // The server list, every few seconds or when something changed.

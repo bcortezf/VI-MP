@@ -172,6 +172,8 @@ struct Cam {
     Vector3 pos, rot;
     float fov = 50.f;
 };
+// More tags at places in the world (drops.h: weapons on the ground), drawn with this frame's camera.
+void (*g_extraTags)(Vector3 mePos, const Cam& cam, uint64_t now) = nullptr;
 Track g_camPos, g_camRot, g_camFov;
 std::map<uint16_t, Track> g_heads;
 double g_frameT = 0;
@@ -244,18 +246,74 @@ void tag(uint16_t id, const Remote& rm, Vector3 mePos, const Cam& cam, uint64_t 
     kit::tag(v);
 }
 
+// ---- versions ---------------------------------------------------------------------------------------------
+// The server's VI:MP version, from its info.json (TCP, the same port number) once we are in: asked once, off
+// the game's thread. "" until it answers, or when it does not say (an older server).
+#ifndef VIMP_VERSION_STR
+#define VIMP_VERSION_STR "?"
+#endif
+std::mutex g_serverVerMu;
+std::string g_serverVer;
+bool g_serverVerAsked = false;
+
+void askServerVersion() {
+    std::string host = g_cfg.server, port = "7788";
+    size_t colon = host.rfind(':');
+    if (colon != std::string::npos && host.find(':') == colon) { port = host.substr(colon + 1); host = host.substr(0, colon); }
+    std::thread([host, port] {
+        std::string ver;
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) == 0 && res) {
+            SOCKET sk = socket(res->ai_family, SOCK_STREAM, IPPROTO_TCP);
+            if (sk != INVALID_SOCKET) {
+                DWORD to = 1500;
+                setsockopt(sk, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof to);
+                setsockopt(sk, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof to);
+                if (connect(sk, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0) {
+                    const char req[] = "GET /info.json HTTP/1.0\r\nHost: vimp\r\nConnection: close\r\n\r\n";
+                    send(sk, req, sizeof req - 1, 0);
+                    std::string body;
+                    char buf[2048];
+                    int n;
+                    while (body.size() < 32768 && (n = recv(sk, buf, sizeof buf, 0)) > 0) body.append(buf, n);
+                    const std::string key = "\"server\":\"VI:MP ";
+                    size_t at = body.find(key);
+                    if (at != std::string::npos) {
+                        at += key.size();
+                        for (; at < body.size() && body[at] != '"' && ver.size() < 24; ++at)
+                            if (static_cast<unsigned char>(body[at]) >= 0x20) ver += body[at];
+                    }
+                }
+                closesocket(sk);
+            }
+            freeaddrinfo(res);
+        }
+        logf("versions: this client %s, server %s", VIMP_VERSION_STR, ver.empty() ? "(did not say)" : ver.c_str());
+        std::lock_guard<std::mutex> lk(g_serverVerMu);
+        g_serverVer = ver;
+    }).detach();
+}
+
 // ---- connection badge (bottom left) -------------------------------------------------------------------
 void badge(uint64_t now) {
-    int link = !g_refused.empty() ? 3 : (g_myId < 0 ? 0 : (g_lastPong && now - g_lastPong > 6000 ? 2 : 1));
+    int link = g_lost.dropped ? 4 : !g_refused.empty() ? 3 : (g_myId < 0 ? 0 : (g_lastPong && now - g_lastPong > 6000 ? 2 : 1));
     if (link != g_link) {
         if (link == 1 && g_link != 1) notice("", "Connected to " + g_cfg.server, kit::kOk);
         if (link == 2) notice("", "Lost the connection to the server", kit::kDanger);
         if (link == 3) notice("", "The server refused the connection", kit::kDanger);
+        if (link == 4) notice("", "Disconnected: the server stopped answering", kit::kDanger);
         g_link = link;
         g_linkSince = now;
     }
+    if (link == 1 && !g_serverVerAsked) { g_serverVerAsked = true; askServerVersion(); }
     kit::BadgeView v;
     v.link = link;
+    std::string sv;
+    { std::lock_guard<std::mutex> lk(g_serverVerMu); sv = g_serverVer; }
+    v.ver = std::string("v") + VIMP_VERSION_STR;
+    if (link == 1 && !sv.empty() && sv != VIMP_VERSION_STR) { v.ver += " · server v" + sv; v.verWarn = true; }
     v.server = g_cfg.server;
     v.name = g_cfg.name;
     v.reason = link == 3 ? g_refused : (link == 0 ? g_connecting : std::string());
@@ -538,9 +596,11 @@ int draw(Ped me, bool meValid, uint64_t now) {
         for (auto& o : order) still = still || o.second == it->first;
         it = still ? std::next(it) : g_heads.erase(it);
     }
-    if (g_cfg.tags && meValid) {
+    if ((g_cfg.tags || g_extraTags) && meValid) {
         Cam cam = frameCamera();
-        for (auto& [d2, id] : order) tag(id, g_remotes[id], mePos, cam, now);
+        if (g_extraTags) g_extraTags(mePos, cam, now);  // under the player tags
+        if (g_cfg.tags)
+            for (auto& [d2, id] : order) tag(id, g_remotes[id], mePos, cam, now);
     }
 
     playerList(rows, meValid);
@@ -561,6 +621,17 @@ int draw(Ped me, bool meValid, uint64_t now) {
         if (!g_chatClosingKey && g_chatHoldFrames > 0) --g_chatHoldFrames;
     }
     kit::chat(g_typing, g_entry);
+    // The server went quiet (netlost.h): the countdown, then "disconnected" for 10 s.
+    if (g_lost.lostSince || (g_lost.dropped && now - g_lostAt < 10000)) {
+        const uint64_t count = static_cast<uint64_t>(g_cfg.connLostSeconds) * 1000;
+        kit::LostView lv;
+        lv.server = g_cfg.server;
+        lv.dropped = g_lost.dropped;
+        lv.left = g_lost.left(now, count);
+        lv.frac = g_lost.frac(now, count);
+        lv.quitting = g_cfg.connLostQuit;
+        kit::lostBox(lv);
+    }
     badge(now);
     return shown;
 }

@@ -108,6 +108,40 @@ void reportedAndFollowed() {
     check(t.update(g, off, b, 160, false, 1100 + combat::kHitSumMs).damage == 0, "with damage_sync off nothing is sent");
 }
 
+// copy_health_floor: a copy whose player is nearly dead is not killed here by one blow of ours; its blow still counts.
+void floor() {
+    combat::Blame b;
+    b.ped = true;
+    combat::Config cfg;
+    cfg.death = true;
+    cfg.floor = 100;
+    Stub g;
+    combat::HealthTrack t;
+    t.update(g, cfg, b, 24, false, 0);
+    check(g.hp == 100, "its player has 24: the copy is kept at 100");
+    g.hurt(10, true);
+    t.update(g, cfg, b, 24, false, 100);
+    check(!g.dead() && g.hp == 100, "a blow of 10 does not kill it, and is put back");
+    combat::Outcome o = t.update(g, cfg, b, 24, false, 100 + combat::kHitSumMs);
+    check(o.damage == 10, "and is sent as ours");
+    t.update(g, cfg, b, 120, false, 2000);
+    check(g.hp == 120, "over the floor: its player's own");
+    check(t.update(g, cfg, b, 0, true, 3000).killed && g.hp <= 0, "its player dies: killed here");
+    // Off (0), or without death_sync: its player's health, as before.
+    Stub h;
+    combat::HealthTrack th;
+    combat::Config off = cfg;
+    off.floor = 0;
+    th.update(h, off, b, 24, false, 0);
+    check(h.hp == 24, "copy_health_floor=0: its player's 24");
+    Stub k;
+    combat::HealthTrack tk;
+    combat::Config noDeath = cfg;
+    noDeath.death = false;
+    tk.update(k, noDeath, b, 24, false, 0);
+    check(k.hp == 24, "death_sync=0: no floor (nothing would kill it)");
+}
+
 void deaths() {
     Stub g;
     combat::Blame b;
@@ -119,7 +153,9 @@ void deaths() {
     check(o.killed && g.hp <= 0, "its player dies: the copy is killed here");
     check(!t.update(g, cfg, b, 0, true, 5000).respawn && !t.update(g, cfg, b, 0, true, 5000).killed, "and stays down while its player is dead");
     check(!t.update(g, cfg, b, 200, false, 6000).respawn, "its player alive again: not at once");
-    check(t.update(g, cfg, b, 200, false, 6000 + cfg.respawnMs).respawn, "but after a while: made again");
+    check(!t.update(g, cfg, b, 200, false, 6000 + cfg.respawnAfterDeathMs - 1).respawn, "nor before respawn_ms");
+    check(t.update(g, cfg, b, 200, false, 6000 + cfg.respawnAfterDeathMs).respawn, "but respawn_ms after its respawn: made again");
+    check(cfg.respawnAfterDeathMs < cfg.respawnMs, "a respawn comes back sooner than a copy that died here alone");
     // Dead here from something else (a car, an explosion) while its player lives: made again too.
     Stub h;
     combat::HealthTrack th;
@@ -185,6 +221,7 @@ void unheldOnce() {
     combat::Blame b;
     b.note(0, me());
     combat::Config cfg;
+    cfg.byMe = 0;  // a ram the damage record does not name: the rule from before
     combat::HealthTrack t;
     t.update(g, cfg, b, 200, false, 0);
     g.refuseSet = true;
@@ -215,6 +252,7 @@ void ramsAndPunches() {
     g.at[0] = 20;
     combat::Blame b;
     combat::Config cfg;
+    cfg.byMe = 0;  // rams and punches the damage record does not name: the rule from before (byMeFilter has the rest)
     combat::HealthTrack t;
     t.update(g, cfg, b, 200, false, 0);
     struct At { uint64_t ms; float x; };
@@ -259,6 +297,160 @@ void ramsAndPunches() {
           "not with a gun in hand, from far, or with no ped");
 }
 
+// damage_by_me (elaaabozak's VI-MP): only drops the game's damage record puts on us (mode 1: or our shot's line), never
+// under kMinDrop.
+void byMeFilter() {
+    // A copy next to us, fists in hand, that loses health on its own (no record, no shot).
+    combat::Config one;  // the default, 1
+    check(one.byMe == 1, "damage_by_me is 1 by default");
+    {
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, me(0));
+        combat::HealthTrack t;
+        t.update(g, one, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, one, b, 200, false, 50);
+        o.damage += t.update(g, one, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0 && o.unconfirmed == 25, "a drop in reach the record does not name is not sent (and is counted as left out)");
+        check(g.hp == 200, "it is put back all the same");
+        g.hurt(25, true);
+        t.update(g, one, b, 200, false, 500);
+        check(t.update(g, one, b, 200, false, 500 + combat::kHitSumMs).damage == 25, "a punch the record names is ours");
+        g.hurt(1, true);
+        combat::Outcome s = t.update(g, one, b, 200, false, 1000);
+        s.damage += t.update(g, one, b, 200, false, 1000 + combat::kHitSumMs).damage;
+        check(s.damage == 0 && s.underMin == 1 && g.hp == 200, "a drop of 1 is never ours, even named; it is put back");
+        // A copy that chips 1 point many times: nothing adds up to a kill.
+        int sent = 0;
+        for (uint64_t ms = 2000; ms < 4000; ms += 100) {
+            g.hurt(1, true);
+            sent += t.update(g, one, b, 200, false, ms).damage;
+        }
+        check(sent == 0, "twenty drops of 1 send nothing");
+    }
+    {
+        // Our shot passed by it, the record says nothing: ours in mode 1, not in mode 2.
+        combat::Config two;
+        two.byMe = 2;
+        for (int mode : {1, 2}) {
+            combat::Config cfg = mode == 1 ? one : two;
+            Stub g;
+            combat::Blame b;
+            b.note(0, me());
+            combat::HealthTrack t;
+            t.update(g, cfg, b, 200, false, 0);
+            b.note(100, shotAt(5, 0, 0.5f));
+            g.hurt(30);
+            t.update(g, cfg, b, 200, false, 150);
+            int d = t.update(g, cfg, b, 200, false, 150 + combat::kHitSumMs).damage;
+            check(mode == 1 ? d == 30 : d == 0, mode == 1 ? "mode 1: a drop on our shot's line is ours without the record"
+                                                          : "mode 2: not without the record");
+        }
+        // A ram the record names (our car): ours, sent as a car's; one it does not name: not ours.
+        Stub g;
+        g.at[0] = 20;
+        combat::Blame b;
+        combat::Me m = me(kPistol, 18);
+        m.inVehicle = m.driving = true;
+        m.carPos[0] = 18;
+        m.carSpeed = 12;
+        b.note(0, m);
+        combat::HealthTrack t;
+        t.update(g, two, b, 200, false, 0);
+        g.hurt(60, false, true);
+        t.update(g, two, b, 200, false, 100);
+        combat::Outcome o = t.update(g, two, b, 200, false, 100 + combat::kHitSumMs);
+        check(o.damage == 60 && o.byCar && o.recorded, "a ram the record names is ours, by car");
+        g.hurt(60);
+        t.update(g, two, b, 200, false, 400);
+        check(t.update(g, two, b, 200, false, 400 + combat::kHitSumMs).damage == 0, "one it does not name is not");
+    }
+}
+
+// melee_blame: a punch the record misses is ours while we fight in melee, in reach, for kMeleeBlameMs.
+void meleeFights() {
+    auto fighting = [](uint32_t weapon, float x) {
+        combat::Me m = me(weapon, x);
+        m.melee = true;
+        return m;
+    };
+    combat::Config cfg;  // damage_by_me=1, melee_blame on
+    {
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, cfg, b, 200, false, 0);
+        g.hurt(25);
+        t.update(g, cfg, b, 200, false, 50);
+        combat::Outcome o = t.update(g, cfg, b, 200, false, 50 + combat::kHitSumMs);
+        check(o.damage == 25 && o.melee && !o.recorded, "a punch in a melee fight the record misses is ours, as a blow");
+        check(g.hp == 200, "and the copy is put back");
+        g.hurt(1);
+        combat::Outcome s = t.update(g, cfg, b, 200, false, 600);
+        s.damage += t.update(g, cfg, b, 200, false, 600 + combat::kHitSumMs).damage;
+        check(s.damage == 0 && s.underMin == 1, "a drop of 1 is still not ours");
+        g.hurt(25);
+        uint64_t late = combat::kMeleeBlameMs + 500;
+        combat::Outcome l = t.update(g, cfg, b, 200, false, late);
+        l.damage += t.update(g, cfg, b, 200, false, late + combat::kHitSumMs).damage;
+        check(l.damage == 0 && l.unconfirmed == 25, "a drop well after the fight is not ours");
+    }
+    {
+        combat::Config off = cfg;
+        off.meleeBlame = false;
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, off, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, off, b, 200, false, 50);
+        o.damage += t.update(g, off, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0 && o.unconfirmed == 25, "melee_blame=0: the record is needed, as before");
+    }
+    {
+        Stub g;
+        g.at[0] = 4.0f;  // out of reach
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, cfg, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, cfg, b, 200, false, 50);
+        o.damage += t.update(g, cfg, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0, "a copy out of reach is not our blow");
+        combat::Blame gun;
+        gun.note(0, fighting(kPistol, 0));
+        float near[3] = {1.5f, 0, 0};
+        check(!gun.meleeHit(near, 10), "nor with a gun in hand");
+        combat::Blame car;
+        combat::Me m = fighting(0, 0);
+        m.inVehicle = true;
+        car.note(0, m);
+        check(!car.meleeHit(near, 10), "nor from a car");
+    }
+    {
+        // Mode 2 (the record only) never takes the fight's word.
+        combat::Config two = cfg;
+        two.byMe = 2;
+        Stub g;
+        g.at[0] = 1.5f;
+        combat::Blame b;
+        b.note(0, fighting(0, 0));
+        combat::HealthTrack t;
+        t.update(g, two, b, 200, false, 0);
+        g.hurt(25);
+        combat::Outcome o = t.update(g, two, b, 200, false, 50);
+        o.damage += t.update(g, two, b, 200, false, 50 + combat::kHitSumMs).damage;
+        check(o.damage == 0, "damage_by_me=2: the record only");
+    }
+}
+
 void hurts() {
     combat::HurtCheck h;
     h.given(180, 40, 1000);
@@ -280,9 +472,12 @@ int main() {
     geometry();
     reportedAndFollowed();
     shotsBlame();
+    floor();
     deaths();
     unheldOnce();
     ramsAndPunches();
+    byMeFilter();
+    meleeFights();
     hurts();
     if (fails) {
         printf("%d FAILED\n", fails);

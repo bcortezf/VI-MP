@@ -705,6 +705,56 @@ fn is_old(name: &str) -> bool {
     n.ends_with(".old") || n.contains(".old-")
 }
 
+/// Windows ERROR_SHARING_VIOLATION (32): another process (or our own hold) has the file open.
+fn file_in_use(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(32)
+}
+
+const MOVE_ASIDE_TRIES: u32 = 25;
+const MOVE_ASIDE_WAIT: Duration = Duration::from_millis(100);
+
+fn move_aside_hint(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy();
+    let n = name.as_ref();
+    if n.eq_ignore_ascii_case("ViceHook.dll") || n.eq_ignore_ascii_case("vimp.asi") || n.eq_ignore_ascii_case("xinput1_4.dll") {
+        Some("Close GTA VI if it is open, then try the update again.")
+    } else if n.eq_ignore_ascii_case("vimp.exe") {
+        Some("Only one VI:MP window should run during an update.")
+    } else {
+        None
+    }
+}
+
+fn move_aside(dst: &Path) -> Result<Option<PathBuf>, String> {
+    if !dst.exists() {
+        return Ok(None);
+    }
+    let old = old_name(dst);
+    let mut last = None;
+    for attempt in 0..MOVE_ASIDE_TRIES {
+        match std::fs::rename(dst, &old) {
+            Ok(()) => return Ok(Some(old)),
+            Err(e) if file_in_use(&e) && attempt + 1 < MOVE_ASIDE_TRIES => {
+                last = Some(e);
+                std::thread::sleep(MOVE_ASIDE_WAIT);
+            }
+            Err(e) => return Err(move_aside_err(dst, &e)),
+        }
+    }
+    Err(move_aside_err(dst, last.as_ref().expect("last error after retries")))
+}
+
+fn move_aside_err(dst: &Path, err: &std::io::Error) -> String {
+    let mut msg = format!("cannot move {} aside: {err}", dst.display());
+    if file_in_use(err) {
+        if let Some(hint) = move_aside_hint(dst) {
+            msg.push_str(" ");
+            msg.push_str(hint);
+        }
+    }
+    msg
+}
+
 /// The name the file in use moves to: `<name>.old`, or `<name>.old-<n>` while an older one is still held.
 fn old_name(dst: &Path) -> PathBuf {
     let base = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -749,13 +799,7 @@ pub fn install(from: &Path, to: &Path) -> Result<Installed, String> {
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
             }
-            let old = if dst.exists() {
-                let old = old_name(&dst);
-                std::fs::rename(&dst, &old).map_err(|e| format!("cannot move {} aside: {e}", dst.display()))?;
-                Some(old)
-            } else {
-                None
-            };
+            let old = move_aside(&dst)?;
             if let Err(e) = std::fs::copy(&src, &dst) {
                 if let Some(o) = &old {
                     let _ = std::fs::rename(o, &dst);
@@ -780,6 +824,15 @@ pub fn install(from: &Path, to: &Path) -> Result<Installed, String> {
             let _ = std::fs::remove_file(&dst);
             if let Some(o) = old {
                 let _ = std::fs::rename(&o, &dst);
+            }
+        }
+        return Err(format!("{e}. Nothing was changed."));
+    }
+    if let Err(e) = crate::client_digest::write_digest(to) {
+        for (dst, old) in undo.into_iter().rev() {
+            let _ = std::fs::remove_file(&dst);
+            if let Some(o) = old {
+                let _ = std::fs::rename(o, &dst);
             }
         }
         return Err(format!("{e}. Nothing was changed."));

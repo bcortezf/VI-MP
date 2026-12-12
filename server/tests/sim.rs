@@ -23,6 +23,10 @@ struct World {
     /// A client that has quit: it neither sends nor hears.
     dead: Vec<bool>,
     now: u64,
+    /// Datagrams the server sent to the clients.
+    to_clients: u64,
+    /// How far one frame goes (10 ms; 1 to see waits under 10 ms).
+    step_ms: u64,
 }
 
 impl World {
@@ -31,7 +35,7 @@ impl World {
     }
 
     fn with(cfg: Config, cond: Conditions, seed: u64) -> World {
-        World { core: Core::new(cfg), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
+        World { core: Core::new(cfg), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0, to_clients: 0, step_ms: 10 }
     }
 
     fn add(&mut self, name: &str) -> usize {
@@ -87,10 +91,12 @@ impl World {
                 self.cl[to - 1].on_datagram(&b, l);
             }
         }
+        self.core.poll(now);
         if now % 50 == 0 {
             self.core.step(now);
         }
         for (a, b) in self.core.take_out() {
+            self.to_clients += 1;
             self.net.send(now, SERVER, (a.port() - 10_000) as usize, b);
         }
         for i in 0..self.cl.len() {
@@ -102,7 +108,7 @@ impl World {
                 self.net.send(now, i + 1, SERVER, b);
             }
         }
-        self.now += 10;
+        self.now += self.step_ms;
     }
 
     /// `ms` of frames; `f` runs before each one.
@@ -363,14 +369,114 @@ fn a_claimed_vehicle_is_shared_and_goes_with_its_owner() {
     let ida = w.id(a);
     let r = &w.cl[b].remotes[&car];
     assert_eq!((r.owner, r.kind), (ida, ENTITY_VEHICLE));
-    // A leaves: both A and the car go.
-    for _ in 0..3 {
+    // A leaves: both A and the car go. (BYE is not resent: with 30 % loss, 3 of them all went missing 1 time in 37,
+    // and which ones depends on every datagram before; 8 make that about 1 in 15,000.)
+    for _ in 0..8 {
         let bye = w.cl[a].bye();
         w.net.send(w.now, a + 1, SERVER, bye);
     }
     w.dead[a] = true;
     w.run(5000, |_| {});
     assert!(w.cl[b].remotes.is_empty(), "{:?}", w.cl[b].remotes.keys().collect::<Vec<_>>());
+}
+
+/// How old, on average, the newest pose of A that B holds is, and how long A's events take to reach B (sender's
+/// clock to B's), over an internet-like network (25 ms each way, up to 20 ms of jitter, `loss`).
+fn freshness(instant: bool, loss: f64, seed: u64) -> (f64, f64) {
+    let cond = Conditions { loss, duplicate: 0.0, delay_ms: 25, jitter_ms: 20 };
+    let mut w = World::new(cond, seed);
+    w.core.cfg.relay_instant = instant;
+    let (a, b) = (w.add("Ana"), w.add("Beto"));
+    w.run(3000, |w| w.walk(a, at(0.0)));
+    let ida = w.id(a);
+    let (mut age, mut n, mut ev, mut m, mut seen) = (0u64, 0u64, 0u64, 0u64, w.cl[b].events.len());
+    w.run(20_000, |w| {
+        w.walk(a, at(0.0));
+        if w.now % 170 == 0 {
+            let l = w.local(a);
+            w.cl[a].event(ida, EVENT_SHOOT, vec![0; 12], l);
+        }
+        let Some(st) = w.cl[b].server_now(w.local(b)) else { return };
+        if let Some(last) = w.cl[b].remotes.get(&ida).and_then(|r| r.timeline.last_t()) {
+            age += st.wrapping_sub(last) as u64;
+            n += 1;
+        }
+        for e in &w.cl[b].events[seen..] {
+            ev += st.wrapping_sub(e.1) as u64;
+            m += 1;
+        }
+        seen = w.cl[b].events.len();
+    });
+    (age as f64 / n.max(1) as f64, ev as f64 / m.max(1) as f64)
+}
+
+#[test]
+fn instant_relay_gets_poses_and_events_there_sooner() {
+    let (tick_pose, tick_ev) = freshness(false, 0.0, 11);
+    let (inst_pose, inst_ev) = freshness(true, 0.0, 11);
+    let (tick_pose_l, tick_ev_l) = freshness(false, 0.05, 12);
+    let (inst_pose_l, inst_ev_l) = freshness(true, 0.05, 12);
+    eprintln!(
+        "newest pose age / event delay, ms: tick {tick_pose:.0} / {tick_ev:.0}, instant {inst_pose:.0} / {inst_ev:.0}; \
+         with 5 % loss: tick {tick_pose_l:.0} / {tick_ev_l:.0}, instant {inst_pose_l:.0} / {inst_ev_l:.0}"
+    );
+    // The sim sends its poses on the tick's own 50 ms grid, so a pose waits less for the tick here than in a game.
+    assert!(inst_pose + 8.0 < tick_pose, "poses: instant {inst_pose:.0} ms, tick {tick_pose:.0} ms");
+    assert!(inst_ev + 15.0 < tick_ev, "events: instant {inst_ev:.0} ms, tick {tick_ev:.0} ms");
+    assert!(inst_ev_l + 30.0 < tick_ev_l, "events with loss: instant {inst_ev_l:.0} ms, tick {tick_ev_l:.0} ms");
+}
+
+/// `n` players walking near each other, each sending at 20 Hz on its own 10 ms slot: datagrams a second each client
+/// gets from the server, and how old the newest pose of player 0 is at player 1.
+fn crowd(n: usize, instant: bool, batch_ms: u64) -> (f64, f64) {
+    let cond = Conditions { loss: 0.0, duplicate: 0.0, delay_ms: 25, jitter_ms: 20 };
+    let mut w = World::new(cond, 21);
+    w.step_ms = 1;
+    w.core.cfg.relay_instant = instant;
+    w.core.cfg.relay_batch_ms = batch_ms;
+    let ids: Vec<usize> = (0..n).map(|i| w.add(&format!("P{i}"))).collect();
+    let send = |w: &mut World| {
+        for &i in &ids {
+            if w.now % 50 == (i as u64 * 7) % 50 && w.cl[i].id.is_some() {
+                let (id, l) = (w.id(i), w.local(i));
+                w.cl[i].send_move(id, at(i as f32 * 2.0), l);
+            }
+        }
+    };
+    w.run(3000, send);
+    let id0 = w.id(ids[0]);
+    let start = w.to_clients;
+    let (mut age, mut k) = (0u64, 0u64);
+    w.run(10_000, |w| {
+        send(w);
+        let Some(st) = w.cl[ids[1]].server_now(w.local(ids[1])) else { return };
+        if let Some(last) = w.cl[ids[1]].remotes.get(&id0).and_then(|r| r.timeline.last_t()) {
+            age += st.wrapping_sub(last) as u64;
+            k += 1;
+        }
+    });
+    ((w.to_clients - start) as f64 / 10.0 / n as f64, age as f64 / k.max(1) as f64)
+}
+
+#[test]
+fn a_crowd_gets_its_poses_soon_in_few_datagrams() {
+    let n = 32;
+    let (tick_pkts, tick_age) = crowd(n, false, 10);
+    let (each_pkts, each_age) = crowd(n, true, 0);
+    let (batch_pkts, batch_age) = crowd(n, true, 10);
+    eprintln!(
+        "{n} players, datagrams a second per client / newest pose age: tick {tick_pkts:.0} / {tick_age:.0} ms, \
+         instant each {each_pkts:.0} / {each_age:.0} ms, instant batched 10 ms {batch_pkts:.0} / {batch_age:.0} ms"
+    );
+    assert!(each_pkts > 400.0, "instant, one per pose: {each_pkts:.0} a second");
+    // ~100 batches and the tick's 20 snapshots (empty when every pose already went: they keep the line alive).
+    assert!(batch_pkts <= 125.0, "batched: {batch_pkts:.0} a second");
+    assert!(batch_age + 5.0 < tick_age, "batched {batch_age:.0} ms vs tick {tick_age:.0} ms");
+    // A few players: poses seldom come within 10 ms of each other for one client, so they hardly wait (~1 ms).
+    let (few_each_pkts, few_each) = crowd(3, true, 0);
+    let (few_batch_pkts, few_batch) = crowd(3, true, 10);
+    eprintln!("3 players: each {few_each_pkts:.0}/s {few_each:.1} ms, batched {few_batch_pkts:.0}/s {few_batch:.1} ms");
+    assert!(few_batch <= few_each + 3.0, "3 players: batched {few_batch:.1} ms vs each {few_each:.1} ms");
 }
 
 /// A real recording (Larp 1, walking, running, a car) through the server, as B would draw it
@@ -1150,6 +1256,49 @@ mod handover {
     }
 
     #[test]
+    fn a_jack_takes_the_seat_and_tells_the_one_pulled_out() {
+        let xs = [0.0, 4.0, 100.0];
+        let (mut w, ids, car) = setup(Conditions::bad(0.10), 8, &xs);
+        let (a, b, d) = (ids[0], ids[1], ids[2]);
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.core.seat_holder(car, -1), Some(ida), "A sits at the wheel");
+        w.cl[d].request_seat_jack(car, -1); // 100 m away: too far
+        w.cl[b].request_seat_jack(car, -1); // B pulls A out
+        // A's game names the wheel a while longer (its ped is still getting out): it does not take it back.
+        w.run(2000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.cl[d].refused_seats, vec![(car, -1, 0, blob::SEAT_TOO_FAR)]);
+        assert_eq!(w.cl[a].jacked, vec![(car, -1, idb)], "A is told who took its seat");
+        assert!(w.cl[b].refused_seats.is_empty());
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb));
+        assert_eq!(w.core.vehicle_owner(car).map(|o| o.0), Some(idb), "the new driver drives it");
+        assert!(w.cl[b].driving.contains_key(&car));
+        // A is out (no vehicle) and B sits there: B keeps it.
+        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
+        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(car, -1));
+        w.run(8000, |w| tick(w, &ids, &xs, car, 4.0, &[]));
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb));
+        assert_eq!(w.cl[a].seats.get(&(car, -1)), Some(&idb), "A sees B at the wheel");
+    }
+
+    #[test]
+    fn with_jacking_off_a_jack_is_refused_as_taken() {
+        let xs = [0.0, 4.0];
+        let (mut w, ids, car) = setup(Conditions::PERFECT, 9, &xs);
+        w.core.cfg.jacking = false;
+        let (a, b) = (ids[0], ids[1]);
+        let ida = w.id(a);
+        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        w.cl[b].request_seat_jack(car, -1);
+        w.cl[b].request_seat_jack(car, 0); // a free seat is simply given
+        w.run(1500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.cl[b].refused_seats, vec![(car, -1, ida, blob::SEAT_TAKEN)]);
+        assert!(w.cl[a].jacked.is_empty());
+        assert_eq!(w.core.seat_holder(car, -1), Some(ida));
+        assert_eq!(w.core.seat_holder(car, 0), Some(w.id(b)));
+    }
+
+    #[test]
     fn an_older_client_keeps_its_car_and_is_sent_none_of_this() {
         let mut w = World::new(Conditions::PERFECT, 7);
         let (a, b) = (w.add("Old"), w.add("New"));
@@ -1774,6 +1923,55 @@ mod pvp {
         }
     }
 
+    /// A death is told to everyone in the chat: by whoever hurt the victim last (within 10 s), with a car when the
+    /// hit came with none, or by nothing; once per death; not at all with vimp_death_messages off.
+    #[test]
+    fn a_death_is_told_with_its_killer() {
+        let deaths = |c: &Client| -> Vec<String> {
+            chat(c).into_iter().filter(|l| l.contains("killed") || l.contains("ran over") || l.contains("died")).collect()
+        };
+        for seed in 1..=2 {
+            let (mut w, a, b) = two(Config::default(), 0.20, seed);
+            let (ida, idb) = (w.id(a), w.id(b));
+            // Ana shoots Beto, then Beto dies (his HEALTH node says so twice: one line).
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 120, PISTOL));
+            near(&mut w, a, b, 2_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 1_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 2_000);
+            // He comes back; then dies with no one's hit (a fall).
+            w.cl[b].set_node(idb, NODE_HEALTH, health(200, false));
+            near(&mut w, a, b, 1_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 2_000);
+            // Beto runs Ana over.
+            w.cl[b].set_node(idb, NODE_HEALTH, health(200, false));
+            w.cl[b].send_blob(blob::KIND_HIT, &blob::hit(ida, 200, 0));
+            near(&mut w, a, b, 2_000);
+            w.cl[a].set_node(ida, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 3_000);
+            let want = vec!["Ana killed Beto".to_string(), "Beto died".into(), "Beto ran over Ana".into()];
+            assert_eq!(deaths(&w.cl[a]), want, "seed {seed}: Ana's chat");
+            assert_eq!(deaths(&w.cl[b]), want, "seed {seed}: Beto's chat");
+        }
+        // A hit too long before the death is no kill; with vimp_death_messages off, no line at all.
+        let (mut w, a, b) = two(Config::default(), 0.0, 3);
+        let idb = w.id(b);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 50, PISTOL));
+        near(&mut w, a, b, 11_000);
+        w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+        near(&mut w, a, b, 1_000);
+        assert_eq!(deaths(&w.cl[a]), vec!["Beto died".to_string()]);
+        let (mut w, a, b) = two(Config { death_messages: false, ..Config::default() }, 0.0, 4);
+        let idb = w.id(b);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 50, PISTOL));
+        near(&mut w, a, b, 1_000);
+        w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+        near(&mut w, a, b, 1_000);
+        assert!(deaths(&w.cl[a]).is_empty());
+    }
+
     #[test]
     fn with_vimp_pvp_off_no_hit_arrives() {
         let cfg = Config { pvp: vimp_server::pvp::Rule::Off, ..Config::default() };
@@ -2037,4 +2235,208 @@ fn a_resource_command_typed_in_the_chat_is_not_shown_to_the_others() {
     w.run(2_000, |_| {});
     assert!(w.core.take_script_in().is_empty());
     assert!(w.cl[b].blobs.iter().any(|(kind, _)| *kind == blob::KIND_CHAT), "an unknown word is a chat line, as before");
+}
+
+/// Weapons on the ground: one player drops, everyone who takes part sees it, the first near enough to ask gets it and
+/// everyone sees it go; a player who joins late is sent what lies there; an older client is sent none of it.
+#[test]
+fn a_dropped_weapon_is_seen_by_all_and_taken_once_with_20_percent_loss() {
+    use vimp_proto::blob;
+    const PISTOL: u64 = 0x1B06_D571;
+    let mut w = World::new(Conditions::bad(0.20), 31);
+    let a = w.add("Ana");
+    let b = w.add("Bruno");
+    let c = w.add("Carla");
+    let old = w.add("Viejo");
+    for i in [a, b, c] {
+        w.cl[i].send_blob(blob::KIND_HELLO_DROPS, &[]);
+    }
+    let pos = |x: f32| Pose { pos: [x, 0.0, 0.0], ..Pose::default() };
+    w.run(2_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let dropped = |cl: &Client| -> Vec<blob::Dropped> {
+        cl.blobs.iter().filter(|(k, _)| *k == blob::KIND_DROPPED).filter_map(|(_, b)| blob::read_dropped(b)).collect()
+    };
+    let picked = |cl: &Client| -> Vec<(u32, u16)> {
+        cl.blobs.iter().filter(|(k, _)| *k == blob::KIND_PICKED).filter_map(|(_, b)| blob::read_picked(b)).collect()
+    };
+    for i in [a, b, c] {
+        assert!(w.cl[i].blobs.iter().any(|(k, _)| *k == blob::KIND_HELLO_DROPS), "the server says it takes drops");
+    }
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 60, [1.0, 0.0, 0.0]));
+    // A drop far from its player is refused.
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 60, [500.0, 0.0, 0.0]));
+    w.run(2_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let seen = dropped(&w.cl[b]);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let d = seen[0];
+    assert_eq!((d.by, d.weapon, d.ammo, d.pos), (w.id(a), PISTOL, 60, [1.0, 0.0, 0.0]));
+    assert_eq!(dropped(&w.cl[a]), vec![d], "the dropper sees it too");
+    assert_eq!(dropped(&w.cl[c]), vec![d]);
+    // Both ask; whoever's PICKUP comes first gets it, and everyone is told the same taker.
+    w.cl[b].send_blob(blob::KIND_PICKUP, &blob::pickup(d.id));
+    w.cl[c].send_blob(blob::KIND_PICKUP, &blob::pickup(d.id));
+    w.run(3_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let taker = picked(&w.cl[a]);
+    assert_eq!(taker.len(), 1, "{taker:?}");
+    assert_eq!(taker[0].0, d.id);
+    assert!(taker[0].1 == w.id(b) || taker[0].1 == w.id(c));
+    for i in [b, c] {
+        assert!(picked(&w.cl[i]).contains(&taker[0]), "everyone hears who took it");
+    }
+    assert!(w.core.drops.is_empty());
+    // A second drop lies there when someone joins late: they are sent it.
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 0, [0.5, 0.0, 0.0]));
+    w.run(1_500, |w| w.walk(a, pos(0.0)));
+    let late = w.add("Tarde");
+    w.cl[late].send_blob(blob::KIND_HELLO_DROPS, &[]);
+    w.run(2_000, |_| {});
+    let got = dropped(&w.cl[late]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].pos, [0.5, 0.0, 0.0]);
+    // It lies 5 minutes, then everyone is told it is gone (taken by no one).
+    w.run(vimp_server::drops::TTL_MS + 1_000, |_| {});
+    assert!(picked(&w.cl[late]).contains(&(got[0].id, 0)));
+    assert!(w.core.drops.is_empty());
+    // A client that never said HELLO_DROPS gets none of these blobs.
+    assert!(w.cl[old].blobs.iter().all(|(k, _)| ![blob::KIND_DROPPED, blob::KIND_PICKED, blob::KIND_HELLO_DROPS].contains(k)));
+}
+
+#[test]
+fn player_scope_events_fire_when_players_enter_and_leave_range() {
+    use vimp_server::ScriptIn;
+    let mut core = Core::new(Config::default());
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    core.on_datagram(addr(2), &Msg::Hello { version: vimp_proto::VERSION, name: "Bob".into() }.encode(), 0);
+    let ids = core.player_ids();
+    let ida = ids[0];
+    let idb = ids[1];
+    core.take_script_in();
+    let here = Pose { pos: [0.0, 0.0, 0.0], ..Default::default() };
+    let far = Pose { pos: [500.0, 0.0, 0.0], ..Default::default() };
+    let near = Pose { pos: [5.0, 0.0, 0.0], ..Default::default() };
+    core.on_datagram(addr(1), &Msg::Move { net: ida, seq: 1, t: 100, pose: here }.encode(), 100);
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 1, t: 100, pose: far }.encode(), 100);
+    for t in (0..10).map(|i| 200 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 2, t: 500, pose: far }.encode(), 500);
+    for t in (0..10).map(|i| 600 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 3, t: 900, pose: near }.encode(), 900);
+    for t in (0..10).map(|i| 1000 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 4, t: 1200, pose: far }.encode(), 1200);
+    for t in (0..15).map(|i| 1300 + i * 50) {
+        core.step(t);
+    }
+    let ins = core.take_script_in();
+    let entered = ins
+        .iter()
+        .filter(|i| matches!(i, ScriptIn::PlayerScope { for_player, other, entered: true } if *for_player == ida && *other == idb))
+        .count();
+    let left = ins
+        .iter()
+        .filter(|i| matches!(i, ScriptIn::PlayerScope { for_player, other, entered: false } if *for_player == ida && *other == idb))
+        .count();
+    assert!(entered >= 1, "scope in: {ins:?}");
+    assert!(left >= 1, "scope out: {ins:?}");
+}
+
+#[test]
+fn routing_buckets_hide_players_in_other_worlds() {
+    let mut core = Core::new(Config::default());
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    core.on_datagram(addr(2), &Msg::Hello { version: vimp_proto::VERSION, name: "Bob".into() }.encode(), 0);
+    let ids = core.player_ids();
+    let (ida, idb) = (ids[0], ids[1]);
+    assert!(core.set_player_routing_bucket(idb, 3));
+    let pose = Pose { pos: [0.0, 0.0, 0.0], ..Default::default() };
+    core.on_datagram(addr(1), &Msg::Move { net: ida, seq: 1, t: 1, pose }.encode(), 1);
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 1, t: 1, pose }.encode(), 1);
+    core.step(50);
+    let mut sees = |id: u16| {
+        core.take_out()
+            .into_iter()
+            .filter(|(a, _)| *a == if id == ida { addr(1) } else { addr(2) })
+            .flat_map(|(_, m)| match Msg::decode(&m) {
+                Some(Msg::Snapshot { moved, .. }) => moved.into_iter().map(|x| x.net).collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(sees(ida).is_empty(), "Ana must not see Bob in bucket 3");
+}
+
+/// vimp_client_logs: a game that offers its log is asked for it, and what it sends comes out for its file in order,
+/// with 20 % loss; a game that does not offer it, or a server with it off, gets no ask; over the rate is cut and said.
+#[test]
+fn client_logs_reach_their_file_in_order_with_20_percent_loss() {
+    use vimp_proto::blob;
+    let mut cfg = Config::default();
+    cfg.client_logs = true;
+    let mut w = World::with(cfg, Conditions::bad(0.20), 41);
+    let a = w.add("Ana Ñ/..");
+    let quiet = w.add("Callado");
+    w.cl[a].send_blob(blob::KIND_HELLO_LOGS, &[]);
+    w.run(2_000, |_| {});
+    assert!(w.cl[a].blobs.iter().any(|(k, _)| *k == blob::KIND_HELLO_LOGS), "the server asks for the log");
+    assert!(w.cl[quiet].blobs.iter().all(|(k, _)| *k != blob::KIND_HELLO_LOGS), "nor asks a game that did not offer it");
+    let mut sent = String::new();
+    for i in 0..200 {
+        let chunk = format!("[12:00:{:02}.000] line {i}\x01\n", i % 60);
+        sent.push_str(&chunk.replace('\x01', "?"));
+        w.cl[a].send_blob(blob::KIND_LOG, chunk.as_bytes());
+        w.run(20, |_| {});
+    }
+    w.run(3_000, |_| {});
+    let out = w.core.take_client_logs();
+    let file = &out[0].0;
+    assert!(out.iter().all(|(f, _)| f == file), "one file for the visit");
+    assert!(file.ends_with(&format!("-Ana_____-id{}.log", w.id(a))) && file.matches('/').count() == 1, "{file}");
+    let head = String::from_utf8(out[0].1.clone()).unwrap();
+    assert!(head.starts_with("# VI:MP client log of Ana Ñ/.."), "{head}");
+    let body: String = out[1..].iter().map(|(_, t)| String::from_utf8(t.clone()).unwrap()).collect();
+    assert_eq!(body, sent, "every line, in order, control characters made '?'");
+    // More than CLIENT_LOG_RATE in one second: the rest is dropped, and the next piece says how much.
+    let big = vec![b'x'; blob::LOG_CHUNK];
+    for _ in 0..(vimp_server::CLIENT_LOG_RATE / blob::LOG_CHUNK * 4) {
+        w.cl[a].send_blob(blob::KIND_LOG, &big);
+    }
+    w.run(1_500, |_| {});
+    w.cl[a].send_blob(blob::KIND_LOG, b"after\n");
+    w.run(1_500, |_| {});
+    let text: String = w.core.take_client_logs().iter().map(|(_, t)| String::from_utf8_lossy(t).into_owned()).collect();
+    assert!(text.contains("bytes of this log dropped") && text.ends_with("after\n"), "{}", &text[text.len().saturating_sub(200)..]);
+    // Off (the default): no ask, nothing kept.
+    let mut w = World::new(Conditions::bad(0.0), 42);
+    let b = w.add("Bruno");
+    w.cl[b].send_blob(blob::KIND_HELLO_LOGS, &[]);
+    w.run(1_000, |_| {});
+    w.cl[b].send_blob(blob::KIND_LOG, b"nothing\n");
+    w.run(1_000, |_| {});
+    assert!(w.cl[b].blobs.iter().all(|(k, _)| *k != blob::KIND_HELLO_LOGS));
+    assert!(w.core.take_client_logs().is_empty());
+}
+
+#[test]
+fn utc_dates_and_file_safe_names() {
+    assert_eq!(vimp_server::utc(0), (1970, 1, 1, 0, 0, 0));
+    assert_eq!(vimp_server::utc(1_798_000_000), (2026, 12, 23, 4, 26, 40));
+    assert_eq!(vimp_server::utc(951_782_400), (2000, 2, 29, 0, 0, 0));
+    assert_eq!(vimp_server::file_safe("a b/c\\d..e"), "a_b_c_d__e");
+    assert_eq!(vimp_server::file_safe(""), "player");
 }

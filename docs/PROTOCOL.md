@@ -25,7 +25,8 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
   bits: 2 jumping, 3 falling or ragdoll, 4 ducking, 5 in a vehicle, 6 swimming, 7 climbing.
 - **Reliable lane**: REL carries one *item* with a sequence number (from 1, one counter per direction
   and per client). The receiver hands items over once each and in order, and answers ACK. The sender
-  sends again every 200 ms until an ACK covers the item.
+  sends again until an ACK covers the item: after twice the round trip the ACKs measure plus 30 ms, 60 to 200 ms (200
+  before the first measure; it was always 200 ms before 0.2.7-beta.5).
 
 ## Messages
 
@@ -39,7 +40,7 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 | 5 | PONG | u64 the PING's time, u64 server ms | server, answer to PING |
 | 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms; u64 session number, when the HELLO had one | server, answer to HELLO (again if HELLO repeats) |
 | 11 | REFUSE | string reason; then, optionally, u16 + the whole reason (UTF-8, at most 512 bytes) | server: wrong version, server full, banned, kicked |
-| 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram. An entity may come more than once: the poses that arrived since the last tick (at most 3), oldest first, then its newest |
+| 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram. An entity may come more than once: the poses that arrived since the last tick (at most 3), oldest first, then its newest. With `vimp_relay instant` (default) each MOVE also goes on at once to the players who see it, and the tick leaves out a pose that already went: a player is sent such a SNAPSHOT at most once in `vimp_relay_batch_ms` (10), the poses that came meanwhile together; reliable items go as soon as they are queued |
 | 6 | INFO | u64 asker's time | anyone, no HELLO needed: the server list (`vimp servers`) and freeroam |
 | 13 | INFO_REPLY | u64 the INFO's time, u16 version, string server name, u8 players, u8 max, u8 has spawn, then if 1: f32 x, y, z, heading | server, answer to INFO |
 | 7 | VOICE | u16 seq, u8 flags (1: proximity), f32 range m, u8 n + n i32 channels, u8 m + m u16 players, data (one 20 ms Opus frame) | client, unreliable: see [VOICE.md](VOICE.md) |
@@ -68,14 +69,14 @@ Nodes:
 | 2 | APPEARANCE | u64 model key, u64 outfit (0: unknown) | the owner, when it changes |
 | 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming); while aiming also f32 x, y, z (where it aims) | the owner, when it changes; the weapon is the game's item hash (low 32 bits; `weapon_give` maps an info hash back to its item and sends empty hands as 0) |
 | 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
-| 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
+| 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second; a death or a respawn at once) |
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
 | 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second) and once a second besides; versioned per vehicle (`car_controls_send`; what a receiver does with them: `car_controls`) |
 | 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (see below), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
-| 9, 10, 11 | OUTFIT | u8 format (1), u8 parts (1 to 3), u8 items in all (at most 64), u8 0, u32 fold of the whole list; then up to 24 items of u32 hash, u32 variant: node 9 has items 0-23, 10 items 24-47, 11 items 48-63 | a player, about itself, when what it wears changes (`outfit_sync`); see below |
+| 9, 10, 11 | OUTFIT | u8 format (1 or 2), u8 parts (1 to 3), u8 items in all (at most 64), u8 0 or item byte size (12 for format 2), u32 fold; then items: format 1 — up to 24× (u32 hash, u32 variant); format 2 — up to 15× (hash, variant, u32 MetaPed category) per part | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
-SHOOT f32 x, y, z (where the shot went: the copy fires a bullet of 0 damage there, `shot_sync`; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
+SHOOT f32 x, y, z (where the shot went: the copy fires a bullet of 0 damage there, `shot_sync`, and keeps its weapon up at it for a moment, `aim_sync`; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
 target, 0 stops), u16 the target's net id (0: no one), u64 weapon, f32 x, y, z (where the fighter is).
 
 MOTION (animation sync, client/anim.h) is one state, beside the pose flags (which stay as they were): 0 idle,
@@ -97,7 +98,8 @@ alone while someone gets in or out and for 3 s after.
 
 A copy is given the weapon in WEAPON (`weapon_give`, client/weaponsync.h): into its inventory with 120 rounds, drawn once it is
 there (or given up after 5 s), and put away for 0 or WEAPON_UNARMED; a weapon the receiver's game does not define is
-logged and left alone. Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
+logged and left alone. When the inventory refuses it or it does not show up, `weapon_give_internal` gives it once more
+with the inner steps of the game's give-weapon function (the same item hash: joaat of its `WEAPONSPEC_*` name). Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
 
 OUTFIT (client/outfit.h, client/outfitsync.h) is what a player wears: the item and variant pairs of the game's outfit
 capture of its ped, read once a second and sent when they change. A node holds 200 bytes, so the list goes in up to
@@ -113,9 +115,9 @@ applied once
 loaded (given up after 10 s, 3 attempts 2 s apart), kept 8 s and released; 1.5 s after the apply what the copy wears
 is read back and the copy is dressed again while items are missing and each pass helps (at most 4 passes).
 
-VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (reserved), bits 4 and 5 left and
-right indicators (reserved), bit 6 the sender could read the lights (without it bits 1 and 2 say nothing and a copy's
-lights are left alone). A copy compares them with its own reading and sets what differs (`veh_lights`).
+VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (`veh_siren`), bits 4 and 5 left and
+right indicators (reserved), bit 6 the sender could read the lights, bit 7 paint items follow (u32 PAINT1 item, u32 PAINT2 item).
+Without bit 6 bits 1 and 2 say nothing and a copy's lights are left alone. A copy compares them with its own reading and sets what differs (`veh_lights`).
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone
@@ -134,9 +136,14 @@ blob, takes part; an older client or server ignores the blob and everything stay
   takes part puts the epoch after the pose of its vehicle MOVEs (u16; an older server does not read it),
   and the server drops a MOVE with another epoch. A new owner that sends no pose of it within 2 s loses
   it to the next nearest, or to the server.
-- Seats: SEAT_REQUEST (12, client): u16 vehicle, i8 seat, u8 1 take / 0 leave. SEAT (13, server): u16
+- Seats: SEAT_REQUEST (12, client): u16 vehicle, i8 seat, u8 1 take / 0 leave / 2 jack (take it from the
+  player in it). SEAT (13, server): u16
   vehicle, i8 seat, u16 player (0: free), u8 result: 0 the seat's state (to everyone who takes part and
-  sees the vehicle), or to the asker alone 1 taken (by player), 2 too far (over 12 m), 3 no such vehicle.
+  sees the vehicle), or to the asker alone 1 taken (by player), 2 too far (over 12 m), 3 no such vehicle;
+  4 jacked, to the player pulled out alone (player: who took it; their game gets them out).
+  A jack is given when the server's `vimp_jacking` is on (default) and the asker is within 12 m; else it is
+  refused as a take would be (an older server reads 2 as a take). For 6 s after, the VEHICLE node of the
+  player pulled out naming that seat does not take it back.
   A seat asked for is held 10 s for the player's VEHICLE node to say they sit there; the VEHICLE node
   also fills and frees seats. Asking for the wheel of a vehicle with no driver hands it over.
 - Joining again (a new session, a new id): the game's client asks for each of its vehicles back under its
@@ -159,13 +166,21 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 9 | HELLO_CHAT | (none) | client: I show chat. Until then the server sends this client no CHAT |
 | 10 | HELLO_VEHICLES | (none) | both ways: I take part in vehicles handed over (below) |
 | 11 | OWNER | u16 vehicle, u16 owner, u16 epoch, u8 reason | server |
-| 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take | client |
+| 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take (0 leave, 1 take, 2 jack) | client |
 | 13 | SEAT | u16 vehicle, i8 seat, u16 player, u8 result | server |
 | 14 | HELLO_LATENT | (none) | both ways: I put latent events back together (below) |
 | 15 | LATENT | u32 transfer number, u32 total, u32 offset, bytes | both ways: a piece of a latent event |
 | 16 | HELLO_COMBAT | client: (none). Server: u8 PvP rule (0 off, 1 opt-in, 2 on, 3 teams) | both ways: I report hits and take hurts (PvP, below) |
 | 17 | HIT | u16 player hit, u16 damage, u64 weapon | client: our shot or blow took that much health from their copy here |
 | 18 | HURT | u16 player who did it, u16 damage, u64 weapon | server: take that much health off your own player |
+| 19 | SYNC_REPORT | u8 version (1), u32 own SHOOT events sent, u16 count, then per other player: u16 id, u16 its shots arrived, u16 shown, u16 not shown, u32 the weapon its copy holds, u8 flags (1 copy exists, 2 hand compared, 4 weapon could not be given, 8 its player aims, 16 copy has an aim order, 32 copy was not aiming with an order), u8 aim orders refused | client, every 5 s: counts since its last report. The server compares them with what it relayed and with each player's WEAPON node and writes what does not match to its console as `sync:` lines (a shot lost on the way, a shot that arrived and was not shown, a copy holding another weapon than its player, a copy not aiming while its player does), and a count per shooter once a minute. An older server ignores it; a client that sends none is listed as such |
+| 20 | HELLO_DROPS | (none) | both ways: I take part in weapons on the ground (below); the server then sends a DROPPED for each |
+| 21 | DROP | u64 weapon, u16 ammo (0: the game's default), f32 x, y, z | client: we dropped this weapon here |
+| 22 | DROPPED | u32 drop id, u16 player who dropped it, then a DROP's body | server: a weapon lies here |
+| 23 | PICKUP | u32 drop id | client: give us this one |
+| 24 | PICKED | u32 drop id, u16 player who got it (0: gone, nobody) | server: it is no longer on the ground |
+| 25 | HELLO_LOGS | (none) | both ways: client, I can send my log (`log_upload=1`); server, keep sending it (`vimp_client_logs on`) |
+| 26 | LOG | the next whole lines of the client's log, UTF-8, at most 1024 bytes | client: appended to its file on the server (below) |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
@@ -190,13 +205,18 @@ rule, and from then on takes this client's HITs and sends it HURTs. An older cli
 blobs: shots stay shown, nothing is hurt. Health and damage are in the game's own points (a player has about 200).
 
 - The shooter's game sees its bullet or blow take health from another player's copy, puts the copy's health back
-  (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it).
+  (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it). Which
+  drops are its own is the shooter's `damage_by_me` (default 1: a drop of 2 or more that the game's damage record puts
+  on its ped or car, or that one of its shots passed by; elaaabozak's VI-MP filter; since 0.2.7, with `melee_blame=1`,
+  also one on a copy within reach while its ped fights in melee). A blow with bare fists goes with the unarmed hash
+  0xA2719263 (not 0), so the victim's game takes it as a blow (`melee_react`: a cry and a small push).
 - The server drops a HIT on oneself, on a player that did not say HELLO_COMBAT, with damage 0, between players
   more than 1000 m apart, or past 20 a second (burst 30); damage over 250 is cut to 250. Then the PvP rule: with
   `vimp_pvp off` no hit goes; a passive player can't hurt or be hurt; on a `teams` server teammates can't. With
   resources running, the scripts' `weaponDamageEvent` (source the attacker; arguments the sender and a table with
   `hitGlobalId`, `hitGlobalIds`, `weaponType`, `weaponDamage`, `damageType` 3 and `willKill` false) can cancel
   it with CancelEvent. What is left goes to the victim alone as HURT, and its game takes the health off its player.
+- When a player's HEALTH node says they died, the server says so in the chat to everyone (`vimp_death_messages`, on by default): "A killed B" for the last player whose hit reached them within 10 s, "A ran over B" when that hit came with no weapon (a car), else "B died".
 - The victim's HEALTH node then tells everyone; a copy whose player is dead is killed and stays down until its
   player is alive again, and is then made again where they are (`death_sync`). A copy that died here of something
   else while its player lives is made again too.
@@ -208,6 +228,40 @@ start passive), `teams` (as on, and `/team N`, 1 to 8, 0 for none, protects team
 (answered by the server, not relayed): `/passive` (refused for 2 minutes after hurting a player), `/pvp` (back to
 PvP after 30 s, passive until then), `/pvp status`, `/team N`. A player's state is kept by its license (its name
 when it has none), so leaving and coming back does not clear the 2 minutes.
+
+## Weapons on the ground
+
+Weapons dropped by players (`server/src/drops.rs`, `client/drops.h`). A client sends HELLO_DROPS after WELCOME;
+a server with `vimp_weapon_drops on` (the default) answers the same and sends a DROPPED for each weapon on the
+ground, so a player who joins late sees them. An older client or server ignores the five blobs.
+
+- A client sends DROP when its player dies with a weapon (`weapon_drop_on_death`) or lets one go
+  (`weapon_drop_key`). The server keeps it (a finite place within 10 m of the player's last pose; 2 a second,
+  burst 4; at most 8 per player, the oldest goes; at most 128 in all) and tells everyone who said HELLO_DROPS:
+  DROPPED, and PICKED with 0 for one that made room.
+- PICKUP: the server gives the weapon to the first who asks within 4 m of it by their last pose (4 a
+  second, burst 8), and sends PICKED with their id to everyone; the taker's game adds it. Asking for one that is
+  gone gets a PICKED with 0. A weapon nobody takes goes after 5 minutes (PICKED with 0); a player's drops stay
+  when they leave.
+- The server writes `drops:` lines (each drop and pick-up, and a count once a minute while any lie).
+
+## Client logs
+
+A server's owner can keep its players' logs to find what went wrong in their games (`client/logup.h`,
+`Core::take_client_logs` and `ClientLogs` in `server/src/main.rs`). Off by default.
+
+- After WELCOME a client with `log_upload=1` (the default) sends HELLO_LOGS. A server with `vimp_client_logs on`
+  answers the same, says in the chat to that player alone that it keeps their log, and writes a `client log:` line.
+  The client then sends its log (`vimp.log`, or the file `log=` names) from its first line, and each line written
+  after, as LOG pieces of whole lines (a line over 1024 bytes is cut), about 16 KB a second and only while little
+  waits on its reliable channel. A server that keeps none never answers, and nothing is sent.
+- The server appends them to `<vimp_client_logs_dir>/<UTC date>/<UTC time>-<name>-id<id>.log` (default
+  `client-logs` beside `server.cfg`), one file per visit, which starts with a `#` line: the player's name, id,
+  `license:` identifier, and the server's name and version. In a name only letters, digits, `-` and `_` stay.
+- Limits: 32 KB a second from one player (past that it is dropped, and the file says how much),
+  `vimp_client_log_max_mb` a file (50) and `vimp_client_logs_total_mb` for the folder (2000; past that nothing is
+  written and the console says so once). Control characters but tab and new line become `?`.
+- The client's log holds no password or key. Old files are not removed by the server.
 
 ## Limits on a client's events
 

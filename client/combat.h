@@ -12,6 +12,15 @@
 // Copyright (c) the ReVIvedMP contributors.
 // Changed: written in C++; only player copies (peds) are tracked, not vehicles or other entities; the game is asked
 // through `CopyView`; the HURT check (`HurtCheck`) is VI:MP's own.
+//
+// The "done by me" filter (`Config::byMe`, `kMinDrop`; vimp.ini damage_by_me) follows the `Fight` function of
+// elaaabozak's VI-MP (https://github.com/elaaabozak/VI-MP, commit 6a80b04, plugin/vimp_sync.cpp), GPL-3.0-or-later,
+// Copyright (c) elaaabozak and the VI-MP contributors: a copy's drop counts only when the game's damage record names our
+// ped (HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY) and it is at least 2 (the copy loses a point now and then on its own: falls,
+// being placed; those added up to a kill). Changed: our shot's line still blames a drop in mode 1 (A79: the record
+// misses many shots), the record naming our car counts too, and mode 0 keeps the rule from before. VI:MP's own: in mode
+// 1 a drop on a copy in reach while we fight in melee (`meleeHit`, vimp.ini melee_blame) is ours as well, so punches
+// the record misses still hurt.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -30,8 +39,13 @@ constexpr uint64_t kRamBlameMs = 1000;
 constexpr float kRamRangeM = 6.0f, kRamMinSpeed = 2.0f;
 // A copy this close to our ped on foot, fists or a melee weapon in hand, that loses health was hit by us.
 constexpr float kMeleeReachM = 2.5f;
+// A drop on a copy in reach this soon after we were in a melee fight (IS_PED_IN_MELEE_COMBAT) is our blow (melee_blame:
+// the game's damage record, which damage_by_me asks for, does not name us for many punches).
+constexpr uint64_t kMeleeBlameMs = 1000;
 // Hits on one copy are summed this long before they go (one HIT, not one per pellet).
 constexpr uint64_t kHitSumMs = 200;
+// damage_by_me 1 or 2: a drop smaller than this is not ours (elaaabozak's VI-MP: the copy chips 1 point on its own).
+constexpr int kMinDrop = 2;
 // A copy whose health does not follow its player's is set again this often.
 constexpr uint64_t kMirrorRetryMs = 500;
 
@@ -118,6 +132,7 @@ struct Me {
     bool driving = false;     // at the wheel: the car's centre and speed
     float carPos[3] = {};
     float carSpeed = 0;
+    bool melee = false;       // in a melee fight this frame (IS_PED_IN_MELEE_COMBAT)
 };
 
 // What the local player did lately that can hurt a copy.
@@ -127,6 +142,7 @@ struct Blame {
     bool ped = false, inVehicle = false;
     float pos[3] = {};
     uint32_t weapon = 0;
+    uint64_t meleeAt = 0;     // when we were last in a melee fight on foot, fists or a melee weapon in hand (0: never)
     std::deque<Shot> shots;
     std::deque<Trail> trail;
 
@@ -135,6 +151,7 @@ struct Blame {
         inVehicle = me.inVehicle;
         std::copy(me.pos, me.pos + 3, pos);
         weapon = me.weapon;
+        if (me.melee && me.ped && !me.inVehicle && isMelee(me.weapon)) meleeAt = now ? now : 1;
         if (me.shot) {
             Shot s{now, {}, {}};
             std::copy(me.from, me.from + 3, s.from);
@@ -162,6 +179,10 @@ struct Blame {
     bool withinReach(const float at[3]) const {
         return ped && !inVehicle && isMelee(weapon) && dist2(pos, at) <= kMeleeReachM * kMeleeReachM;
     }
+    // We were in a melee fight within the last kMeleeBlameMs and `at` is within reach: a drop there is our blow.
+    bool meleeHit(const float at[3], uint64_t now) const {
+        return meleeAt && now >= meleeAt && now - meleeAt <= kMeleeBlameMs && withinReach(at);
+    }
     // A car we drive passed within kRamRangeM of `at`, moving, in the last kRamBlameMs.
     bool rammed(const float at[3], uint64_t now) const {
         for (const Trail& t : trail)
@@ -187,6 +208,20 @@ struct Config {
     bool mirror = true;   // a copy's health follows its player's
     bool death = false;   // death_sync: dead there, killed here; dead here while its player lives, remade
     uint64_t respawnMs = 1500;
+    // respawn_ms: after its player was seen dead and is alive again (a respawn), the dead copy is made again this soon.
+    // It waited respawnMs too: the copy came back 1.5 s after its player, placed each frame meanwhile (12-12, 11:34).
+    uint64_t respawnAfterDeathMs = 400;
+    // copy_health_floor (with death_sync): while its player lives, a copy is kept at this much health at least. With
+    // its player's own (say 24), one blow of ours killed it here first (it fell, lay 1.5 s and was made again, twice in
+    // a fight on 12-12): its death comes from its player now. 0: its player's health, as before.
+    int floor = 0;
+    // damage_by_me: which drops are ours. 0: the game's damage record, our shot's line, a punch in reach or a car we
+    // drove past (as before). 1: the record (our ped or our car) or our shot's line; a punch or a ram needs the record;
+    // under kMinDrop never. 2: the record only, under kMinDrop never (elaaabozak's VI-MP).
+    int byMe = 1;
+    // melee_blame (mode 1): a drop on a copy in reach while we fight in melee is ours without the record, as a drop on
+    // our shot's line is.
+    bool meleeBlame = true;
 };
 
 // What became of a copy this frame.
@@ -194,9 +229,13 @@ struct Outcome {
     int damage = 0;          // >0: damage of ours to send its player (summed over kHitSumMs)
     bool byCar = false;      // a car did most of it (sent with no weapon)
     bool recorded = false;   // the game's damage record named us for some of it
+    bool melee = false;      // a blow of ours in a melee fight did some of it (sent as fists when no weapon is in hand)
     bool unheld = false;     // its player's health was set on it and did not hold
     bool killed = false;     // its player is dead: health 0 was set on it this frame
     bool respawn = false;    // dead here kRespawnMs while its player lives: make it again
+    // A drop the rule from before (damage_by_me=0) would have called ours, left out this frame by damage_by_me:
+    int underMin = 0;        // under kMinDrop
+    int unconfirmed = 0;     // the game's damage record did not name us (nor, in mode 1, did our shot pass by it)
 };
 
 // A copy's health as we last left it, and its player's.
@@ -207,10 +246,11 @@ struct HealthTrack {
     int applied = 0;        // its player's health last set here
     uint64_t retryAt = 0;
     uint32_t owed = 0, owedByCar = 0;
-    bool owedRecorded = false, owing = false;
+    bool owedRecorded = false, owing = false, owedMelee = false;
     uint64_t owedSince = 0;
     bool dying = false;     // dead here while its player lives, since deadSince
     uint64_t deadSince = 0;
+    bool ownerWasDead = false;  // its player was seen dead: the next life is a respawn
 
     // One frame: damage we did (see Blame) noted and put back; its player's health (`ownerHealth`, 0 unknown) and
     // death (`ownerDead`) followed.
@@ -225,13 +265,30 @@ struct HealthTrack {
             bool haveAt = g.pos(at);
             bool shot = haveAt && me.shotAt(at, now);
             bool close = haveAt && me.withinReach(at);
+            bool blow = cfg.meleeBlame && haveAt && me.meleeHit(at, now);
             bool weapon = shot || byPed || close;
             bool rammed = !weapon && (byCar || (haveAt && me.rammed(at, now)));
+            if (cfg.byMe > 0 && (weapon || rammed)) {
+                // Only what the game says we did (and, in mode 1, our shots), never a point or so.
+                bool sure = byPed || (cfg.byMe == 1 && (shot || blow));
+                bool sureCar = !sure && byCar;
+                if (expected - here < kMinDrop) {
+                    if (cfg.report) out.underMin += expected - here;
+                    weapon = rammed = false;
+                } else if (!sure && !sureCar) {
+                    if (cfg.report) out.unconfirmed += expected - here;
+                    weapon = rammed = false;
+                } else {
+                    weapon = sure;
+                    rammed = sureCar;
+                }
+            }
             if ((weapon || rammed) && cfg.report) {
                 uint32_t d = static_cast<uint32_t>(std::max(1, expected - here));
                 owed += d;
                 if (rammed) owedByCar += d;
                 owedRecorded = owedRecorded || byPed || byCar;
+                owedMelee = owedMelee || (weapon && (blow || (close && !shot)));
                 if (!owing) owedSince = now;
                 owing = true;
             }
@@ -247,21 +304,24 @@ struct HealthTrack {
             out.damage = static_cast<int>(std::min<uint32_t>(std::max<uint32_t>(owed, 1), 0xFFFF));
             out.byCar = owedByCar * 2 > owed;
             out.recorded = owedRecorded;
+            out.melee = owedMelee;
             owed = owedByCar = 0;
-            owedRecorded = owing = false;
+            owedRecorded = owing = owedMelee = false;
         }
-        // Its player's health (alive only), set when it changes and again while this one differs.
-        if (cfg.mirror && ownerHealth > 0 && !ownerDead && haveHere && here != ownerHealth &&
-            (!haveApplied || applied != ownerHealth || now >= retryAt) && !g.dead()) {
+        // Its player's health (alive only), set when it changes and again while this one differs; with death_sync, at
+        // least copy_health_floor.
+        int want = cfg.death && cfg.floor > ownerHealth ? cfg.floor : ownerHealth;
+        if (cfg.mirror && ownerHealth > 0 && !ownerDead && haveHere && here != want &&
+            (!haveApplied || applied != want || now >= retryAt) && !g.dead()) {
             haveApplied = true;
-            applied = ownerHealth;
+            applied = want;
             retryAt = now + kMirrorRetryMs;
-            g.setHealth(ownerHealth);
+            g.setHealth(want);
             int back = 0;
             haveHere = g.health(back);
-            out.unheld = haveHere && back != ownerHealth;
-            // Never above its player's: a set that lands late must not make its player's own loss read as ours.
-            here = std::min(back, ownerHealth);
+            out.unheld = haveHere && back != want;
+            // Never above what was set: a set that lands late must not make its player's own loss read as ours.
+            here = std::min(back, want);
         }
         haveExpected = haveHere;
         expected = here;
@@ -271,6 +331,7 @@ struct HealthTrack {
         bool deadHere = g.dead();
         if (ownerDead) {
             dying = false;
+            ownerWasDead = true;
             if (!deadHere) {
                 g.setHealth(0);
                 out.killed = true;
@@ -284,12 +345,13 @@ struct HealthTrack {
                 dying = true;
                 deadSince = now;
             }
-            if (now - deadSince >= cfg.respawnMs) {
+            if (now - deadSince >= (ownerWasDead ? cfg.respawnAfterDeathMs : cfg.respawnMs)) {
                 out.respawn = true;
                 *this = HealthTrack{};
             }
         } else {
             dying = false;
+            ownerWasDead = false;
         }
         return out;
     }

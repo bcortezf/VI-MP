@@ -15,6 +15,7 @@ use mlua::{Function, Lua, MultiValue, Value};
 use crate::ace::{self, Acl};
 use crate::admin;
 use crate::deferral::{Connect, Deferrals};
+use crate::entities::{self, EntityView};
 use crate::luaval;
 use crate::resources::{Manifest, Resource, Val};
 
@@ -49,6 +50,10 @@ pub enum Out {
     TempBan { id: u16, reason: String, by: String },
     /// MumbleSetPlayerMuted: the player's voice reaches no one (or does again).
     VoiceMuted { id: u16, muted: bool },
+    /// SetPlayerRoutingBucket.
+    PlayerBucket { id: u16, bucket: i32 },
+    /// SetEntityRoutingBucket (network id).
+    EntityBucket { net: u16, bucket: i32 },
     /// `start`, `stop`, `restart`, `ensure` or `refresh` (`name` is None for refresh), already
     /// allowed by the access lists. main.rs runs it once the script that asked has returned: a
     /// resource may restart itself with ExecuteCommand, so its Lua state cannot be closed mid-call.
@@ -169,6 +174,7 @@ struct Host {
     /// CancelEvent: one flag per event being dispatched, and the flag of the last one that ended.
     cancel: Vec<bool>,
     was_canceled: bool,
+    entities: entities::ScriptEntities,
 }
 
 pub struct Runtime {
@@ -573,6 +579,59 @@ impl Runtime {
         t.set("resources", lua.create_function(move |_, ()| Ok(v.lock().unwrap().iter().map(|x| x.name.clone()).collect::<Vec<_>>()))?)?;
         t.set("joaat", lua.create_function(|_, s: String| Ok(joaat(&s) as i32 as i64))?)?;
         t.set("my_server_id", lua.create_function(|_, ()| Ok(0))?)?;
+        let h = host.clone();
+        t.set(
+            "entity_exists",
+            lua.create_function(move |_, net: u16| Ok(h.lock().unwrap().entities.get(net).is_some()))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "entity_pos",
+            lua.create_function(move |_, net: u16| Ok(h.lock().unwrap().entities.get(net).and_then(|e| e.pos).map(|p| p.to_vec())))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "entity_bucket",
+            lua.create_function(move |_, net: u16| Ok(h.lock().unwrap().entities.get(net).map(|e| e.bucket).unwrap_or(entities::DEFAULT_BUCKET)))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "player_routing_bucket",
+            lua.create_function(move |_, id: u16| {
+                Ok(h.lock()
+                    .unwrap()
+                    .entities
+                    .get(id)
+                    .map(|e| e.bucket)
+                    .unwrap_or(entities::DEFAULT_BUCKET))
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "set_player_bucket",
+            lua.create_function(move |_, (id, bucket): (u16, i32)| {
+                h.lock().unwrap().out.push(Out::PlayerBucket { id, bucket });
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "set_entity_bucket",
+            lua.create_function(move |_, (net, bucket): (u16, i32)| {
+                h.lock().unwrap().out.push(Out::EntityBucket { net, bucket });
+                Ok(())
+            })?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "entity_kind",
+            lua.create_function(move |_, net: u16| Ok(h.lock().unwrap().entities.get(net).map(|e| e.kind as i64).unwrap_or(0)))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "entity_nets",
+            lua.create_function(move |_, ()| Ok(h.lock().unwrap().entities.nets().collect::<Vec<u16>>()))?,
+        )?;
         Ok(t)
     }
 
@@ -847,6 +906,17 @@ impl Runtime {
         self.host.lock().unwrap().was_canceled
     }
 
+    /// FiveM: playerEnteredScope / playerLeftScope (the player that entered or left, then who they are scoped for).
+    pub fn player_scope(&mut self, for_player: u16, other: u16, entered: bool) {
+        let name = if entered { "playerEnteredScope" } else { "playerLeftScope" };
+        let args = luaval_two_u16(other, for_player);
+        Self::dispatch(&self.host, &self.vms, name, &args, None, false, None);
+    }
+
+    pub fn sync_entities(&mut self, rows: Vec<EntityView>) {
+        self.host.lock().unwrap().entities.replace(rows);
+    }
+
     /// A player set a key of its own state bag (LocalPlayer.state:set(k, v, true)). Only its own bag.
     pub fn client_state(&mut self, from: u16, bag: &str, key: &str, value: Vec<u8>) {
         if bag == format!("player:{from}") {
@@ -964,6 +1034,14 @@ fn luaval_args(s: &str) -> Vec<u8> {
         v.extend_from_slice(&(b.len() as u16).to_be_bytes());
     }
     v.extend_from_slice(b);
+    v
+}
+
+fn luaval_two_u16(a: u16, b: u16) -> Vec<u8> {
+    let mut v = vec![0x92, 0xcd];
+    v.extend_from_slice(&a.to_be_bytes());
+    v.push(0xcd);
+    v.extend_from_slice(&b.to_be_bytes());
     v
 }
 

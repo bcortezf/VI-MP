@@ -7,7 +7,8 @@
 // - copy_target=1: every player copy joins the civilians' relationship group (a story character's model comes up as
 //   our ally, and the game will not let us aim at it), and can be hurt while the server's rule is not off.
 // - damage_sync=1: a copy's health that drops to our shot, blow or car goes to the server as HIT (combat.h decides
-//   whose drop it is) and is put back; a copy's health follows its player's (NODE_HEALTH). A HURT from the server is
+//   whose drop it is; damage_by_me=1, the default: only drops of 2 or more that the game's damage record puts on us, or
+//   on our shot's line; 2: the record only; 0: as before) and is put back; a copy's health follows its player's (NODE_HEALTH). A HURT from the server is
 //   given to our own ped with APPLY_DAMAGE_TO_PED, and set (SET_ENTITY_HEALTH) if it did not take (hurt_apply=0: set
 //   at once, as ReVIved does).
 // - Before reading a copy's damage record or setting its health, the ped's damage or health part is looked up with
@@ -21,6 +22,10 @@
 // on us set on our health), GPL-3.0-or-later, Copyright (c) the ReVIvedMP contributors.
 // Changed: written in C++ for VI:MP's client; hits go through the server as blobs (docs/PROTOCOL.md, PvP) with its
 // rule; only player copies are tracked.
+// A blow taken is felt (`blowFelt`, melee_react): the cry and the push are taken from Cookie Trainer
+// (https://github.com/sn7d/Cookie-Trainer, commit 4dc049c, src/animals.cpp, `hit`: PLAY_PAIN and APPLY_FORCE_TO_ENTITY
+// with its arguments), MIT, Copyright (c) 2026 Cookiecodes (third_party/licenses/Cookie-Trainer-LICENSE.txt).
+// Changed: on our own ped when another player's blow comes as a HURT, away from their copy, with a smaller force.
 #pragma once
 
 void aimPoint(float out[3]);
@@ -59,7 +64,11 @@ Track& track(uint16_t id, Ped ped) {
 }
 combat::Blame g_blame;
 combat::HurtCheck g_hurt;
-struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0; } g_n;
+// Damage the server's HURTs gave us since copyHitGuard last looked (APPLY_DAMAGE_TO_PED names the copy as the
+// attacker: that loss is real and stays).
+int g_hurtSinceGuard = 0;
+struct Counts { uint32_t hits = 0, damage = 0, hurts = 0, hurtSet = 0, noPart = 0, unheld = 0, tamed = 0, killed = 0, respawned = 0, underMin = 0, unconfirmed = 0,
+                copyHitsUndone = 0; } g_n;
 constexpr uint64_t kRespawnMs = 1500;  // a copy dead here while its player lives is made again after this (gecko-vimp)
 bool g_deathSaid = false;
 
@@ -138,10 +147,50 @@ void hello() {
     g_hurt = combat::HurtCheck{};
     if (!g_said) {
         g_said = true;
-        logf("pvp: copy_target %d, damage_sync %d, hurt_apply %d (copies stay invincible until the server says its rule)",
-             (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.hurtApply);
+        logf("pvp: copy_target %d, damage_sync %d, damage_by_me %d (%s), hurt_apply %d (copies stay invincible until the server says its rule)",
+             (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.damageByMe,
+             g_cfg.damageByMe == 2 ? "only drops of 2+ the game's damage record puts on us"
+             : g_cfg.damageByMe == 1 ? "drops of 2+ the damage record puts on us, or on our shot's line"
+                                     : "the record, our shot's line, a punch in reach or a car we drove past",
+             g_cfg.hurtApply);
     }
     if (g_cfg.copyTarget || g_cfg.damageSync) sendBlob(KIND_HELLO_COMBAT, {});
+}
+
+// melee_react=1: a blow taken (fists or a melee weapon) is felt: a cry of pain and a small push away from who hit us, as
+// Cookie Trainer lands an animal's bite (PLAY_PAIN, APPLY_FORCE_TO_ENTITY). Both looked up first and guarded.
+constexpr uint64_t kPlayPain = 0xFC75A31343651E99ull, kApplyForce = 0xCCC0F63B0EA170A2ull;
+bool guardedPain(Ped me) {
+    __try {
+        vh::invoke<void>(kPlayPain, me, 1, 0.0f, FALSE, FALSE);  // PLAY_PAIN
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedPush(Ped me, Vector3 force) {
+    __try {
+        vh::invoke<void>(kApplyForce, me, 1, force, Vector3{}, 0, FALSE, TRUE, TRUE, FALSE, TRUE);  // APPLY_FORCE_TO_ENTITY
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void blowFelt(Ped me, Entity by, int dmg) {
+    static int pain = -1, push = -1;  // -1 not looked up, 0 off, 1 on
+    if (g_cfg.meleeReact <= 0) return;
+    if (pain < 0) pain = nativeExists(kPlayPain) ? 1 : 0;
+    if (push < 0) push = nativeExists(kApplyForce) ? 1 : 0;
+    if (pain == 1 && !guardedPain(me)) {
+        pain = 0;
+        logf("combat: PLAY_PAIN faulted (guarded): no cry on a blow from now on");
+    }
+    if (push != 1 || !by.valid() || PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) return;
+    Vector3 a = ENTITY::GET_ENTITY_COORDS(by, FALSE), b = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    float dx = b.x - a.x, dy = b.y - a.y, l = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+    float f = dmg >= 40 ? 8.0f : 4.0f;  // a hard blow pushes harder
+    Vector3 force{};
+    force.x = dx / l * f, force.y = dy / l * f, force.z = f * 0.25f;
+    if (!guardedPush(me, force)) {
+        push = 0;
+        logf("combat: APPLY_FORCE_TO_ENTITY faulted (guarded): no push on a blow from now on");
+    }
 }
 
 void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
@@ -168,9 +217,14 @@ void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
     } else {
         setHealth(me, before - dmg, by);
     }
+    g_hurtSinceGuard += dmg;
+    uint32_t w32 = static_cast<uint32_t>(weapon & 0xFFFFFFFFull);
+    bool blow = w32 && combat::isMelee(arm::normalize(w32));
+    if (blow) blowFelt(me, by, dmg);
     if (often(g_n.hurts))
-        logf("combat: hurt by player %u (%s): %u damage, weapon 0x%llX, health %d before (%u so far)", from,
-             f != g_remotes.end() ? f->second.name.c_str() : "?", dmg, (unsigned long long)weapon, before, g_n.hurts);
+        logf("combat: hurt by player %u (%s): %u damage, weapon 0x%llX%s, health %d before (%u so far)", from,
+             f != g_remotes.end() ? f->second.name.c_str() : "?", dmg, (unsigned long long)weapon,
+             blow ? (g_cfg.meleeReact ? " (a blow: felt)" : " (a blow)") : "", before, g_n.hurts);
 }
 
 // Blobs 16 and 18; false: not one of these.
@@ -226,6 +280,7 @@ void noteMe(Ped me, uint64_t now) {
         m.pos[0] = c.x, m.pos[1] = c.y, m.pos[2] = c.z;
         m.weapon = arm::normalize(currentWeapon(me));
         m.inVehicle = PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) != 0;
+        m.melee = g_melee.on;  // animsync.h: IS_PED_IN_MELEE_COMBAT, checked 10 times a second
         if (PED::IS_PED_SHOOTING(me)) {
             m.shot = true;
             aimPoint(m.to);
@@ -244,8 +299,49 @@ void noteMe(Ped me, uint64_t now) {
     g_blame.note(now, m);
 }
 
+// copy_hit_guard: what a copy's own blows or car take from us here is given back. Their player's game reports its
+// real hits (HIT, then the server's HURT); melee_sync's TASK_COMBAT_PED and a copy's car also hit our ped here, which
+// took it twice.
+void copyHitGuard(Ped me, uint64_t now) {
+    static int lastHp = -1;
+    static Ped lastMe{};
+    if (!g_cfg.copyHitGuard || !me.valid()) {
+        lastHp = -1;
+        return;
+    }
+    if (me != lastMe) {  // a new ped of ours (respawned): its health is its own
+        lastMe = me;
+        lastHp = -1;
+    }
+    int hp = ENTITY::GET_ENTITY_HEALTH(me);
+    bool dead = ENTITY::IS_ENTITY_DEAD(me) != 0;
+    int real = g_hurtSinceGuard;  // the server's hurts: real, kept
+    g_hurtSinceGuard = 0;
+    if (lastHp > 0 && hp < lastHp - real && !dead) {
+        for (auto& [id, rm] : g_remotes) {
+            if (id == kMirrorId || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
+            if (!ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(me, rm.ped, TRUE, TRUE)) continue;
+            int keep = lastHp - real;
+            setHealth(me, keep, Entity{});
+            ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(me);
+            if (often(++g_n.copyHitsUndone))
+                logf("combat: %s %u (%s) took %d health from us here: given back (its player's game reports its real hits; "
+                     "%u so far)", rm.kind == ENTITY_VEHICLE ? "the copy of car" : "the copy of player", id, rm.name.c_str(),
+                     keep - hp, g_n.copyHitsUndone);
+            hp = keep;
+            break;
+        }
+    }
+    // A server's HURT names the copy as the attacker (APPLY_DAMAGE_TO_PED): that record is cleared, or any later loss
+    // (a fall, the police) would read as the copy's and be given back.
+    if (real > 0) ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(me);
+    lastHp = dead ? -1 : hp;
+    (void)now;
+}
+
 // Once a frame.
 void step(Ped me, uint64_t now) {
+    copyHitGuard(me, now);
     // A HURT the game's damage did not take: set.
     if (me.valid()) {
         int want = g_hurt.due(ENTITY::GET_ENTITY_HEALTH(me), ENTITY::IS_ENTITY_DEAD(me) != 0, now);
@@ -259,7 +355,8 @@ void step(Ped me, uint64_t now) {
     if (g_cfg.deathSync && !g_deathSaid) {
         g_deathSaid = true;
         logf("death: on (death_sync=1): a dead player's copy falls and stays down; a copy dead here while its player lives "
-             "is made again after %u ms", kRespawnMs);
+             "is made again after %u ms, after its player's respawn %d ms (respawn_ms); a living player's copy is kept at "
+             "%d health at least (copy_health_floor)", static_cast<unsigned>(kRespawnMs), g_cfg.respawnMs, g_cfg.copyHealthFloor);
     }
     uint64_t weapon = 0;
     Vehicle car{};
@@ -272,6 +369,10 @@ void step(Ped me, uint64_t now) {
     cfg.report = cfg.mirror = report;
     cfg.death = g_cfg.deathSync;
     cfg.respawnMs = kRespawnMs;
+    cfg.respawnAfterDeathMs = static_cast<uint64_t>(g_cfg.respawnMs);
+    cfg.floor = g_cfg.copyHealthFloor;
+    cfg.byMe = g_cfg.damageByMe;
+    cfg.meleeBlame = g_cfg.meleeBlame;
     for (auto& [id, rm] : g_remotes) {
         if (id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
         Track& t = track(id, rm.ped);
@@ -307,12 +408,21 @@ void step(Ped me, uint64_t now) {
             g_tracks.erase(id);
             continue;
         }
+        // Drops the rule from before would have sent, left out by damage_by_me (elaaabozak's VI-MP filter).
+        if (o.underMin > 0 && often(++g_n.underMin))
+            logf("combat: player %u (%s): its copy lost %d here, near us: NOT counted as our hit (under 2; damage_by_me=%d; %u so far)", id,
+                 rm.name.c_str(), o.underMin, g_cfg.damageByMe, g_n.underMin);
+        if (o.unconfirmed > 0 && often(++g_n.unconfirmed))
+            logf("combat: player %u (%s): its copy lost %d here, near us: NOT counted as our hit (the game's damage record did not name "
+                 "us%s; damage_by_me=%d; %u so far)", id, rm.name.c_str(), o.unconfirmed, g_cfg.damageByMe == 1 ? " and no shot of ours passed by" : "",
+                 g_cfg.damageByMe, g_n.unconfirmed);
         if (o.unheld && often(++g_n.unheld))
             logf("combat: player %u (%s): its health %d did not hold on the copy (%u so far)", id, rm.name.c_str(), owner, g_n.unheld);
         if (o.damage > 0) {
             std::vector<uint8_t> body(12);
             uint16_t target = id, dmg = static_cast<uint16_t>(o.damage);
             uint64_t w = o.byCar ? 0 : weapon;
+            if (!w && o.melee) w = arm::kUnarmed;  // fists: the victim's game takes it as a blow (APPLY_DAMAGE_TO_PED, the flinch)
             std::memcpy(body.data(), &target, 2);
             std::memcpy(body.data() + 2, &dmg, 2);
             std::memcpy(body.data() + 4, &w, 8);
@@ -321,7 +431,7 @@ void step(Ped me, uint64_t now) {
             g_n.damage += dmg;
             if (often(g_n.hits))
                 logf("combat: hit player %u (%s): %d damage by %s (damage record named us: %s; %u hits, %u damage so far)", id,
-                     rm.name.c_str(), o.damage, o.byCar ? "our car" : "our weapon", o.recorded ? "yes" : "no", g_n.hits, g_n.damage);
+                     rm.name.c_str(), o.damage, o.byCar ? "our car" : o.melee ? "our blow" : "our weapon", o.recorded ? "yes" : "no", g_n.hits, g_n.damage);
         }
     }
 }
@@ -335,31 +445,74 @@ void step(Ped me, uint64_t now) {
 constexpr Hash kDefaultGun = 0x2F824957;  // gecko-vimp's default when the copy's weapon is not known
 struct ShotCounts { uint32_t played = 0, skipped = 0; } g_shots;
 
+// A shot that is not shown: counted per copy with its reason (rm.sync), said in the summary and to the server.
+void shotSkipped(uint16_t id, Remote& rm, ShotSkip why) {
+    ++rm.sync.skipped;
+    ++rm.sync.skippedNew;
+    ++rm.sync.skipWhy[why];
+    if (often(++g_shots.skipped))
+        logf("shot: player %u (%s): a shot NOT shown: %s (%u not shown so far)", id, rm.name.c_str(), kShotSkipName[why], g_shots.skipped);
+}
+
 void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
-    if (!g_cfg.shotSync || id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned) return;
+    if (id == kMirrorId || rm.kind != ENTITY_PLAYER) return;
+    if (!g_cfg.shotSync) return shotSkipped(id, rm, SKIP_OFF);
+    if (!rm.spawned) return shotSkipped(id, rm, SKIP_NO_COPY);
     static bool said = false;
     if (!said) {
         said = true;
         logf("shot: on (shot_sync=1): the others' shots fire a bullet of 0 damage from their copy");
     }
     Track& t = track(id, rm.ped);
-    if (!ENTITY::DOES_ENTITY_EXIST(rm.ped) || ENTITY::IS_ENTITY_DEAD(rm.ped) || PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE) ||
-        !std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2]) || now - t.lastShot < 100) {
-        if (often(++g_shots.skipped)) logf("shot: player %u (%s): a shot not shown (copy dead, in a vehicle, or too soon; %u so far)", id, rm.name.c_str(), g_shots.skipped);
-        return;
-    }
+    // A shot under 40 ms after the last is a flood (a client sends at most 8 a second); two shots that fall due in
+    // the same slow frame are 120 ms apart on their player's clock and both shown.
+    if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) return shotSkipped(id, rm, SKIP_NO_COPY);
+    if (ENTITY::IS_ENTITY_DEAD(rm.ped)) return shotSkipped(id, rm, SKIP_DEAD);
+    // shot_vehicle=1: a shot from a car (a drive-by) is shown too, passing through the copy's own car; 0: skipped,
+    // as before 0.2.7-beta.5 (its player's game sent it all along).
+    bool inCar = PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE) != 0;
+    if (inCar && !g_cfg.shotVehicle) return shotSkipped(id, rm, SKIP_VEHICLE);
+    if (!std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2])) return shotSkipped(id, rm, SKIP_BAD);
+    if (rm.sync.lastShotT && tdiff(rm.sync.shotT, rm.sync.lastShotT) < 40) return shotSkipped(id, rm, SKIP_TOO_SOON);
+    rm.sync.lastShotT = rm.sync.shotT ? rm.sync.shotT : 1;
     t.lastShot = now;
+    ++rm.sync.shown;
+    ++rm.sync.shownNew;
     Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float copy[3] = {c.x, c.y, c.z}, hand[3], h = 0;
     combat::gunHand(copy, at, hand, h);
-    ENTITY::SET_ENTITY_HEADING(rm.ped, h);
-    Vector3 from = vec(hand[0], hand[1], hand[2]);
+    // aim_sync: the copy keeps its weapon up at the shot; with shot_task=1 an aiming copy fires its own weapon.
+    bool wasAiming = rm.aimState.on && rm.aimPed == rm.ped;
     Hash w = static_cast<Hash>(rm.weapon & 0xFFFFFFFFull);
+    if (inCar) {
+        // No turning a seated ped, no aim order: from its hand (or its weapon's muzzle), its car left out of the way.
+        Entity car = vh::invoke<Entity>(0xE5D157829F6B52FEull, rm.ped, FALSE);  // GET_VEHICLE_PED_IS_USING
+        Entity gun{};
+        bool fromMuzzle = aimsync::muzzle(rm.ped, copy, at, hand, gun);
+        if (!fromMuzzle) ++rm.sync.fromHand;
+        MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(vec(hand[0], hand[1], hand[2]), vec(at[0], at[1], at[2]), 0, TRUE,
+                                                              w ? w : kDefaultGun, Entity{}, TRUE, -1.0f, FALSE, car, Entity{});
+        if (often(++g_shots.played))
+            logf("shot: player %u (%s) fires from its car at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0],
+                 at[1], at[2], w ? w : kDefaultGun, g_shots.played);
+        return;
+    }
+    if (aimsync::shot(id, rm, at, now)) {
+        if (often(++g_shots.played))
+            logf("shot: player %u (%s) fires at %.1f %.1f %.1f with its own weapon (%u shown so far)", id, rm.name.c_str(), at[0], at[1], at[2], g_shots.played);
+        return;
+    }
+    if (!wasAiming) ENTITY::SET_ENTITY_HEADING(rm.ped, h);  // an aiming copy is turned by its aim order
+    // From the muzzle of the weapon in its hand, passing that weapon (gecko-vimp's copy_bullet); else the gun hand.
+    Entity gun{};
+    bool fromMuzzle = aimsync::muzzle(rm.ped, copy, at, hand, gun);
+    if (!fromMuzzle) ++rm.sync.fromHand;
+    Vector3 from = vec(hand[0], hand[1], hand[2]);
     MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(from, vec(at[0], at[1], at[2]), 0, TRUE, w ? w : kDefaultGun, Entity{}, TRUE,
-                                                          -1.0f, FALSE, Entity{}, Entity{});
+                                                          -1.0f, FALSE, gun, Entity{});
     if (often(++g_shots.played))
-        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0], at[1],
-             at[2], w ? w : kDefaultGun, g_shots.played);
+        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X, from %s %.1f %.1f %.1f (%u shown so far)", id, rm.name.c_str(),
+             at[0], at[1], at[2], w ? w : kDefaultGun, fromMuzzle ? "the muzzle" : "the gun hand", hand[0], hand[1], hand[2], g_shots.played);
 }
 
 // ---- D4: a dead player's copy stays down --------------------------------------------------------------------------

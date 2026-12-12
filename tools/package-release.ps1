@@ -60,6 +60,10 @@ Write-Crlf "$root\third_party\opus\COPYING" "$dir\licenses\LICENSE-opus.txt"
 foreach ($f in 'OFL-Barlow.txt', 'OFL-BarlowCondensed.txt', 'OFL-MrDafoe.txt') {
   Write-Crlf "$root\assets\fonts\$f" "$dir\licenses\$f"
 }
+# Licences of code copied into this program (THIRD_PARTY.md names them): every file of third_party\licenses
+$copied = Get-ChildItem "$root\third_party\licenses" -File
+if (-not $copied) { throw "no licence files in $root\third_party\licenses" }
+foreach ($f in $copied) { Write-Crlf $f.FullName "$dir\licenses\$($f.Name)" }
 
 # Example server: server.cfg, the default resources and the hello example
 $cfg = [IO.File]::ReadAllText("$root\testdata\example\server.cfg") -replace "`r`n", "`n"
@@ -74,6 +78,14 @@ foreach ($resource in 'hello', 'sessionmanager', 'spawnmanager', 'hardcap', 'pla
     Write-Crlf $_.FullName $to
   }
 }
+
+# Fingerprints for the client files the launcher copies into a game (cli/src/client_digest.rs).
+$digestLines = @('# VI:MP: SHA-256 of client files beside vimp.exe. Checked before Connect; do not edit.')
+foreach ($rel in @('vimp.asi', 'ViceHook.dll')) {
+  $digestLines += "$((Get-FileHash (Join-Path $dir $rel) -Algorithm SHA256).Hash.ToLower())`t$rel"
+}
+$digestLines += "$((Get-FileHash (Join-Path $dir 'loader\xinput1_4.dll') -Algorithm SHA256).Hash.ToLower())`tloader/xinput1_4.dll"
+[IO.File]::WriteAllLines((Join-Path $dir 'client.sha256'), $digestLines)
 
 # Zip with the folder at its root (tar.exe makes standard zips with forward slashes)
 Push-Location $Out

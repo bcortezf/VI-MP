@@ -119,6 +119,8 @@ pub const EVENT_LEAVE_VEHICLE: u8 = 3;
 pub const EVENT_SHOOT: u8 = 4;
 /// u8 phase (1 fights, 0 stops), u16 target net id (0: no one), u64 weapon, f32 x y z.
 pub const EVENT_MELEE: u8 = 5;
+/// Reserved: scenario / emote hash replay on copies (design: docs/EMOTES-SYNC.md). Not sent by clients yet.
+pub const EVENT_SCENARIO: u8 = 6;
 
 // MOTION node: one exclusive state (the pose flags stay as they were).
 pub const MOTION_IDLE: u8 = 0;
@@ -871,20 +873,39 @@ pub fn read_melee(d: &[u8]) -> Option<(u8, u16, u64, [f32; 3])> {
 
 // ---- the reliable channel -------------------------------------------------------------------------
 
-/// The sending half of a reliable channel: items numbered from 1, sent again every `resend_ms`
-/// until an ACK covers them.
+/// The sending half of a reliable channel: items numbered from 1, sent again until an ACK covers them:
+/// after `resend_ms`, or with `adaptive` (the default) after twice the measured round trip plus 30 ms, between
+/// `min_resend_ms` and `resend_ms`. The channel hands items over in order, so a lost one holds back every item
+/// after it until it is sent again: on a 40 ms round trip that wait was 200 ms, now 110.
 #[derive(Debug)]
 pub struct RelSend {
     next: u32,
     pending: BTreeMap<u32, (Item, Option<u64>)>,
     pub resend_ms: u64,
+    pub min_resend_ms: u64,
+    pub adaptive: bool,
     /// How many items went out more than once (for the stats and the tests).
     pub resent: u64,
+    /// When each item still pending went out, if only once (an ack of a resent item says nothing of the round trip).
+    first_sent: BTreeMap<u32, u64>,
+    /// The smoothed round trip (ms) measured from acks, once there is one.
+    pub srtt: Option<f64>,
+    last_now: u64,
 }
 
 impl Default for RelSend {
     fn default() -> Self {
-        RelSend { next: 1, pending: BTreeMap::new(), resend_ms: 200, resent: 0 }
+        RelSend {
+            next: 1,
+            pending: BTreeMap::new(),
+            resend_ms: 200,
+            min_resend_ms: 60,
+            adaptive: true,
+            resent: 0,
+            first_sent: BTreeMap::new(),
+            srtt: None,
+            last_now: 0,
+        }
     }
 }
 
@@ -896,18 +917,33 @@ impl RelSend {
         seq
     }
 
-    /// The messages to send now: new items, and old ones not acked within `resend_ms`.
+    /// How long an item waits for its ack before it goes again.
+    pub fn resend_after(&self) -> u64 {
+        match self.srtt {
+            Some(r) if self.adaptive => ((r * 2.0) as u64 + 30).clamp(self.min_resend_ms, self.resend_ms.max(self.min_resend_ms)),
+            _ => self.resend_ms,
+        }
+    }
+
+    /// The messages to send now: new items, and old ones not acked within `resend_after`.
     /// At most `max` (a burst limit), oldest first.
     pub fn due(&mut self, now_ms: u64, max: usize) -> Vec<Msg> {
+        self.last_now = self.last_now.max(now_ms);
+        let wait = self.resend_after();
         let mut out = Vec::new();
         for (&seq, (item, sent)) in self.pending.iter_mut() {
             if out.len() >= max {
                 break;
             }
             match sent {
-                Some(t) if now_ms.saturating_sub(*t) < self.resend_ms => continue,
-                Some(_) => self.resent += 1,
-                None => {}
+                Some(t) if now_ms.saturating_sub(*t) < wait => continue,
+                Some(_) => {
+                    self.resent += 1;
+                    self.first_sent.remove(&seq);
+                }
+                None => {
+                    self.first_sent.insert(seq, now_ms);
+                }
             }
             *sent = Some(now_ms);
             out.push(Msg::Rel { seq, item: item.clone() });
@@ -915,13 +951,35 @@ impl RelSend {
         out
     }
 
+    /// An ACK, at the time of the last `due` call (see `on_ack_at`).
     pub fn on_ack(&mut self, upto: u32, mask: u32) {
-        self.pending.retain(|&s, _| s > upto);
+        let now = self.last_now;
+        self.on_ack_at(upto, mask, now);
+    }
+
+    /// An ACK that came at `now`: the items it covers are done, and those sent only once measure the round trip.
+    pub fn on_ack_at(&mut self, upto: u32, mask: u32, now: u64) {
+        self.last_now = self.last_now.max(now);
+        let mut acked: Vec<u32> = self.pending.range(..=upto).map(|(&s, _)| s).collect();
         for i in 0..32 {
             if mask & (1 << i) != 0 {
-                self.pending.remove(&upto.wrapping_add(2 + i));
+                acked.push(upto.wrapping_add(2 + i));
             }
         }
+        for s in acked {
+            if self.pending.remove(&s).is_some() {
+                if let Some(t) = self.first_sent.remove(&s) {
+                    let rtt = now.saturating_sub(t) as f64;
+                    self.srtt = Some(match self.srtt {
+                        Some(r) => r * 0.875 + rtt * 0.125,
+                        None => rtt,
+                    });
+                }
+            }
+        }
+        // Wrapped sequence numbers below `upto` (the range above misses them): as before, everything up to it.
+        self.pending.retain(|&s, _| s.wrapping_sub(upto) as i32 > 0);
+        self.first_sent.retain(|s, _| self.pending.contains_key(s));
     }
 
     pub fn unacked(&self) -> usize {
@@ -1132,6 +1190,9 @@ mod tests {
         assert_eq!(Msg::move_epoch(&Msg::Move { net: 4, seq: 9, t: 77, pose: p }.encode()), None);
         assert_eq!(blob::read_owner(&blob::owner(5, 6, 7, blob::OWNER_SILENT)), Some((5, 6, 7, blob::OWNER_SILENT)));
         assert_eq!(blob::read_seat_request(&blob::seat_request(5, -1, true)), Some((5, -1, true)));
+        assert_eq!(blob::read_seat_request_mode(&blob::seat_request_jack(5, -1)), Some((5, -1, blob::SEAT_REQUEST_JACK)));
+        assert_eq!(blob::read_seat_request(&blob::seat_request_jack(5, -1)), Some((5, -1, true)), "an older server: a take");
+        assert_eq!(blob::read_seat_request_mode(&blob::seat_request(5, 0, false)), Some((5, 0, blob::SEAT_REQUEST_LEAVE)));
         assert_eq!(blob::read_seat(&blob::seat(5, 2, 9, blob::SEAT_TAKEN)), Some((5, 2, 9, blob::SEAT_TAKEN)));
     }
 
@@ -1153,6 +1214,28 @@ mod tests {
         assert_eq!(r.on_rel(1, it(1)), vec![it(1), it(2)]);
         assert!(r.on_rel(1, it(1)).is_empty());
         assert_eq!(r.ack(), Msg::Ack { upto: 2, mask: 0 });
+    }
+
+    #[test]
+    fn the_resend_wait_follows_the_round_trip() {
+        let mut s = RelSend::default();
+        assert_eq!(s.resend_after(), 200, "no round trip measured yet");
+        for k in 0..20u64 {
+            s.push(Item::Gone { net: 1 });
+            assert_eq!(s.due(k * 100, 8).len(), 1);
+            s.on_ack_at((k + 1) as u32, 0, k * 100 + 40); // 40 ms round trip
+        }
+        assert_eq!(s.resend_after(), 110);
+        s.push(Item::Gone { net: 1 });
+        assert_eq!(s.due(5000, 8).len(), 1);
+        assert!(s.due(5100, 8).is_empty(), "not yet");
+        assert_eq!(s.due(5110, 8).len(), 1, "sent again after 110 ms, not 200");
+        let mut old = RelSend { adaptive: false, ..RelSend::default() };
+        old.srtt = Some(40.0);
+        assert_eq!(old.resend_after(), 200, "adaptive off: the fixed wait");
+        let mut slow = RelSend::default();
+        slow.srtt = Some(500.0);
+        assert_eq!(slow.resend_after(), 200, "never above resend_ms");
     }
 
     #[test]

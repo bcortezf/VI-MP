@@ -31,6 +31,8 @@
 #include "natives.h"
 #include "wire.h"
 #include "follow.h"
+#include "interp.h"
+#include "netlost.h"
 #include "anim.h"
 #include "jitter.h"
 #include "ui_kit.h"
@@ -43,6 +45,9 @@
 #include "arm.h"
 #include "outfit.h"
 #include "combat.h"
+#include "speclists.h"
+#include "aim.h"
+#include "logup.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -62,9 +67,10 @@ struct Settings {
     follow::Mode move = follow::LEAD;        // move=lead (default, best in the autotest), blend, task, set
     bool tags = true;
     float tagHeight = 1.0f;
-    int delayMs = 120;                       // interpolation delay (with adaptive_delay: the least)
+    int delayMs = 70;                        // interpolation delay (with adaptive_delay: the least); 120 before 0.2.7-beta.5
     bool adaptiveDelay = true;               // adaptive_delay=1: each sender drawn as far behind as its poses need (jitter.h)
     int delayMaxMs = 400;                    // delay_max_ms: the most adaptive_delay goes to
+    int delayStallMs = 150;                  // delay_stall_ms: poses read after a pause of ours this long are not lateness
     float teleportM = 8.0f;
     bool sendRealModel = true;               // model=auto (default): the others are asked for our own ped's model
     bool probe = false;                      // probe=1: natives probe in the log (tests)
@@ -90,6 +96,9 @@ struct Settings {
     bool carCommand = true;                  // car_command=0: no /car in the chat
     float carSnap = 6.0f;                    // car_snap: metres off its pose (across) before a remote car is put back at once
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
+    int carLeadMs = 80;                      // car_lead_ms: a remote car aims this far past the shown time (0: as before)
+    int carLeadPastMs = 60;                  // car_lead_past_ms: but at most this far past its newest pose
+    bool carAirPose = true;                  // car_air=pose: off its wheels over 0.5 s, or a boat: height as the pose's
     float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
     float carSnapLiftMoving = 0.05f;         // car_snap_lift_moving: and moving (over 2 m/s); 0.3 as before lifted it off its wheels
     bool placeOffset = false;                // place_offset=1: remote peds placed with SET_ENTITY_COORDS (~1 m higher), as before
@@ -108,7 +117,12 @@ struct Settings {
     bool voiceHud = true;                    // voice_hud=0: no voice chip and talkers, bottom right
     bool voiceTestTone = false;              // voice_test_tone=1 (dev): a tone instead of the microphone, talking 3 s of 5
     bool scripts = true;                     // scripts=0: do not run the server's resources (no HELLO_SCRIPTS)
-    bool observe = false;                    // observe=1: measure remote players as the mirror is measured, and go near them
+    bool observe =
+#ifdef VIMP_TEST_BUILD
+        true;  // test build: measure remotes unless observe=0
+#else
+        false;  // observe=1: measure remote players as the mirror is measured, and go near them
+#endif
     bool mirror = false;                     // mirror=1: a copy of us, behind us in time, to measure the sync
     int mirrorDelayMs = 1500;
     float mirrorOffset[2] = {2.0f, 0.0f};
@@ -130,13 +144,17 @@ struct Settings {
     int taskMs = 0;                          // task_ms: a new walk order this often (0: follow.h's 200 ms)
     float minRate = 0.8f;                    // min_rate: lead's slowest walk animation while ahead
     float retaskDeg = 0.0f;                  // retask_deg: lead gives a new walk order only past this turn (0: every 200 ms)
-    float nudge = 0.0f;                      // nudge: lead slides the ped this part of its gap per second (0 off)
     float maxRate = 1.4f;                    // max_rate: lead's fastest walk animation while catching up (1.6 crashed the game while sprinting)
     bool blendAsSpeed = false;               // blend_as=speed (see drive)
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
     int leadMs = 700;                        // lead_ms: lead aims at the timeline this far ahead
     bool autotest = false;                   // autotest=1 (or VIMP_AUTOTEST=1): walk ourselves through a fixed route, measure
-    bool dev = false;                        // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
+    bool dev =
+#ifdef VIMP_TEST_BUILD
+        true;  // test build: dev tools allowed unless dev=0
+#else
+        false;  // dev=1 (or VIMP_DEV=1): the test bench above may run; without it it is off
+#endif
     bool debug = false;                      // debug=1: the panel and world marks
     bool promptDebug = false;                // prompt_debug=1: the game prompts' state and labels in vimp.log
     int debugKey = VK_F11;                   // debug_key=F11 shows and hides them (larp has F5-F10; ViceHook F4)
@@ -148,11 +166,21 @@ struct Settings {
     float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
     int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
     bool downSync = false, duckSync = false, climbSync = false;  // stance_sync=1 (all) or down_sync, duck_sync, climb_sync
-    bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
+    int duckDetect = 0;                      // duck_detect: how we tell we crouch: 0 ducking (IS_PED_DUCKING), 1 crouch, 2 height
+    float duckHeight = 0.70f;                // duck_height: duck_detect=height, crouched below this height above the ground
+    bool meleeSync = true;                   // melee_sync: a remote's punches are played (TASK_COMBAT_PED: real AI); 0 off
+    bool duckMoving = false;                 // duck_moving=slide: a crouched copy stays ducked moving too, slid along
+    bool copyHitGuard = true;
+    bool meleeAtUs = false;
+    int copyHealthFloor = 100;               // copy_health_floor: with death_sync, a living player's copy has this much at least
+    int respawnMs = 400;                     // respawn_ms: a respawned player's dead copy is made again this soon                  // melee_at_us=1: a copy fighting us gets the game's fighting AI (it killed)
+    bool shotVehicle = true;                 // shot_vehicle: a remote's shots from a car are shown (0: skipped, as before)                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
     std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
+    bool jackSync = true;                    // jack_sync=0: the jack guard sends us to a free seat (the old way)
+    int jackedLeave = 0;                     // jacked_leave: TASK_LEAVE_VEHICLE's flags when another player takes our seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
     // A vehicle's state and look between games (vehsync.h).
@@ -161,18 +189,46 @@ struct Settings {
     bool vehParts = true;                    // veh_parts=0: doors, tyres, windows and health are left alone
     bool vehLights = true;                   // veh_lights=0: headlights and high beams are not read or put on
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
+    bool vehPaint = true;                    // veh_paint=0: custom paint item hashes are not synced (Kerosene)
+    bool vehSiren = false;                   // veh_siren=1: copy gets police siren parts (Kerosene #70)
     // The weapon in a copy's hand (weaponsync.h).
     bool weaponGive = true;                  // weapon_give=0: a copy is only told SET_CURRENT_PED_WEAPON
+    bool weaponGiveInternal = true;          // weapon_give_internal=0: no second way of giving (the game's give steps)
     // What a player wears, between games (outfitsync.h).
     bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
     int outfitBody = 1;                      // outfit_body: 1 the copy's body first, items with a slot; 2 also fit; 0 all
     bool outfitAllow = true;                 // outfit_allow=0: the game's list of allowed bodies is left alone
+    int outfitMode = 0;                      // outfit_mode: 0 pool, 1 metaped (Kerosene), 2 auto pool then metaped
     // PvP (combatsync.h).
     bool copyTarget = true;                  // copy_target=0: copies stay invincible and in their own group
     bool damageSync = true;                  // damage_sync=0: no hits sent, no hurts taken
+    int damageByMe = 1;                      // damage_by_me: 1 the damage record or our shot's line, 2 the record only, 0 as before
     int hurtApply = 1;                       // hurt_apply: 1 APPLY_DAMAGE_TO_PED, then set if it did not take; 0 set
     bool shotSync = true;                    // shot_sync=0: the others' shots are only logged, not fired from their copy
     bool deathSync = true;                   // death_sync=0: a copy neither dies with its player nor is made again
+    // Copies that aim (aimsync.h).
+    bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
+    bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
+    int aimExtrapMs = 80;                    // aim_extrap_ms: ahead along the last two aim points (0: as received)
+    // Players on the map (blips.h).
+    bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
+    // Where a copy is drawn between its poses (interp.h).
+    bool interpHermite = true;               // interp=hermite (default): a curve through the poses and their speeds; linear: as before
+    // A world with no one but players (population.h).
+    bool emptyWorld = true;                  // empty_world=0: no population sphere, the vehicle generators left on
+    // The server going quiet (netlost.h).
+    int connLostAfterMs = 3000;              // conn_lost_after: seconds of silence before the box shows (0: never)
+    int connLostSeconds = 15;                // conn_lost_countdown: seconds the box counts down before we disconnect
+    bool connLostQuit = false;               // conn_lost_quit=1: the game closes at 0, as elaaabozak's VI-MP does
+    // Blows that hurt (combat.h, combatsync.h).
+    bool meleeBlame = true;                  // melee_blame=0: a punch needs the game's damage record, as before
+    int meleeReact = 1;                      // melee_react=1: a blow taken is felt (a cry, a small push); 0 nothing
+    // Weapons on the ground (drops.h).
+    bool logUpload = true;                   // log_upload=0: our log is not offered to servers that keep them
+    bool weaponDropSync = true;              // weapon_drop_sync=0: no weapons dropped or picked up between players
+    bool weaponDropOnDeath = true;           // weapon_drop_on_death=0: dying drops nothing
+    int weaponDropKey = 0;                   // weapon_drop_key: lets the weapon in hand go (none by default)
+    int weaponPickupKey = 'E';               // weapon_pickup_key: picks up the weapon at our feet (none: off)
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -210,6 +266,19 @@ int keyByName(std::string k) {
     return 0;
 }
 namespace phone { bool command(const std::string& line); }
+bool gameInFront();
+namespace drops {  // drops.h
+void hello();
+void reset();
+bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
+void step(Ped me, uint64_t now);
+}
+namespace logsend {  // below, after drops.h
+void hello();
+void reset();
+bool onBlob(uint8_t kind, uint64_t now);
+void step(uint64_t now);
+}
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
 namespace newcars {  // pendingguard.h
@@ -404,7 +473,13 @@ void loadSettings() {
     g_cfg.voiceHud = iniString("voice_hud", "1") != "0";
     g_cfg.voiceTestTone = iniString("voice_test_tone", "0") == "1";
     g_cfg.autotest = iniString("autotest", "0") == "1";
-    g_cfg.observe = iniString("observe", "0") == "1";
+    g_cfg.observe = iniString("observe",
+#ifdef VIMP_TEST_BUILD
+                              "1"
+#else
+                              "0"
+#endif
+                              ) == "1";
     g_cfg.ragdoll = iniString("ragdoll", "0") == "1";
     g_cfg.carFallback = std::strtoull(iniString("car_fallback", "0xAB8A9425D879B1C4").c_str(), nullptr, 0);
     g_cfg.carClear = static_cast<float>(std::atof(iniString("car_clear", "4").c_str()));
@@ -412,6 +487,9 @@ void loadSettings() {
     g_cfg.carCommand = iniString("car_command", "1") != "0";
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
+    g_cfg.carLeadMs = std::clamp(std::atoi(iniString("car_lead_ms", "80").c_str()), 0, 250);
+    g_cfg.carAirPose = iniString("car_air", "pose") != "gravity";
+    g_cfg.carLeadPastMs = std::clamp(std::atoi(iniString("car_lead_past_ms", "60").c_str()), 0, 250);
     g_cfg.carSnapLift = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift", "0.3").c_str())), 0.0f, 1.0f);
     g_cfg.carSnapLiftMoving = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift_moving", "0.05").c_str())), 0.0f, 1.0f);
     g_cfg.placeOffset = iniString("place_offset", "0") == "1";
@@ -441,7 +519,6 @@ void loadSettings() {
     }
     g_cfg.leadMs = std::atoi(iniString("lead_ms", "700").c_str());
     g_cfg.forceGait = iniString("force_gait", "0") == "1";
-    g_cfg.nudge = static_cast<float>(std::atof(iniString("nudge", "0").c_str()));
     g_cfg.retaskDeg = static_cast<float>(std::atof(iniString("retask_deg", "0").c_str()));
     g_cfg.minRate = static_cast<float>(std::atof(iniString("min_rate", "0.8").c_str()));
     g_cfg.taskMs = std::atoi(iniString("task_ms", "0").c_str());
@@ -472,10 +549,36 @@ void loadSettings() {
     {
         bool all = iniString("stance_sync", "0") == "1";
         g_cfg.downSync = iniString("down_sync", all ? "1" : "0") == "1";
-        g_cfg.duckSync = iniString("duck_sync", all ? "1" : "0") == "1";
+        g_cfg.duckSync = iniString("duck_sync", "1") == "1";
+        g_cfg.duckMoving = iniString("duck_moving", "0") == "slide";  // on by default now (a crouched sender's copy ducks)
+        (void)all;
         g_cfg.climbSync = iniString("climb_sync", all ? "1" : "0") == "1";
     }
-    g_cfg.meleeSync = iniString("melee_sync", "0") == "1";
+    // On by default since 0.2.7-beta.5 (punches were not shown at all), with copy_hit_guard: the copy's own blows
+    // take nothing from us, only its player's real hits (HURT) do.
+    g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
+    g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
+    g_cfg.meleeAtUs = iniString("melee_at_us", "0") == "1";
+    g_cfg.respawnMs = std::clamp(std::atoi(iniString("respawn_ms", "400").c_str()), 0, 1500);
+    g_cfg.copyHealthFloor = std::clamp(std::atoi(iniString("copy_health_floor", "100").c_str()), 0, 200);
+    g_cfg.playerBlips = iniString("player_blips", "1") != "0";
+    g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
+    g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
+    g_cfg.connLostAfterMs = std::max(0, std::min(60, std::atoi(iniString("conn_lost_after", "3").c_str()))) * 1000;
+    g_cfg.connLostSeconds = std::max(1, std::min(300, std::atoi(iniString("conn_lost_countdown", "15").c_str())));
+    g_cfg.connLostQuit = iniString("conn_lost_quit", "0") == "1";
+    g_cfg.meleeBlame = iniString("melee_blame", "1") != "0";
+    g_cfg.meleeReact = iniString("melee_react", "1") == "0" ? 0 : 1;
+    g_cfg.weaponDropSync = iniString("weapon_drop_sync", "1") != "0";
+    g_cfg.logUpload = iniString("log_upload", "1") != "0";
+    g_cfg.weaponDropOnDeath = iniString("weapon_drop_on_death", "1") != "0";
+    g_cfg.weaponDropKey = keyByName(iniString("weapon_drop_key", "none"));
+    g_cfg.weaponPickupKey = keyByName(iniString("weapon_pickup_key", "E"));
+    {
+        std::string dd = iniString("duck_detect", "ducking");
+        g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
+        g_cfg.duckHeight = static_cast<float>(std::atof(iniString("duck_height", "0.70").c_str()));
+    }
     {
         std::string cc = iniString("car_controls", "0");
         g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
@@ -483,6 +586,8 @@ void loadSettings() {
     g_cfg.carControlsSend = iniString("car_controls_send", "1") != "0";
     g_cfg.pad = iniString("pad", "");
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
+    g_cfg.jackSync = iniString("jack_sync", "1") != "0";
+    g_cfg.jackedLeave = std::atoi(iniString("jacked_leave", "0").c_str());
     {
         std::string pg = iniString("pending_guard", "1");
         g_cfg.pendingGuard = pg == "0" ? 0 : pg == "watch" ? 2 : 1;
@@ -492,24 +597,40 @@ void loadSettings() {
     g_cfg.vehParts = iniString("veh_parts", "1") != "0";
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
+    g_cfg.vehPaint = iniString("veh_paint", "1") != "0";
+    g_cfg.vehSiren = iniString("veh_siren", "0") == "1";
     g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
+    g_cfg.weaponGiveInternal = iniString("weapon_give_internal", "1") != "0";
     g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.outfitBody = std::clamp(std::atoi(iniString("outfit_body", "1").c_str()), 0, 2);
     g_cfg.outfitAllow = iniString("outfit_allow", "1") != "0";
+    g_cfg.outfitMode = std::clamp(std::atoi(iniString("outfit_mode", "0").c_str()), 0, 2);
     g_cfg.copyTarget = iniString("copy_target", "1") != "0";
     g_cfg.damageSync = iniString("damage_sync", "1") != "0";
+    g_cfg.damageByMe = std::clamp(std::atoi(iniString("damage_by_me", "1").c_str()), 0, 2);
     g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
     g_cfg.shotSync = iniString("shot_sync", "1") != "0";
+    g_cfg.shotVehicle = iniString("shot_vehicle", "1") != "0";
     g_cfg.deathSync = iniString("death_sync", "1") != "0";
+    g_cfg.aimSync = iniString("aim_sync", "1") != "0";
+    g_cfg.aimExtrapMs = std::clamp(std::atoi(iniString("aim_extrap_ms", "80").c_str()), 0, 250);
+    g_cfg.shotTask = iniString("shot_task", "0") == "1";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
-    g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
+    g_cfg.delayMs = std::atoi(iniString("delay_ms", "70").c_str());
     g_cfg.adaptiveDelay = iniString("adaptive_delay", "1") != "0";
     g_cfg.delayMaxMs = std::max(g_cfg.delayMs, std::atoi(iniString("delay_max_ms", "400").c_str()));
+    g_cfg.delayStallMs = std::max(0, std::atoi(iniString("delay_stall_ms", "150").c_str()));
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
     // The test bench (the mirror, the probe, the autotest...) only with dev=1 (or VIMP_DEV=1): an old vimp.ini
     // from the tests must not put a copy of us in a normal game.
-    g_cfg.dev = iniString("dev", "0") == "1";
+    g_cfg.dev = iniString("dev",
+#ifdef VIMP_TEST_BUILD
+                          "1"
+#else
+                          "0"
+#endif
+                          ) == "1";
     if (!g_cfg.dev) {
         std::string off;
         auto drop = [&](bool& on, const char* what) { if (on) { off += std::string(" ") + what; on = false; } };
@@ -527,7 +648,13 @@ void loadSettings() {
     logf("settings: server %s, name '%s', model 0x%016llX, move %s, delay %d ms%s", g_cfg.server.c_str(),
          g_cfg.name.c_str(), static_cast<unsigned long long>(g_cfg.model), follow::name(g_cfg.move),
          g_cfg.delayMs, g_cfg.adaptiveDelay ? (" (adaptive, up to " + std::to_string(g_cfg.delayMaxMs) + " ms)").c_str() : "");
-    logf("build: vimp.asi commit %s, built %s %s; log %s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str());
+    logf("build: vimp.asi commit %s, built %s %s; log %s%s", VIMP_COMMIT, __DATE__, __TIME__, g_logName.c_str(),
+#ifdef VIMP_TEST_BUILD
+         "; test build (dev/observe default on, mirror off)"
+#else
+         ""
+#endif
+    );
     logf("options: players_only %d, car_command %d, car_fallback 0x%llX, car_clear %.1f, car_snap %.1f, car_pull %.1f, "
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
          (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
@@ -539,13 +666,18 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, (int)g_cfg.enterKeep, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
-    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
-         "weapon_give %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
+    logf("jack options: jack_sync %d, jacked_leave %d", (int)g_cfg.jackSync, g_cfg.jackedLeave);
+    logf("duck options: duck_detect %s, duck_height %.2f",
+         g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight);
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, veh_paint %d, veh_siren %d, car_controls_send %d, "
+         "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d, outfit_mode %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
-         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
-    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d, death_sync %d", (int)g_cfg.copyTarget,
-         (int)g_cfg.damageSync, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync);
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.vehPaint, (int)g_cfg.vehSiren,
+         (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
+         (int)g_cfg.weaponGiveInternal,
+         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow, g_cfg.outfitMode);
+    logf("pvp options: copy_target %d, damage_sync %d, damage_by_me %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d",
+         (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.damageByMe, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -598,7 +730,29 @@ void sendMsg(const Writer& w) {
 
 // ---- state --------------------------------------------------------------------------------------
 
+// Why another player's shot was not shown here (combatsync.h), counted per copy.
+enum ShotSkip : uint8_t { SKIP_OFF, SKIP_NO_COPY, SKIP_DEAD, SKIP_VEHICLE, SKIP_BAD, SKIP_TOO_SOON, SKIP_LATE, SKIP_N };
+const char* const kShotSkipName[SKIP_N] = {"shot_sync off", "no copy here", "copy dead", "copy in a vehicle", "bad target",
+                                           "under 40 ms after the last", "over 2 s late"};
+
+// What became of another player's weapon, aim and shots on its copy here: in all, and since the last report to the
+// server (the ...New fields; syncreport.h).
+struct SyncCounts {
+    uint32_t got = 0, shown = 0, skipped = 0, fromHand = 0;  // its SHOOT events: arrived, shown, not shown, shown from the gun hand
+    uint32_t skipWhy[SKIP_N] = {};
+    uint32_t gotNew = 0, shownNew = 0, skippedNew = 0;
+    uint32_t outfitWant = 0, outfitHave = 0, outfitMiss = 0;  // last outfit verify (Kerosene-style 1:1)
+    uint32_t shotT = 0, lastShotT = 0;                        // the shot being played and the last one shown (their player's clock)
+    uint32_t aimOrders = 0, aimFailed = 0, aimEnds = 0, gunMisses = 0;
+    uint32_t aimFailedNew = 0;
+    bool gunMiss = false;
+    uint32_t held = 0;                                        // what the copy held at the last report
+    bool compared = false;
+    uint64_t said = 0;                                        // the summary line last written (a sum of the counts)
+};
+
 struct Remote {
+    SyncCounts sync;
     std::string name;
     uint64_t model = 0;
     uint64_t nextTaskCheck = 0;  // task_check
@@ -637,6 +791,8 @@ struct Remote {
     bool aiming = false;
     float aimAt[3] = {};  // where it aims (the weapon node's 21-byte form), and when that came
     uint64_t aimAtWhen = 0;
+    float aimPrev[3] = {};     // the aim point before the last (for aim_extrap_ms)
+    uint64_t aimPrevWhen = 0;
     uint64_t weaponTried = 0;  // the weapon last put in the ped's hand
     arm::State arm;            // weapon_give: what its ped was given and holds (weaponsync.h), for ped armPed
     Ped armPed;
@@ -644,6 +800,11 @@ struct Remote {
     bool dead = false, haveHealth = false;
     uint64_t lastShot = 0;
     int shotsLogged = 0;
+    float shotAt[3] = {};      // where its last shot went and when (aimsync.h: the copy keeps its weapon up at it)
+    uint64_t shotAtWhen = 0;
+    aim::State aimState;       // aim_sync: the aim order its ped has, for ped aimPed
+    Ped aimPed;
+    uint64_t aimCheckAt = 0;   // when to look whether the gun task took
     int jumpWay = -1;          // the way of the jump playing now
     follow::State follow;      // walk orders and standing (follow.h)
     float prevZ = 0;
@@ -674,6 +835,9 @@ struct Remote {
     uint64_t diagLast = 0;
     uint64_t carSince = 0, carPrevT = 0;
     float carPrevZ = 0;
+    uint64_t carAirSince = 0;             // car_air: off its wheels since (0: on them)
+    int carBoat = -1;                     // car_air: its model is a boat (-1 not asked)
+    int carAirN = 0;                      // frames its height followed its pose (for the log)
     bool carPlaced = false;
     bool carStill = false;  // at rest at its pose: left to its own physics (driveVehicle; hysteresis)
     // Animation sync (animsync.h).
@@ -687,6 +851,7 @@ struct Remote {
     uint64_t stanceAt = 0, fallSince = 0, duckRenew = 0;
     uint8_t prevMotion = 0;
     anim::Melee melee;                 // its last EVENT_MELEE
+    bool meleeFacedSaid = false;       // melee_at_us=0: "faces us" logged for this fight
     bool meleeOn = false;
     uint64_t meleeAt = 0, meleeTasked = 0;
     anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
@@ -695,6 +860,9 @@ struct Remote {
     jitter::Delay delay;
     bool stale = false;                // no news for 5 s: its copy is gone, its record kept until news comes again
     uint64_t staleSince = 0;
+    // player_blips (blips.h): the map blip on its copy, and the copy it is on.
+    int blip = 0;
+    Ped blipPed;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -755,6 +923,12 @@ std::string gaitMatrix(const MirrorStats& m, const MirrorStats* base = nullptr, 
 int g_myId = -1;
 // When the server last sent us something of the game (a welcome, a snapshot, a player's details).
 uint64_t g_lastFromServer = 0;
+// The connection-lost box (netlost.h): when the server last sent anything at all (a pong too), whether it ever let us
+// in since we started (or since we last left), and the countdown.
+uint64_t g_lastHeard = 0;
+bool g_everJoined = false;
+netlost::Watch g_lost;
+uint64_t g_lostAt = 0;  // when we left at the end of the countdown (the box stays a while)
 std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
 std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
@@ -784,6 +958,8 @@ uint16_t g_nodeVersion = 0;
 std::map<uint16_t, uint16_t> g_controlsVersion;
 int32_t g_sentVeh = -1;            // the VEHICLE node last sent: net << 8 | seat (-1: send again)
 uint64_t g_sentWeapon = ~0ull;     // weapon | aiming << 63
+aim::OwnAim g_ownAim;              // our aim flag as it is sent
+struct OwnShots { uint32_t sent = 0, sentNew = 0, capped = 0; } g_ownShots;  // our SHOOT events (syncreport.h)
 int32_t g_sentHealth = INT32_MIN;  // health | dead << 16
 uint64_t g_lastHealthSent = 0, g_lastShotSent = 0;
 uint8_t g_lastLocalFlags = 0;
@@ -809,10 +985,13 @@ jitter::ClockSlew g_shownClock;
 uint32_t sharedNow(uint64_t now) { return g_shownClock.have ? g_shownClock.serverNow(now) : g_clock.serverNow(now); }
 // How late each sender's newest poses come, by the player whose game drives the entity (its car shares it).
 std::map<uint16_t, jitter::Lateness> g_lateness;
+// How long after the pass before this one began (ms): poses read after a pause of ours waited for us (delay_stall_ms).
+uint64_t g_passGap = 0;
 jitter::Params jitterParams() {
     jitter::Params k;
     k.minMs = g_cfg.delayMs;
     k.maxMs = std::max(g_cfg.delayMs, g_cfg.delayMaxMs);
+    k.stallMs = g_cfg.delayStallMs;
     return k;
 }
 
@@ -842,6 +1021,10 @@ bool applyNode(Remote& rm, uint8_t node, const std::vector<uint8_t>& d) {
         std::memcpy(&rm.weapon, d.data(), 8);
         rm.aiming = d.size() > 8 && (d[8] & 1);
         if (d.size() >= 21) {
+            if (rm.aimAtWhen) {
+                std::memcpy(rm.aimPrev, rm.aimAt, 12);
+                rm.aimPrevWhen = rm.aimAtWhen;
+            }
             std::memcpy(rm.aimAt, d.data() + 9, 12);
             rm.aimAtWhen = nowMs();
         }
@@ -925,7 +1108,15 @@ struct SeatAsk {
     uint64_t at = 0;
     bool refused = false;      // to act on in the next frame (we need our ped)
     uint64_t refusedAt = 0;
+    bool jack = false;         // asked to take it from the player in it (jack_sync)
 } g_seatAsk;
+// jack_sync: we pull another player's copy out of a seat. Until `until` its VEHICLE node may still name that seat
+// (its game is getting it out): its copy is not put back in.
+struct JackHold { uint16_t net = 0; int8_t seat = 0; uint16_t victim = 0; uint64_t until = 0; } g_jackHold;
+// The jack guard's old way (a free seat) for this vehicle and seat until then: the server refused our jack.
+struct JackRefused { Vehicle veh; int seat = -3; uint64_t until = 0; } g_jackRefused;
+// Another player took our seat (KIND_SEAT, SEAT_JACKED): our ped gets out in the next frame.
+struct Jacked { uint16_t net = 0; int8_t seat = 0; uint16_t by = 0; bool due = false; } g_jacked;
 // The last time our own code stopped us getting into a car (seatStep on a refusal, the jack guard): for the line
 // "seat: enter cancelled ..." to say who did it.
 const char* g_enterStopBy = nullptr;
@@ -1124,6 +1315,8 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
         rm.firstSeen = rm.lastSeen = now;
         rm.carPlaced = true;  // it is where it is: steered from here, not put back at once
         rm.carPrevT = 0;
+        rm.carBoat = -1;
+        rm.carAirSince = 0;
         setState(net, rm, "made (was ours, now #" + std::to_string(owner) + "'s)", now);
         logf("owner: our vehicle %u (entity %u) is driven by %s now: we draw it from the network", mineLocal, net,
              owner ? ("#" + std::to_string(owner)).c_str() : "no one (the server keeps it still)");
@@ -1133,6 +1326,14 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
 
 // The server says who sits in a seat, or refuses one we asked for.
 void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t now) {
+    if (result == 4) {  // SEAT_JACKED: `player` took our seat
+        g_jacked = Jacked{net, seat, player, true};
+        logf("seat: player %u took our seat %d of vehicle %u (a jack): we get out", player, seat, net);
+        auto it = g_remotes.find(player);
+        std::string who = it != g_remotes.end() ? it->second.name : "#" + std::to_string(player);
+        kit::chatLine("seat", (who + " took your seat").c_str(), kit::kSun);
+        return;
+    }
     if (result != 0) {
         const char* why = result == 1 ? "taken" : result == 2 ? "too far from it" : "no such vehicle";
         logf("seat: seat %d of vehicle %u refused: %s%s", seat, net, why,
@@ -1330,6 +1531,26 @@ void seatStep(Ped me, uint64_t now) {
         return;
     }
     enterWatch(me, now, v, seat, inCar);
+    if (g_jacked.due) {
+        g_jacked.due = false;
+        Vehicle mine = vehicleFor(g_jacked.net);
+        if (mine.valid() && PED::IS_PED_IN_VEHICLE(me, mine, FALSE, FALSE, FALSE)) {
+            TASK::TASK_LEAVE_VEHICLE(me, mine, g_cfg.jackedLeave, Entity{}, 0, 0);
+            noteEnterStop("seatStep: another player took our seat");
+            logf("seat: getting out of vehicle %u (seat %d taken by #%u), flags %d", g_jacked.net, g_jacked.seat, g_jacked.by,
+                 g_cfg.jackedLeave);
+        } else {
+            logf("seat: vehicle %u: seat %d taken by #%u, and we are not in it here", g_jacked.net, g_jacked.seat, g_jacked.by);
+        }
+    }
+    if (g_seatAsk.refused && g_seatAsk.jack) {
+        // Our jack was refused (jacking off, or an older server): the jack guard sends us to a free seat instead.
+        g_seatAsk.refused = false;
+        g_jackRefused = JackRefused{vehicleFor(g_seatAsk.net), g_seatAsk.seat, now + 5000};
+        g_jackHold = JackHold{};
+        logf("seat: our jack of seat %d of vehicle %u was refused: the jack guard's way (a free seat)", g_seatAsk.seat, g_seatAsk.net);
+        return;
+    }
     if (g_seatAsk.refused) {
         g_seatAsk.refused = false;
         Vehicle asked = vehicleFor(g_seatAsk.net);
@@ -1462,6 +1683,10 @@ void onItem(const Item& it, uint64_t now) {
             }
             else if (csync::onBlob(it.blobKind, body, now)) {
             }
+            else if (drops::onBlob(it.blobKind, body, now)) {
+            }
+            else if (logsend::onBlob(it.blobKind, now)) {
+            }
             else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
@@ -1470,7 +1695,20 @@ void onItem(const Item& it, uint64_t now) {
         auto f = g_remotes.find(it.net);
         if (f == g_remotes.end()) break;
         f->second.events.push_back({it.t, it.event, it.data});
-        while (f->second.events.size() > 32) f->second.events.pop_front();
+        if (it.event == EVENT_SHOOT) {
+            ++f->second.sync.got;
+            ++f->second.sync.gotNew;
+        }
+        while (f->second.events.size() > 32) {
+            // More than its copy plays (no copy here, or it is not driven): the oldest goes, counted if it is a shot.
+            if (f->second.events.front().kind == EVENT_SHOOT) {
+                SyncCounts& sc = f->second.sync;
+                ++sc.skipped;
+                ++sc.skippedNew;
+                ++sc.skipWhy[SKIP_NO_COPY];
+            }
+            f->second.events.pop_front();
+        }
         break;
     }
     default:
@@ -1588,6 +1826,7 @@ void voiceFrame(Ped me, uint64_t now, bool focused) {
 
 void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     if (n < 3 || b[0] != 'V' || b[1] != 'M') return;
+    g_lastHeard = now;
     if (b[2] == 13 /* INFO_REPLY */) return freeroam::onInfo(b, n);
     if (b[2] == voice::kVoiceFrom) {
         Reader v{b + 3, n - 3};
@@ -1619,6 +1858,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             }
         }
         g_lastFromServer = now;
+        g_everJoined = true;
         g_connecting.clear();
         if (g_myId != id) {
             g_myId = id;
@@ -1635,6 +1875,8 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_vehInfo.clear();
             sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
             csync::hello();                      // KIND_HELLO_COMBAT: we report hits and take hurts
+            drops::hello();                      // KIND_HELLO_DROPS: weapons on the ground
+            logsend::hello();                    // KIND_HELLO_LOGS: we can send our log
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -1719,7 +1961,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         }
         // How late each sender's newest pose came (adaptive_delay): once per snapshot, the newest only (the ones
         // before it in the same snapshot waited at the server for its tick, which the next pose will not).
-        if (g_clock.have) {
+        if (g_clock.have && !jitter::ownStall(g_passGap, jitterParams())) {
             uint32_t sn = sharedNow(now);
             jitter::Params k = jitterParams();
             for (int i = 0; i < newerN; ++i) {
@@ -1740,7 +1982,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     }
     case ACK: {
         uint32_t upto = r.get<uint32_t>(), mask = r.get<uint32_t>();
-        if (r.ok) g_relSend.onAck(upto, mask);
+        if (r.ok) g_relSend.onAck(upto, mask, now);
         break;
     }
     default:
@@ -1786,8 +2028,8 @@ void delayStep(Remote& rm, uint64_t now) {
     rm.delay.step(target, now, k);
 }
 
-// The pose at timeline time `t`: between the samples around it, or the last one carried
-// forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs.
+// The pose at timeline time `t`: between the samples around it (on a Hermite curve with interp=hermite, interp.h), or
+// the last one carried forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs with interp=linear.
 bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
     if (rm.samples.empty()) return false;
     const auto& last = rm.samples.back();
@@ -1809,10 +2051,14 @@ bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
             int32_t span = tdiff(b.first, a.first);
             float f = static_cast<float>(tdiff(t, a.first)) / static_cast<float>(span > 0 ? span : 1);
             out = b.second;
-            for (int k = 0; k < 3; ++k) {
-                out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
-                out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
-            }
+            // interp=hermite: a curve through both poses with their velocities (interp.h); a span it does not trust,
+            // and interp=linear, straight.
+            if (!g_cfg.interpHermite || !interp::hermite(a.second.pos, a.second.vel, b.second.pos, b.second.vel,
+                                                         static_cast<float>(span) / 1000.0f, f, out.pos, out.vel))
+                for (int k = 0; k < 3; ++k) {
+                    out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
+                    out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
+                }
             out.heading = angleLerp(a.second.heading, b.second.heading, f);
             out.rot[0] = angleLerp(a.second.rot[0], b.second.rot[0], f);
             out.rot[1] = angleLerp(a.second.rot[1], b.second.rot[1], f);
@@ -1868,6 +2114,61 @@ std::string flagText(uint8_t f) {
     if (f & F_SWIM) s += "+nada";
     if (f & F_CLIMB) s += "+trepa";
     return s;
+}
+
+// ---- crouching: which native tells it in this build ------------------------------------------------------------
+// IS_PED_DUCKING's name is only inferred in the native table, and in a session (23:08) it never said we crouched.
+// Every change of it, of GET_PED_CROUCH_MOVEMENT (also inferred) and of our height above the ground goes to the log
+// ("crouch: ..."), so one crouch in a game shows which one moves. duck_detect picks what sets the ducking flag:
+// ducking (default, as before), crouch (also GET_PED_CROUCH_MOVEMENT not 0) or height (on foot, below duck_height).
+bool guardedCrouchMove(Ped me, int& out) {
+    __try {
+        out = vh::invoke<int>(0x294D59B6750719B8ull, me, 0);  // GET_PED_CROUCH_MOVEMENT
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedHeightAboveGround(Ped me, float& out) {
+    __try {
+        out = vh::invoke<float>(0x5F709C16F2C4A451ull, me, FALSE);  // GET_ENTITY_HEIGHT_ABOVE_GROUND
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint8_t duckWatch(Ped me, uint8_t f, uint64_t now) {
+    static bool crouchBroken = false, heightBroken = false;
+    static int lastDuck = -1, lastCrouch = -12345, lines = 0;
+    static float lastH = -1;
+    static uint64_t lastLine = 0;
+    int crouch = 0;
+    bool haveCrouch = false;
+    if (!crouchBroken) {
+        haveCrouch = guardedCrouchMove(me, crouch);
+        if (!haveCrouch) {
+            crouchBroken = true;
+            logf("crouch: GET_PED_CROUCH_MOVEMENT failed (guarded): not read again");
+        }
+    }
+    float h = -1;
+    if (!heightBroken && !guardedHeightAboveGround(me, h)) {
+        heightBroken = true;
+        h = -1;
+        logf("crouch: GET_ENTITY_HEIGHT_ABOVE_GROUND failed (guarded): not read again");
+    }
+    bool onFoot = !(f & (F_VEHICLE | F_JUMP | F_FALL | F_CLIMB | F_SWIM));
+    bool duck = (f & F_DUCK) != 0;
+    bool changed = static_cast<int>(duck) != lastDuck || (haveCrouch && crouch != lastCrouch) ||
+                   (onFoot && h > 0 && std::fabs(h - lastH) > 0.15f);
+    if (changed && lines < 80 && now - lastLine >= 200) {
+        ++lines;
+        lastLine = now;
+        logf("crouch: IS_PED_DUCKING %d, GET_PED_CROUCH_MOVEMENT %d%s, height above ground %.2f m, %s%s", (int)duck, crouch,
+             haveCrouch ? "" : " (not read)", h, flagText(f).c_str(), lines == 80 ? " (last crouch line)" : "");
+        lastDuck = duck;
+        lastCrouch = crouch;
+        lastH = h;
+    }
+    if (onFoot && g_cfg.duckDetect == 1 && haveCrouch && crouch != 0) f |= F_DUCK;
+    if (onFoot && g_cfg.duckDetect == 2 && h > 0.05f && h < g_cfg.duckHeight) f |= F_DUCK;
+    return f;
 }
 
 // Models the game would not make this session: spawnPed holds the script up to 300 frames
@@ -1990,7 +2291,24 @@ void feedMirror(uint64_t now, Pose p, uint64_t model) {
 }
 
 // ---- remote peds --------------------------------------------------------------------------------
+// REMOVE_BLIP takes the address of the variable that holds the blip, and clears it (a cell of our own).
+bool guardedRemoveBlip(int blip) {
+    alignas(16) int64_t cell[8] = {blip};
+    __try {
+        vh::invoke<void>(0xB8555AB50D3C3625ull, reinterpret_cast<Any>(cell));  // REMOVE_BLIP
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// The map blip on a copy (blips.h), taken off before the copy goes.
+void dropBlip(Remote& rm) {
+    if (rm.blip) guardedRemoveBlip(rm.blip);
+    rm.blip = 0;
+    rm.blipPed = Ped{};
+}
+
 void deletePed(Remote& rm) {
+    dropBlip(rm);
     if (!rm.spawned) return;
     if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(rm.ped, TRUE, TRUE);
@@ -2294,6 +2612,8 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     }
     rm.carPlaced = false;  // put at its pose at once on the first frame (driveVehicle)
     rm.carPrevT = 0;
+    rm.carBoat = -1;
+    rm.carAirSince = 0;
     rm.spawnFails = 0;
     newcars::made(v);
     setState(id, rm, "made", after);
@@ -2309,6 +2629,18 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
 
 // A remote vehicle: placed on its timeline every frame (position, pitch, roll, heading), with its
 // velocity so it moves between placings.
+// car_lead_ms: a car is steered by its velocity and its physics smooths its way, so it needs no pose on both sides of
+// its moment: it aims car_lead_ms past the time the others are shown at, never more than car_lead_past_ms past its
+// newest pose (a car carried on by its velocity). At 30 m/s each 10 ms is 30 cm nearer where its driver is.
+uint32_t carTime(const Remote& rm, uint64_t now) {
+    uint32_t rt = renderTime(rm, now);
+    if (g_cfg.carLeadMs <= 0 || rm.localClock || rm.samples.empty()) return rt;
+    uint32_t t = rt + static_cast<uint32_t>(g_cfg.carLeadMs);
+    uint32_t cap = rm.samples.back().first + static_cast<uint32_t>(g_cfg.carLeadPastMs);
+    if (tdiff(t, cap) > 0) t = cap;
+    return tdiff(t, rt) > 0 ? t : rt;
+}
+
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         logf("vehicle %u: the game removed our copy; creating it again", id);
@@ -2318,7 +2650,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         return;
     }
     Pose p;
-    if (!poseAt(rm, renderTime(rm, now), p)) return;
+    if (!poseAt(rm, carTime(rm, now), p)) return;
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
     float err = std::sqrt(dx * dx + dy * dy + dz * dz), errH = std::sqrt(dx * dx + dy * dy);
@@ -2393,6 +2725,18 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         // Its own fall or climb, from its height last frame (this build has no GET_ENTITY_VELOCITY in our table).
         float own = rm.carPrevT && now > rm.carPrevT ? (cur.z - rm.carPrevZ) * 1000.f / static_cast<float>(now - rm.carPrevT) : 0.f;
         vz = std::fabs(dz) > 1.0f ? p.vel[2] + dz * pull : wheels ? own : own - 9.8f * 0.033f;  // near: its wheels, else gravity
+        // car_air=pose: a helicopter, a plane or a boat is never on its wheels, and our gravity each frame sank its
+        // copy until a metre off, then pulled it back up: it bobbed a metre under its driver's. Off its wheels over
+        // 0.5 s (no car's jump is cut short by that), or a boat: its height follows the pose's. gravity: as before.
+        if (g_cfg.carAirPose) {
+            if (rm.carBoat < 0) rm.carBoat = vh::invoke<BOOL>(0xA48BC4EA86630383ull, static_cast<uint32_t>(modelOf(rm.ped))) ? 1 : 0;  // IS_THIS_MODEL_A_BOAT
+            if (wheels) rm.carAirSince = 0;
+            else if (!rm.carAirSince) rm.carAirSince = now;
+            if (rm.carBoat == 1 || (rm.carAirSince && now - rm.carAirSince > 500)) {
+                vz = p.vel[2] + std::clamp(dz * pull, -6.0f, 6.0f);
+                ++rm.carAirN;
+            }
+        }
         // Beta 4c: moving, the copy rode about 8 cm lower than its driver's car (a wheel sunk in the road): on its
         // wheels nothing took it to its pose's height. Now a gentle pull there, 2/s and 1 m/s at most, past 5 cm.
         if (std::fabs(dz) <= 1.0f && wheels && std::fabs(dz) > 0.05f) vz += std::clamp(dz * g_cfg.carLift, -1.0f, 1.0f);
@@ -2427,6 +2771,9 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
              "%d put back at once; %.1f m/s; on all wheels %d%%, left alone (still) %d%%, rotation written %d%%",
              id, cs.errSum / cs.n, cs.errMax, cs.aglSum / cs.n, cs.aglMax, cs.poseAglSum / cs.n, cs.snaps, speed,
              cs.wheels * 100 / cs.n, cs.still * 100 / cs.n, cs.rotSet * 100 / cs.n);
+        if (rm.carAirN)
+            logf("car %u: height as its pose's %d frames (car_air=pose: %s)", id, rm.carAirN, rm.carBoat == 1 ? "a boat" : "off its wheels");
+        rm.carAirN = 0;
         cs = {};
         rm.carSince = now;
     }
@@ -2490,6 +2837,9 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
     }
     showAgain(id, rm);
     Entity in = pedInSeat(v, rm.seat);
+    // We are pulling it out of that seat (jack_sync): its VEHICLE node is late, it is not put back in.
+    if (g_jackHold.victim == id && g_jackHold.net == rm.vehNet && g_jackHold.seat == rm.seat && now < g_jackHold.until && in != rm.ped)
+        return true;
     if (in != rm.ped && now - rm.lastSeatTry > 1000) {
         bool first = rm.lastSeatTry == 0;
         rm.lastSeatTry = now;
@@ -2885,6 +3235,7 @@ void mirrorReport(uint64_t now) {
     m.since = now;
 }
 
+
 uint64_t currentWeapon(Ped me);
 void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
 void pushControls(uint16_t net, const std::vector<uint8_t>& data);
@@ -2897,7 +3248,10 @@ namespace {
 #include "vehsync.h"
 #include "weaponsync.h"
 #include "outfitsync.h"
+#include "aimsync.h"
 #include "combatsync.h"
+#include "blips.h"
+#include "syncreport.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -2913,6 +3267,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         return;
     }
     if (csync::holdDead(id, rm)) return;  // death_sync: a dead player's copy lies where it fell
+    // death_sync: a copy dead here while its player lives is made again soon (respawn_ms); a dead ped is not moved by
+    // placing it, and was "placed" every frame meanwhile (41 lines at 300 m off, 12-12 11:34).
+    if (g_cfg.deathSync && id != kMirrorId && rm.kind == ENTITY_PLAYER && ENTITY::IS_ENTITY_DEAD(rm.ped)) return;
     Pose p;
     if (!poseAt(rm, renderTime(rm, now), p)) return;
     if (!remoteOrdersOk(id, rm, now)) {
@@ -3007,7 +3364,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     while (!rm.events.empty() && tdiff(rt, rm.events.front().t) >= 0) {
         auto ev = rm.events.front();
         rm.events.pop_front();
-        if (tdiff(rt, ev.t) > 2000) continue;
+        if (tdiff(rt, ev.t) > 2000) {
+            if (ev.kind == EVENT_SHOOT) csync::shotSkipped(id, rm, SKIP_LATE);
+            continue;
+        }
         ++rm.eventsPlayed;
         if (ev.kind == EVENT_JUMP) jumpNow = true;
         if (ev.kind == anim::EVENT_MELEE) meleeEvent(id, rm, ev.data, now);
@@ -3016,7 +3376,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             if (ev.data.size() >= 12) {
                 float at[3];
                 std::memcpy(at, ev.data.data(), 12);
+                rm.sync.shotT = ev.t;
                 csync::shotPlay(id, rm, at, now);  // shot_sync: a bullet of 0 damage from the copy
+            } else if (id != kMirrorId && rm.kind == ENTITY_PLAYER) {
+                csync::shotSkipped(id, rm, SKIP_BAD);
             }
             if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) ++g_mtotal.shotsIn;
             if (rm.shotsLogged++ < 20 && ev.data.size() >= 12) {
@@ -3104,7 +3467,6 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     fk.maxRate = g_cfg.maxRate;
     fk.minRate = g_cfg.minRate;
     if (g_cfg.taskMs > 0) fk.taskEveryMs = static_cast<uint32_t>(g_cfg.taskMs);
-    fk.nudgeRate = g_cfg.nudge;
     fk.retaskTurnDeg = g_cfg.retaskDeg;
     follow::Target tg{};
     for (int i = 0; i < 3; ++i) {
@@ -3147,19 +3509,23 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         }
     }
     if (o.heading) ENTITY::SET_ENTITY_HEADING(rm.ped, p.heading);
-    if (rm.aiming && rm.weapon && now - rm.aimAtWhen < 1000) {
-        // Aiming: face the aim point (heading in radians in this build, 0 north, counter-clockwise; degrees gave
-        // 156 deg off, 22:08) while not walking.
-        Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
-        float want = std::atan2(-(rm.aimAt[0] - c.x), rm.aimAt[1] - c.y);
-        float speedNow = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
-        if (g_cfg.aimFace && speedNow < 0.5f) ENTITY::SET_ENTITY_HEADING(rm.ped, want < 0 ? want + 6.2831853f : want);
-        if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) {
-            float d = std::fmod(std::fabs(ENTITY::GET_ENTITY_HEADING(rm.ped) - want) * 57.29578f + 720.0f, 360.0f);
-            if (d > 180.0f) d = 360.0f - d;
-            for (MirrorStats* m : {&g_mstats, &g_mtotal}) {
-                ++m->aimN;
-                m->aimErrSum += d;
+    {
+        // Same target as aim_sync (wants + aim_extrap_ms): body faces it while standing; the weapon task aims too.
+        aim::Input ain;
+        aim::inputFrom(arm::normalize(rm.weapon) != 0, rm.aiming, rm.aimAt, rm.aimAtWhen, rm.shotAt, rm.shotAtWhen, ain);
+        float faceAt[3];
+        if (aim::resolvedAt(ain, rm.aimPrev, rm.aimPrevWhen, now, g_cfg.aimExtrapMs, faceAt)) {
+            Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+            float want = std::atan2(-(faceAt[0] - c.x), faceAt[1] - c.y);
+            float speedNow = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
+            if (g_cfg.aimFace && speedNow < 0.5f) ENTITY::SET_ENTITY_HEADING(rm.ped, want < 0 ? want + 6.2831853f : want);
+            if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) {
+                float d = std::fmod(std::fabs(ENTITY::GET_ENTITY_HEADING(rm.ped) - want) * 57.29578f + 720.0f, 360.0f);
+                if (d > 180.0f) d = 360.0f - d;
+                for (MirrorStats* m : {&g_mstats, &g_mtotal}) {
+                    ++m->aimN;
+                    m->aimErrSum += d;
+                }
             }
         }
     }
@@ -3203,7 +3569,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             rm.follow.lastIssued = 0;  // the next frame gives the real order
         }
     }
-    if (o.task) {
+    // aim_sync: an aiming copy keeps its weapon up; its walk and stand orders become aim orders.
+    bool aimHolds = aimsync::frame(id, rm, o, curA, p.pos[2], now);
+    if (o.task && !aimHolds) {
         // blend_as=speed: give the walk order the speed itself (m/s, a little more while behind), in case
         // this build reads that argument as a speed; gait (default): 1 walk, 2 run, 3 sprint as in GTA V.
         float b = o.blend;
@@ -3214,7 +3582,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         bb(id, "goto", o.goal, b);
         TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(o.goal[0], o.goal[1], o.goal[2]), b, Entity{}, FALSE, 0, g_cfg.anyMeansRange);
     }
-    if (o.stand) {
+    if (o.stand && !aimHolds) {
         bb(id, "stand");
         TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
         TASK::TASK_STAND_STILL(rm.ped, -1);
@@ -3408,6 +3776,55 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
+#include "drops.h"
+
+// Our log to a server that keeps its players' logs (logup.h).
+namespace logsend {
+logup::Sender g_up;
+FILE* g_read = nullptr;  // our own log, read from where it was sent up to
+
+void hello() {
+    g_up = logup::Sender{};
+    if (g_cfg.logUpload) sendBlob(logup::KIND_HELLO_LOGS, {});
+}
+
+void reset() {
+    g_up = logup::Sender{};
+    if (g_read) fclose(g_read);
+    g_read = nullptr;
+}
+
+bool onBlob(uint8_t kind, uint64_t now) {
+    if (kind != logup::KIND_HELLO_LOGS) return false;
+    if (!g_cfg.logUpload || g_up.asked) return true;
+    reset();
+    g_read = _fsopen((g_dir + g_logName).c_str(), "rb", _SH_DENYNO);
+    if (!g_read) {
+        logf("log: this server keeps its players' logs, but %s cannot be read: none sent", g_logName.c_str());
+        return true;
+    }
+    g_up.start(now);
+    logf("log: this server keeps its players' logs: %s is sent to it from its first line (log_upload=0: not)",
+         g_logName.c_str());
+    return true;
+}
+
+void step(uint64_t now) {
+    if (!g_up.asked || !g_read) return;
+    if (g_up.wantsMore()) {
+        char buf[logup::kReadAhead];
+        _fseeki64(g_read, static_cast<int64_t>(g_up.readTo), SEEK_SET);
+        size_t n = fread(buf, 1, sizeof buf, g_read);
+        if (n) g_up.feed(buf, n);
+        clearerr(g_read);  // at its end now; more is written later
+    }
+    // The game's own items first: pieces go only while little waits on the reliable channel.
+    size_t room = g_relSend.pending.size() < 32 ? 4 : 0;
+    g_up.pump(now, room, [](const std::string& piece) {
+        sendBlob(logup::KIND_LOG, std::vector<uint8_t>(piece.begin(), piece.end()));
+    });
+}
+}  // namespace logsend
 #include "settings.h"
 #include "voice_ui.h"
 
@@ -3672,9 +4089,9 @@ uint32_t g_resentSeen = 0;
 // "moving: 1.20 m behind, 0.30 m beside, placed 2, rate 1.35": where a moving copy is against its pose this second.
 std::string moveText(const Remote::MoveStats& m) {
     if (!m.n) return "";
-    char b[128];
-    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n, m.besideSum / m.n,
-                  m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
+    char b[160];
+    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n,
+                  m.besideSum / m.n, m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
     return b;
 }
 
@@ -3730,9 +4147,9 @@ void diagFrame(Ped me, uint64_t now) {
         uint32_t resent = g_relSend.resent - g_resentSeen;
         g_resentSeen = g_relSend.resent;
         if (g_net.got || g_net.sent)
-            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again | ping %d ms | clock %s %lld ms",
+            logf("net: sent %u (%llu B), got %u (%llu B) | reliable: %zu waiting, %u sent again, resend after %llu ms | ping %d ms | clock %s %lld ms",
                  g_net.sent, (unsigned long long)g_net.sentBytes, g_net.got, (unsigned long long)g_net.gotBytes,
-                 g_relSend.pending.size(), resent, g_clock.rttMs, g_clock.have ? "offset" : "not synced",
+                 g_relSend.pending.size(), resent, (unsigned long long)g_relSend.resendAfter(), g_clock.rttMs, g_clock.have ? "offset" : "not synced",
                  (long long)g_clock.offset);
         g_net = {};
     }
@@ -4007,7 +4424,10 @@ void sendStage2(Ped me, uint64_t now) {
     // Weapon in hand, aiming.
     uint64_t weapon = wsync::sendable(me, currentWeapon(me));  // its item hash (weapon_give), 0 for none
     int player = vh::invoke<int>(0x26A8372BB81C7A4Full);                   // GET_PLAYER_INDEX
-    bool aiming = weapon && vh::invoke<BOOL>(0xB41E31626C906982ull, player);  // IS_PLAYER_FREE_AIMING
+    // IS_PLAYER_FREE_AIMING, held through its drops of a frame or two (aim.h, OwnAim).
+    bool aiming = false;
+    if (weapon) aiming = g_ownAim.step(vh::invoke<BOOL>(0xB41E31626C906982ull, player) != 0, now);
+    else g_ownAim.drop();
     uint64_t packedW = (weapon & ~(1ull << 63)) | (aiming ? 1ull << 63 : 0);
     // While aiming, the aim point goes too (21 bytes), 5 times a second: the copy turns to face it.
     static uint64_t lastAimSent = 0;
@@ -4034,28 +4454,47 @@ void sendStage2(Ped me, uint64_t now) {
         mirror->weapon = weapon;
         mirror->aiming = aiming;
         if (aiming) {
+            if (mirror->aimAtWhen) {
+                std::memcpy(mirror->aimPrev, mirror->aimAt, 12);
+                mirror->aimPrevWhen = mirror->aimAtWhen;
+            }
             std::memcpy(mirror->aimAt, aimP, 12);
             mirror->aimAtWhen = now;
         }
     }
 
     // Shots: where they went, at most 8 a second. Nothing is hit: the others show them.
-    if (PED::IS_PED_SHOOTING(me) && now - g_lastShotSent >= 120) {
+    static bool wasShooting = false;
+    bool shooting = PED::IS_PED_SHOOTING(me) != 0;
+    if (shooting && !wasShooting && now - g_lastShotSent < 120 && connected) ++g_ownShots.capped;  // faster than 8 a second: not sent
+    wasShooting = shooting;
+    if (shooting && now - g_lastShotSent >= 120) {
         float at[3];
         aimPoint(at);
         std::vector<uint8_t> d(12);
         std::memcpy(d.data(), at, 12);
         if (connected) pushEvent(EVENT_SHOOT, d, now);
+        if (connected) {
+            ++g_ownShots.sent;
+            ++g_ownShots.sentNew;
+        }
+        static uint32_t sent = 0;
+        if (connected && (++sent <= 8 || (sent & (sent - 1)) == 0))
+            logf("shot: ours sent, at %.1f %.1f %.1f (%u so far)", at[0], at[1], at[2], sent);
         if (mirror) mirror->events.push_back({static_cast<uint32_t>(now), EVENT_SHOOT, d});
         g_lastShotSent = now;
         ++g_mtotal.shotsOut;
     }
 
-    // Health, at most 4 times a second.
+    syncrep::frame(now, connected);  // what we sent and drew, to the server every 5 s and to the log
+
+    // Health, at most 4 times a second (a death or a respawn at once).
     int hp = ENTITY::GET_ENTITY_HEALTH(me);
     bool dead = ENTITY::IS_ENTITY_DEAD(me);
     int32_t packedH = (hp & 0xFFFF) | (dead ? 1 << 16 : 0);
-    if (connected && packedH != g_sentHealth && now - g_lastHealthSent >= 250) {
+    // Dying or coming back goes at once (it waited up to 250 ms with the rest): the others' copy falls when we do.
+    bool deathChanged = (packedH >> 16) != (g_sentHealth >> 16);
+    if (connected && packedH != g_sentHealth && (now - g_lastHealthSent >= 250 || deathChanged)) {
         int16_t h16 = static_cast<int16_t>(hp);
         std::vector<uint8_t> d(3);
         std::memcpy(d.data(), &h16, 2);
@@ -5026,15 +5465,48 @@ void observeStep(Ped me, uint64_t now) {
 #include "actionprobe.h"
 #include "phone.h"
 
+// conn_lost: the countdown ran out. A BYE (the server would drop us anyway), the other players' copies taken away, our
+// lanes reset; no more HELLOs (g_lost.dropped). conn_lost_quit=1: the game closes, as elaaabozak's VI-MP does.
+void netDisconnect(uint64_t now) {
+    logf("net: the server sent nothing for %llu s: disconnected%s", (unsigned long long)((now - g_lastHeard) / 1000),
+         g_cfg.connLostQuit ? "; the game closes (conn_lost_quit=1)" : " (join again from the launcher)");
+    sendMsg(Writer(BYE));
+    for (auto it = g_remotes.begin(); it != g_remotes.end();) {
+        if (it->first == kMirrorId) { ++it; continue; }
+        deletePed(it->second);
+        it = g_remotes.erase(it);
+    }
+    g_myId = -1;
+    g_lastFromServer = 0;
+    g_everJoined = false;
+    g_lateness.clear();
+    g_relSend = RelSend{};
+    g_relRecv = RelRecv{};
+    vsync::reset();
+    g_controlsVersion.clear();
+    scripts::reset();
+    drops::reset();
+    logsend::reset();
+    g_lostAt = now;
+    if (g_cfg.connLostQuit) {
+        logf("net: closing the game");
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
 void tickBody();
 // A pass of ours over 500 ms: the game stood still for it (a copy being made waits up to 300 ticks).
 void tick() {
     uint64_t t0 = nowMs();
+    static uint64_t lastStart = 0;
+    g_passGap = lastStart ? t0 - lastStart : 0;
+    lastStart = t0;
     g_step = "";
     tickBody();
     uint64_t took = nowMs() - t0;
     if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
 }
+
 
 void tickBody() {
     uint64_t now = nowMs();
@@ -5070,7 +5542,24 @@ void tickBody() {
         vsync::reset();
         g_controlsVersion.clear();
     }
-    if (g_myId < 0 && g_refused.empty() && now - g_lastHello >= 1000) {
+    // The server going quiet: the box, its countdown, and leaving at 0 (netlost.h).
+    switch (g_lost.step(now, g_lastHeard, g_everJoined, static_cast<uint64_t>(g_cfg.connLostAfterMs),
+                        static_cast<uint64_t>(g_cfg.connLostSeconds) * 1000)) {
+    case netlost::SHOW:
+        if (g_lost.lostSince == now)
+            logf("net: nothing from the server for %d s: the connection-lost box counts down %d s", g_cfg.connLostAfterMs / 1000,
+                 g_cfg.connLostSeconds);
+        break;
+    case netlost::BACK:
+        logf("net: the server answers again: the connection-lost box goes");
+        break;
+    case netlost::DISCONNECT:
+        netDisconnect(now);
+        break;
+    default:
+        break;
+    }
+    if (g_myId < 0 && g_refused.empty() && !g_lost.dropped && now - g_lastHello >= 1000) {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);
@@ -5104,7 +5593,7 @@ void tickBody() {
         }
         std::memcpy(g_prevPos, p.pos, sizeof g_prevPos);
         g_prevPosT = now;
-        p.flags = stateFlags(me);
+        p.flags = duckWatch(me, stateFlags(me), now);
         // The jump: IS_PED_JUMPING or rising fast on foot (jump_vz); the motion node goes from here too.
         bool jumped = false;
         p.flags = ourMotion(me, p.flags, p.vel[2], now, jumped);
@@ -5201,10 +5690,13 @@ void tickBody() {
         }
     }
 
+    pblips::step(now);
     newcars::step(now);
     vsync::step(me, now);
     osync::step(me, now);
     csync::step(me, now);
+    drops::step(me, now);
+    logsend::step(now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;
@@ -5288,8 +5780,23 @@ void scriptMain() {
         };
         env.askVehicle = askScriptCar;
         env.vehicleResult = scriptCarResult;
+        // GiveWeaponToPed: our own ped only, with the function that arms the copies (weaponsync.h).
+        env.giveWeapon = [](Entity ped, uint32_t item, uint32_t ammo) {
+            Ped me = PLAYER::PLAYER_PED_ID();
+            if (!me.valid() || ped.a != me.a || ped.b != me.b || !wsync::on()) return -2;
+            if (!wsync::weaponExists(item)) return -1;
+            uint64_t inv = wsync::inventoryOf(pedId(me));
+            bool ok = inv && wsync::addWeaponItem(inv, item, ammo);
+            logf("weapon: a resource gave us 0x%08X with %u rounds: %s", item, ammo, ok ? "asked" : inv ? "refused" : "no inventory");
+            return ok ? 1 : 0;
+        };
         // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
         env.nuiHost = iniString("nui_host", "");
+        // Convars the client sets for its resources (vimp_client_*): what it already does itself.
+        env.clientConvar = [](const std::string& name) -> std::string {
+            if (name == "vimp_client_player_blips") return g_cfg.playerBlips ? "1" : "0";
+            return std::string();
+        };
         env.enabled = g_cfg.scripts;
         scripts::init(env, g_dir);
     }
