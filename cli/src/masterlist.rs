@@ -25,6 +25,8 @@ pub struct Listed {
     pub players: u32,
     pub max: u32,
     pub locked: bool,
+    /// The server's own version, as it announced it ("" when it did not say).
+    pub version: String,
 }
 
 /// What the window knows of the masterlist: the last list it got, and how the last try went.
@@ -91,6 +93,7 @@ fn entry(e: &Json) -> Option<Listed> {
         players: num(e, "players").unwrap_or(0),
         max: num(e, "max_players").unwrap_or(0),
         locked: e.truthy("locked"),
+        version: e.str("version").unwrap_or_default().chars().filter(|c| !c.is_control()).take(24).collect::<String>().trim().to_string(),
         addr,
         ..Default::default()
     })
@@ -117,6 +120,7 @@ mod tests {
         .unwrap();
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].addr.as_str(), l[0].name.as_str(), l[0].players, l[0].max, l[0].locked), ("203.0.113.7:7790", "Leonida RP", 12, 64, true));
+        assert_eq!((l[0].version.as_str(), l[1].version.as_str()), ("0.2.5-beta.4", ""));
         // No name: the address; max_players null: 0; locked missing: false.
         assert_eq!((l[1].addr.as_str(), l[1].name.as_str(), l[1].max, l[1].locked), ("198.51.100.2:30120", "198.51.100.2:30120", 0, false));
         assert!(parse("<html>").is_err());

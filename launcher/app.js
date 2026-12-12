@@ -93,7 +93,7 @@
       const rm = removable(s) ? `<span class="rm" data-rm title="${st.view === 'recent' ? 'Take it out of Recent' : 'Remove it from Added'}">✕</span>` : '';
       return `<tr data-id="${esc(s.id)}" class="${s.id === st.sel ? 'sel' : ''} ${alive(s) ? '' : 'offline'}">
         <td><span class="fav ${s.fav ? 'on' : ''}" data-fav title="${s.fav ? 'Take it out of Favorites' : 'Add to Favorites'}">${s.fav ? '★' : '☆'}</span></td>
-        <td class="name"><b>${esc(s.name)}</b>${s.locked ? '<span class="lock">LOCKED</span>' : ''}${s.manual && !inAdded ? '<span class="tag" title="You added it by hand">ADDED</span>' : ''}<small>${esc(s.sub || s.addr)}</small></td>
+        <td class="name"><b>${esc(s.name)}</b>${s.locked ? '<span class="lock">LOCKED</span>' : ''}${s.otherVersion ? `<span class="tag warn" title="This server runs ${esc(s.version)}; you have ${esc(st.clientVersion || 'another version')}.">v${esc(s.version)}</span>` : ''}${s.manual && !inAdded ? '<span class="tag" title="You added it by hand">ADDED</span>' : ''}<small>${esc(s.sub || s.addr)}${s.version && !s.otherVersion ? ` · v${esc(s.version)}` : ''}</small></td>
         <td class="mode ${m[1]}">${esc(m[0])}</td>
         <td><div class="players"><span class="num">${alive(s) ? `${s.players}<em>/${s.slots}</em>` : '–'}</span>
           <div class="slots ${full ? 'full' : ''}"><i style="width:${alive(s) ? Math.round((100 * s.players) / Math.max(1, s.slots)) : 0}%"></i></div></div></td>
@@ -204,6 +204,7 @@
           <div><small>Players</small><b>${alive(s) ? `${s.players}<em>/${s.slots}</em>` : '–'}</b></div>
           <div><small>Ping</small><b class="${pingClass(s.ping)}">${alive(s) ? `${s.ping}<em> ms</em>` : '–'}</b></div>
           <div><small>Resources</small><b>${res.length}</b></div>
+          <div><small>Version</small><b class="${s.otherVersion ? 'warn' : ''}" style="font-size:20px">${s.version ? esc(s.version) : '–'}</b></div>
         </div>
         <p>${esc(s.description || (alive(s) ? 'This server has no description.' : 'No answer. It may be off or behind a firewall.'))}</p>
         ${res.length ? `<div><h3>Resources it downloads</h3><div class="resources">${res.slice(0, 5).map((r) => `<span>${esc(r)}</span>`).join('')}${res.length > 5 ? `<span>+${res.length - 5}</span>` : ''}</div></div>` : ''}
