@@ -208,6 +208,9 @@ struct Config {
     bool mirror = true;   // a copy's health follows its player's
     bool death = false;   // death_sync: dead there, killed here; dead here while its player lives, remade
     uint64_t respawnMs = 1500;
+    // respawn_ms: after its player was seen dead and is alive again (a respawn), the dead copy is made again this soon.
+    // It waited respawnMs too: the copy came back 1.5 s after its player, placed each frame meanwhile (12-12, 11:34).
+    uint64_t respawnAfterDeathMs = 400;
     // damage_by_me: which drops are ours. 0: the game's damage record, our shot's line, a punch in reach or a car we
     // drove past (as before). 1: the record (our ped or our car) or our shot's line; a punch or a ram needs the record;
     // under kMinDrop never. 2: the record only, under kMinDrop never (elaaabozak's VI-MP).
@@ -243,6 +246,7 @@ struct HealthTrack {
     uint64_t owedSince = 0;
     bool dying = false;     // dead here while its player lives, since deadSince
     uint64_t deadSince = 0;
+    bool ownerWasDead = false;  // its player was seen dead: the next life is a respawn
 
     // One frame: damage we did (see Blame) noted and put back; its player's health (`ownerHealth`, 0 unknown) and
     // death (`ownerDead`) followed.
@@ -321,6 +325,7 @@ struct HealthTrack {
         bool deadHere = g.dead();
         if (ownerDead) {
             dying = false;
+            ownerWasDead = true;
             if (!deadHere) {
                 g.setHealth(0);
                 out.killed = true;
@@ -334,12 +339,13 @@ struct HealthTrack {
                 dying = true;
                 deadSince = now;
             }
-            if (now - deadSince >= cfg.respawnMs) {
+            if (now - deadSince >= (ownerWasDead ? cfg.respawnAfterDeathMs : cfg.respawnMs)) {
                 out.respawn = true;
                 *this = HealthTrack{};
             }
         } else {
             dying = false;
+            ownerWasDead = false;
         }
         return out;
     }
