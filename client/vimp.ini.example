@@ -323,7 +323,7 @@ voice_hud=1
 ; Without dev=1 every key below is ignored (vimp.log names what it skipped). Leave dev=0 for a normal game.
 ; Two-player sync testing: dev=1, observe=1 (no mirror). Or build vimp.asi with cmake -DVIMP_TEST_BUILD=ON for those
 ; defaults when the keys are missing.
-dev=1
+dev=0
 ; voice_test_tone=1: a test tone instead of the microphone, talking 3 s of every 5 (see the voice indicator
 ; without speaking).
 ; probe=1: log for 20 s what the state natives answer (walk, run, jump, duck, get in a car then).
