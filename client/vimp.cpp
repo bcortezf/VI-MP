@@ -132,6 +132,7 @@ struct Settings {
     // Animation sync (animsync.h, anim.h).
     bool pedGuard = true;                    // ped_guard=0: orders to remote peds without checking they can take them
     bool enterAnim = true;                   // enter_anim=0: remote players are put in and out of vehicles at once
+    bool enterKeep = true;                   // enter_keep=0: a copy seated before its sender is pulled out again (as before)
     int leaveFlags = 1;                      // leave_flags: TASK_LEAVE_VEHICLE's flags for a remote getting out (1 or 0)
     float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
     int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
@@ -408,6 +409,7 @@ void loadSettings() {
     }
     g_cfg.pedGuard = iniString("ped_guard", "1") != "0";
     g_cfg.enterAnim = iniString("enter_anim", "1") != "0";
+    g_cfg.enterKeep = iniString("enter_keep", "1") != "0";
     g_cfg.leaveFlags = std::atoi(iniString("leave_flags", "1").c_str());
     g_cfg.jumpVz = static_cast<float>(std::atof(iniString("jump_vz", "2.5").c_str()));
     g_cfg.jumpHoldMs = std::max(100, std::atoi(iniString("jump_hold_ms", "800").c_str()));
@@ -454,9 +456,9 @@ void loadSettings() {
          "ahead_ms %d, lead_ms %d, voice %d, debug %d, dev %d",
          (int)g_cfg.playersOnly, (int)g_cfg.carCommand, (unsigned long long)g_cfg.carFallback, g_cfg.carClear, g_cfg.carSnap,
          g_cfg.carPull, g_cfg.aheadMs, g_cfg.leadMs, (int)g_cfg.voice, (int)g_cfg.debug, (int)g_cfg.dev);
-    logf("anim options: ped_guard %d, enter_anim %d, leave_flags %d, jump_mode %d, jump_vz %.1f, jump_hold_ms %d, "
+    logf("anim options: ped_guard %d, enter_anim %d, enter_keep %d, leave_flags %d, jump_mode %d, jump_vz %.1f, jump_hold_ms %d, "
          "down_sync %d, duck_sync %d, climb_sync %d, melee_sync %d, car_controls %s, jack_guard %d",
-         (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
+         (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, (int)g_cfg.enterKeep, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
 }
@@ -572,6 +574,14 @@ struct Remote {
     uint64_t stateSince = 0, lastData = 0;
     int spawnTries = 0;
     int diagFrames = 0, starved = 0;      // frames measured this second, and those past its newest pose
+    // On foot and moving, this second (drive): how far the ped is behind its pose along the motion (+ behind,
+    // - ahead) and beside it, how often it was placed part of the way, and the walk animation's rate. Says whether
+    // a copy that is "off" lags, runs ahead or cuts corners.
+    struct MoveStats {
+        int n = 0, places = 0, rateN = 0;
+        double behindSum = 0, besideSum = 0, rateSum = 0;
+    } diagMove;
+    bool keptIn = false;                  // enter_keep: seated before its sender, left in (logged once)
     double diagErrSum = 0, diagErrMax = 0;
     float diagPrev[3] = {};               // where its ped or car was a second ago (the speed we show)
     uint64_t diagLast = 0;
@@ -2284,8 +2294,21 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
         showAgain(id, rm);
         if (!inAny) {
             rm.leaving = 0;
+            rm.keptIn = false;
             return false;
         }
+        // enter_keep: its copy sat down (getting in with the animation) before its sender did: its VEHICLE node is
+        // still to come. Pulled out here, it was told to get in again (twice in a row, the car leaving meanwhile).
+        // Left in while its MOTION node says it is getting in (6 s at most, as long as the animation is given).
+        bool gettingIn = rm.haveMotion && (rm.motion.bits & anim::MB_ENTERING) && rm.motion.enterNet && now - rm.motionAt < 6000;
+        if (g_cfg.enterKeep && g_cfg.enterAnim && gettingIn && !rm.leaving) {
+            if (!rm.keptIn) {
+                rm.keptIn = true;
+                logf("enter anim: player %u (%s) sat down before its sender: left in until its VEHICLE node comes", id, rm.name.c_str());
+            }
+            return true;
+        }
+        rm.keptIn = false;
         if (!rm.leaving) {
             vh::invoke<void>(0xC090DDB8AFB2AB20ull, rm.ped, 0, 0);  // TASK_LEAVE_ANY_VEHICLE
             rm.leaving = now;
@@ -2755,6 +2778,12 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     Vector3 target = vec(p.pos[0], p.pos[1], p.pos[2]);
     if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) mirrorMeasure(rm, p, err, now);
     rm.lastErr = err;
+    if (speed > 0.5f) {
+        // For the log: the error along the motion (+ the ped is behind) and across it.
+        ++rm.diagMove.n;
+        rm.diagMove.behindSum += (dx * p.vel[0] + dy * p.vel[1]) / speed;
+        rm.diagMove.besideSum += std::fabs(dx * p.vel[1] - dy * p.vel[0]) / speed;
+    }
     if (g_cfg.aheadMs > 0 && speed > 1.0f) {
         // ahead_ms: follow the pose this much later (the ped runs ~0.4 s behind what it is given); measured
         // above against the real one. For a player past its newest pose this is poseAt's extrapolation.
@@ -2921,6 +2950,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     float curA[3] = {cur.x, cur.y, cur.z}, curV[3] = {0, 0, zVel};
     follow::Step o = follow::step(g_cfg.move, fk, rm.follow, tg, curA, curV, now);
     if (o.place) {
+        ++rm.diagMove.places;
         bool full = o.err > fk.teleportM || g_cfg.move == follow::SET;
         bool fromFar = o.err > fk.teleportM;
         if (fromFar && g_cfg.placeClear) {
@@ -3010,6 +3040,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         TASK::TASK_STAND_STILL(rm.ped, -1);
     }
     if (o.moveRate > 0 && !g_cfg.noRate) {
+        ++rm.diagMove.rateN;
+        rm.diagMove.rateSum += o.moveRate;
         PED::SET_PED_MOVE_RATE_OVERRIDE(rm.ped, o.moveRate);
         if (g_cfg.forceGait && tg.gait) {  // force_gait=1: hold the sender's gait every frame, not the task's
             PED::SET_PED_MAX_MOVE_BLEND_RATIO(rm.ped, 3.0f);
@@ -3455,6 +3487,15 @@ uint64_t g_diagLast = 0, g_meLast = 0;
 float g_mePrev[3] = {};
 uint32_t g_resentSeen = 0;
 
+// "moving: 1.20 m behind, 0.30 m beside, placed 2, rate 1.35": where a moving copy is against its pose this second.
+std::string moveText(const Remote::MoveStats& m) {
+    if (!m.n) return "";
+    char b[128];
+    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n, m.besideSum / m.n,
+                  m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
+    return b;
+}
+
 void diagFrame(Ped me, uint64_t now) {
     for (auto& [id, rm] : g_remotes) {
         if (id == kMirrorId || !rm.spawned || rm.samples.empty()) continue;
@@ -3492,12 +3533,14 @@ void diagFrame(Ped me, uint64_t now) {
         bool busy = sent > 0.3f || rm.diagErrMax > 0.5 || rm.starved || !rm.spawned || rm.vehNet;
         if (busy || tenth)
             logf("ent %u (%s): %s | off %.2f m (max %.2f), %.2f m above our ground | sent %.1f m/s %s, shown %.1f m/s | "
-                 "%d of %d frames past its newest pose | newest data %lld ms old, drawn %d ms behind%s",
+                 "%d of %d frames past its newest pose | newest data %lld ms old, drawn %d ms behind%s%s",
                  id, rm.name.c_str(), rm.state.c_str(), rm.diagFrames ? rm.diagErrSum / rm.diagFrames : 0.0, rm.diagErrMax, agl, sent,
                  have ? flagText(p.flags).c_str() : "-", shown > 200 ? 0.f : shown, rm.starved, rm.diagFrames,
                  rm.lastData ? (long long)(now - rm.lastData) : -1LL,
                  rm.localClock ? g_cfg.mirrorDelayMs : static_cast<int>(tdiff(sharedNow(now), renderTime(rm, now))),
-                 rm.vehNet ? (", in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "");
+                 rm.vehNet ? (", in car #" + std::to_string(rm.vehNet) + " seat " + std::to_string(rm.seat)).c_str() : "",
+                 moveText(rm.diagMove).c_str());
+        rm.diagMove = Remote::MoveStats{};
         rm.diagFrames = rm.starved = 0;
         rm.diagErrSum = rm.diagErrMax = 0;
     }

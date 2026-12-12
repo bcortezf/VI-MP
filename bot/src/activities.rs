@@ -23,7 +23,8 @@ const SETTLE_MS: u64 = 2_000;
 const GET_OUT_MS: u64 = 1_500;
 const WALK_SPEED: f32 = 1.4;
 const SPRINT_SPEED: f32 = 5.5;
-const TO_CAR_SPEED: f32 = 1.8;
+/// A player's own walk ("me: 1.6 m/s, walk" in the client's log); 1.8 was more than a copy's walk keeps up with.
+const TO_CAR_SPEED: f32 = 1.6;
 const CAR_TOP: f32 = 14.0;
 const CAR_ACCEL: f32 = 4.0;
 const CAR_BRAKE: f32 = 6.0;
