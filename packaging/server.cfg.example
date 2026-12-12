@@ -46,6 +46,9 @@
 # How poses and events go on: instant (as they come, the least delay) or tick (with the next snapshot, up to
 # 50 ms later at 20 Hz; as before 0.2.7). Default: instant.
 #set vimp_relay "instant"
+# With instant: poses that come within this many ms go on together, one datagram per player (with 32 players, at
+# most 100 a second per player instead of ~620). 0 to 50; 0: each pose at once. Default: 10.
+#set vimp_relay_batch_ms 10
 # Snapshots a second the server sends. 10 to 30. Default: 20. (Clients send 20 a second.)
 #set vimp_tick_hz 20
 
