@@ -112,6 +112,10 @@ target_compile_options(wire_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(follow_test follow_test.cpp)
 target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
 
+# interp_test: interp.h (the curve a copy is drawn on between poses) against a recorded walk, no game.
+add_executable(interp_test interp_test.cpp)
+target_compile_options(interp_test PRIVATE /W4 /EHsc /utf-8)
+
 # anim_test: the animation sync's pure decisions (anim.h: motion, jumps, getting in and out, seats, wire data), no game.
 add_executable(anim_test anim_test.cpp)
 target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)

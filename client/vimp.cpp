@@ -31,6 +31,7 @@
 #include "natives.h"
 #include "wire.h"
 #include "follow.h"
+#include "interp.h"
 #include "anim.h"
 #include "jitter.h"
 #include "ui_kit.h"
@@ -189,6 +190,8 @@ struct Settings {
     bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
     // Players on the map (blips.h).
     bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
+    // Where a copy is drawn between its poses (interp.h).
+    bool interpHermite = true;               // interp=hermite (default): a curve through the poses and their speeds; linear: as before
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -502,6 +505,7 @@ void loadSettings() {
     g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
     g_cfg.playerBlips = iniString("player_blips", "1") != "0";
+    g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -1907,8 +1911,8 @@ void delayStep(Remote& rm, uint64_t now) {
     rm.delay.step(target, now, k);
 }
 
-// The pose at timeline time `t`: between the samples around it, or the last one carried
-// forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs.
+// The pose at timeline time `t`: between the samples around it (on a Hermite curve with interp=hermite, interp.h), or
+// the last one carried forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs with interp=linear.
 bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
     if (rm.samples.empty()) return false;
     const auto& last = rm.samples.back();
@@ -1930,10 +1934,14 @@ bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
             int32_t span = tdiff(b.first, a.first);
             float f = static_cast<float>(tdiff(t, a.first)) / static_cast<float>(span > 0 ? span : 1);
             out = b.second;
-            for (int k = 0; k < 3; ++k) {
-                out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
-                out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
-            }
+            // interp=hermite: a curve through both poses with their velocities (interp.h); a span it does not trust,
+            // and interp=linear, straight.
+            if (!g_cfg.interpHermite || !interp::hermite(a.second.pos, a.second.vel, b.second.pos, b.second.vel,
+                                                         static_cast<float>(span) / 1000.0f, f, out.pos, out.vel))
+                for (int k = 0; k < 3; ++k) {
+                    out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
+                    out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
+                }
             out.heading = angleLerp(a.second.heading, b.second.heading, f);
             out.rot[0] = angleLerp(a.second.rot[0], b.second.rot[0], f);
             out.rot[1] = angleLerp(a.second.rot[1], b.second.rot[1], f);
