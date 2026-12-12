@@ -757,6 +757,9 @@ bool jackGuard(Ped me, uint64_t now) {
         g_jack = JackTry{};
         return false;
     }
+    bool jackRefusedNow = g_jackRefused.veh == v && g_jackRefused.seat == seat && now < g_jackRefused.until;
+    if (jackRefusedNow && g_jack.veh == v && g_jack.seat == seat && g_jack.at < g_jackRefused.until - 5000)
+        g_jack = JackTry{};  // our jack of this seat was refused after it: the old way now
     if (g_jack.veh == v && g_jack.seat == seat && now - g_jack.at < 5000) return false;  // this try is handled
     Entity in = pedInSeat(v, seat);
     if (!in.valid() || in == me) return false;
@@ -765,6 +768,20 @@ bool jackGuard(Ped me, uint64_t now) {
         if (rm.kind == ENTITY_PLAYER && rm.spawned && rm.ped == in) who = n;
     if (!who) return false;  // a ped of the game's: the game's own way
     g_jack = JackTry{v, seat, now};
+    // jack_sync: the server is asked for the seat as a jack and the game pulls the copy out, as it does to anyone;
+    // the player in it is told and gets out in their game. Refused (jacking off, an older server): seatStep sets
+    // g_jackRefused and we go on below, the old way, on the next try.
+    uint16_t jnet = netOfVehicle(v);
+    bool refusedHere = g_jackRefused.veh == v && g_jackRefused.seat == seat && now < g_jackRefused.until;
+    if (g_cfg.jackSync && g_srvVehicles && jnet && !refusedHere) {
+        g_seatAsk = SeatAsk{jnet, static_cast<int8_t>(seat), now, false, 0, true};
+        g_jackHold = JackHold{jnet, static_cast<int8_t>(seat), who, now + 6000};
+        std::vector<uint8_t> body{static_cast<uint8_t>(jnet & 0xFF), static_cast<uint8_t>(jnet >> 8),
+                                  static_cast<uint8_t>(static_cast<int8_t>(seat)), 2};
+        sendBlob(12, body);  // KIND_SEAT_REQUEST, SEAT_REQUEST_JACK
+        logf("jack: seat %d of vehicle %u is #%u's: we ask the server to take it (the game pulls them out)", seat, jnet, who);
+        return true;
+    }
     int max = vh::invoke<int>(0xEA19D1F9563AA0E3ull, v);  // GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS
     if (max < 0 || max > 15) max = 3;
     std::vector<bool> occupied(static_cast<size_t>(max + 1));

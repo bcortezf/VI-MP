@@ -1132,6 +1132,9 @@ mod tests {
         assert_eq!(Msg::move_epoch(&Msg::Move { net: 4, seq: 9, t: 77, pose: p }.encode()), None);
         assert_eq!(blob::read_owner(&blob::owner(5, 6, 7, blob::OWNER_SILENT)), Some((5, 6, 7, blob::OWNER_SILENT)));
         assert_eq!(blob::read_seat_request(&blob::seat_request(5, -1, true)), Some((5, -1, true)));
+        assert_eq!(blob::read_seat_request_mode(&blob::seat_request_jack(5, -1)), Some((5, -1, blob::SEAT_REQUEST_JACK)));
+        assert_eq!(blob::read_seat_request(&blob::seat_request_jack(5, -1)), Some((5, -1, true)), "an older server: a take");
+        assert_eq!(blob::read_seat_request_mode(&blob::seat_request(5, 0, false)), Some((5, 0, blob::SEAT_REQUEST_LEAVE)));
         assert_eq!(blob::read_seat(&blob::seat(5, 2, 9, blob::SEAT_TAKEN)), Some((5, 2, 9, blob::SEAT_TAKEN)));
     }
 

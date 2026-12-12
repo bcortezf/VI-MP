@@ -51,6 +51,8 @@ pub struct Client {
     pub seats: BTreeMap<(u16, i8), u16>,
     /// Seat requests of mine the server refused: (vehicle, seat, who holds it, blob::SEAT_*).
     pub refused_seats: Vec<(u16, i8, u16, u8)>,
+    /// Seats I was pulled out of by a jack: (vehicle, seat, who took it).
+    pub jacked: Vec<(u16, i8, u16)>,
     /// The server puts latent events back together (it answered HELLO_LATENT).
     pub latent: bool,
     latent_out: latent::Outbox,
@@ -95,6 +97,7 @@ impl Client {
             owners: BTreeMap::new(),
             seats: BTreeMap::new(),
             refused_seats: Vec::new(),
+            jacked: Vec::new(),
             latent: false,
             latent_out: latent::Outbox::default(),
             latent_in: latent::Inbox::default(),
@@ -214,7 +217,9 @@ impl Client {
             }
             blob::KIND_SEAT => {
                 let Some((net, seat, player, result)) = blob::read_seat(body) else { return };
-                if result != blob::SEAT_OK {
+                if result == blob::SEAT_JACKED {
+                    self.jacked.push((net, seat, player));
+                } else if result != blob::SEAT_OK {
                     self.refused_seats.push((net, seat, player, result));
                 } else if player == 0 {
                     self.seats.remove(&(net, seat));
@@ -234,6 +239,11 @@ impl Client {
     /// Ask for a seat of a vehicle (-1 the driver's), or leave it.
     pub fn request_seat(&mut self, net: u16, seat: i8, take: bool) {
         self.send_blob(blob::KIND_SEAT_REQUEST, &blob::seat_request(net, seat, take));
+    }
+
+    /// Ask to take a seat from the player in it (a jack).
+    pub fn request_seat_jack(&mut self, net: u16, seat: i8) {
+        self.send_blob(blob::KIND_SEAT_REQUEST, &blob::seat_request_jack(net, seat));
     }
 
     /// A pose of a vehicle the server handed me, with its epoch; of one of my own (claimed) vehicles, with

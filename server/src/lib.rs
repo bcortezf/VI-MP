@@ -82,6 +82,9 @@ pub const OWNER_REACH: f32 = 150.0;
 pub const SEAT_REACH: f32 = 12.0;
 /// A seat given on request is held this long for the player's VEHICLE node to say they sit there.
 pub const SEAT_HOLD_MS: u64 = 10_000;
+/// After a jack, how long the player pulled out may still name that seat in its VEHICLE node (its game takes a
+/// moment to get its ped out) without taking it back.
+pub const JACK_HOLD_MS: u64 = 6_000;
 /// A vehicle the server keeps (its owner left, no one near could take it) goes after this long.
 pub const KEPT_MS: u64 = 300_000;
 
@@ -101,6 +104,9 @@ pub struct Config {
     pub password: Option<String>,
     /// vimp_pvp: who may hurt whom (`pvp`).
     pub pvp: pvp::Rule,
+    /// vimp_jacking: a player may take a seat from another player (blob::SEAT_REQUEST_JACK). Off: such a request
+    /// is refused as taken, as before.
+    pub jacking: bool,
 }
 
 impl Default for Config {
@@ -114,6 +120,7 @@ impl Default for Config {
             spawn: None,
             password: None,
             pvp: pvp::Rule::default(),
+            jacking: true,
         }
     }
 }
@@ -257,6 +264,9 @@ struct Entity {
     /// Who sits where: seat (-1 the driver) -> (player, since when, said by its VEHICLE node rather than only
     /// asked for).
     seats: BTreeMap<i8, (u16, u64, bool)>,
+    /// Seats taken by a jack: seat -> (the player pulled out, until when its VEHICLE node naming that seat is not
+    /// taken as sitting there again; JACK_HOLD_MS).
+    jacked: BTreeMap<i8, (u16, u64)>,
     /// The server keeps it since then (owner 0).
     kept_since: Option<u64>,
 }
@@ -276,6 +286,7 @@ impl Entity {
             handed_at: None,
             skipped: Vec::new(),
             seats: BTreeMap::new(),
+            jacked: BTreeMap::new(),
             kept_since: None,
         }
     }
@@ -1060,8 +1071,12 @@ impl Core {
                         }
                     }
                     blob::KIND_SEAT_REQUEST if p.vehicles => {
-                        if let Some((net, seat, take)) = blob::read_seat_request(&body) {
-                            self.on_seat_request(id, net, seat, take);
+                        if let Some((net, seat, mode)) = blob::read_seat_request_mode(&body) {
+                            if mode == blob::SEAT_REQUEST_JACK {
+                                self.on_jack_request(id, net, seat);
+                            } else {
+                                self.on_seat_request(id, net, seat, mode != blob::SEAT_REQUEST_LEAVE);
+                            }
                         }
                     }
                     blob::KIND_HELLO_COMBAT if !p.combat => {
@@ -1442,8 +1457,15 @@ impl Core {
     /// A player's VEHICLE node: the seats it held elsewhere go free, the one it names is its, and a driver who
     /// takes vehicles becomes the owner (an older client keeps its own vehicle).
     fn on_vehicle_node(&mut self, id: u16, data: &[u8]) {
-        let Some((vnet, seat)) = read_vehicle(data) else { return };
+        let Some((mut vnet, seat)) = read_vehicle(data) else { return };
         let now = self.now;
+        // Just pulled out of that seat by a jack: its game still names it until its ped is out.
+        if let Some(e) = self.entities.get_mut(&vnet) {
+            e.jacked.retain(|_, j| now < j.1);
+            if e.jacked.get(&seat).is_some_and(|j| j.0 == id) {
+                vnet = 0;
+            }
+        }
         let mut news = Vec::new();
         let mut left_driving = Vec::new();
         for (&net, e) in self.entities.iter_mut() {
@@ -1547,6 +1569,43 @@ impl Core {
             }
         }
         self.entities.get_mut(&net).unwrap().seats.insert(seat, (id, now, false));
+        self.seat_news(net, seat, id);
+        if seat == -1 {
+            self.driver_takes(net, id);
+        }
+    }
+
+    /// A player asks to take a seat from the player in it (a jack). With vimp_jacking on and the asker within
+    /// SEAT_REACH, the seat is theirs: the one pulled out is told (blob::SEAT_JACKED, their game gets their ped out),
+    /// everyone who sees the vehicle is told who sits there now, and the wheel makes the asker its owner. A free
+    /// seat is simply given. Otherwise it is refused as an ordinary request would be.
+    fn on_jack_request(&mut self, id: u16, net: u16, seat: i8) {
+        let now = self.now;
+        let holder = self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE).and_then(|e| e.seats.get(&seat).copied());
+        let victim = match holder {
+            Some((h, since, said)) if h != id && self.players.contains_key(&h) && (said || now.saturating_sub(since) < SEAT_HOLD_MS) => h,
+            _ => return self.on_seat_request(id, net, seat, true),
+        };
+        if !self.cfg.jacking {
+            let name = self.who(id);
+            self.log.push(format!("vehicle {net}: seat {seat} refused to {name}: jacking is off (vimp_jacking)"));
+            self.blob_to(id, blob::KIND_SEAT, &blob::seat(net, seat, victim, blob::SEAT_TAKEN));
+            return;
+        }
+        let vp = self.entities.get(&net).and_then(|e| e.pose).map(|p| p.1.pos);
+        let near = match (vp, self.player_pos(id)) {
+            (Some(v), Some(me)) => (me[0] - v[0]).powi(2) + (me[1] - v[1]).powi(2) + (me[2] - v[2]).powi(2) <= SEAT_REACH * SEAT_REACH,
+            _ => false,
+        };
+        if !near {
+            return self.on_seat_request(id, net, seat, true); // refused: too far (or no such vehicle)
+        }
+        let e = self.entities.get_mut(&net).unwrap();
+        e.seats.insert(seat, (id, now, false));
+        e.jacked.insert(seat, (victim, now + JACK_HOLD_MS));
+        let (a, b) = (self.who(id), self.who(victim));
+        self.log.push(format!("vehicle {net}: {a} takes seat {seat} from {b} (a jack)"));
+        self.blob_to(victim, blob::KIND_SEAT, &blob::seat(net, seat, id, blob::SEAT_JACKED));
         self.seat_news(net, seat, id);
         if seat == -1 {
             self.driver_takes(net, id);

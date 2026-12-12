@@ -149,11 +149,15 @@ struct Settings {
     float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
     int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
     bool downSync = false, duckSync = false, climbSync = false;  // stance_sync=1 (all) or down_sync, duck_sync, climb_sync
+    int duckDetect = 0;                      // duck_detect: how we tell we crouch: 0 ducking (IS_PED_DUCKING), 1 crouch, 2 height
+    float duckHeight = 0.70f;                // duck_height: duck_detect=height, crouched below this height above the ground
     bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
     std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
+    bool jackSync = true;                    // jack_sync=0: the jack guard sends us to a free seat (the old way)
+    int jackedLeave = 0;                     // jacked_leave: TASK_LEAVE_VEHICLE's flags when another player takes our seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
     // A vehicle's state and look between games (vehsync.h).
@@ -476,10 +480,16 @@ void loadSettings() {
     {
         bool all = iniString("stance_sync", "0") == "1";
         g_cfg.downSync = iniString("down_sync", all ? "1" : "0") == "1";
-        g_cfg.duckSync = iniString("duck_sync", all ? "1" : "0") == "1";
+        g_cfg.duckSync = iniString("duck_sync", "1") == "1";  // on by default now (a crouched sender's copy ducks)
+        (void)all;
         g_cfg.climbSync = iniString("climb_sync", all ? "1" : "0") == "1";
     }
     g_cfg.meleeSync = iniString("melee_sync", "0") == "1";
+    {
+        std::string dd = iniString("duck_detect", "ducking");
+        g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
+        g_cfg.duckHeight = static_cast<float>(std::atof(iniString("duck_height", "0.70").c_str()));
+    }
     {
         std::string cc = iniString("car_controls", "0");
         g_cfg.carControls = cc == "bias" ? 2 : cc == "1" ? 1 : 0;
@@ -487,6 +497,8 @@ void loadSettings() {
     g_cfg.carControlsSend = iniString("car_controls_send", "1") != "0";
     g_cfg.pad = iniString("pad", "");
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
+    g_cfg.jackSync = iniString("jack_sync", "1") != "0";
+    g_cfg.jackedLeave = std::atoi(iniString("jacked_leave", "0").c_str());
     {
         std::string pg = iniString("pending_guard", "1");
         g_cfg.pendingGuard = pg == "0" ? 0 : pg == "watch" ? 2 : 1;
@@ -545,6 +557,9 @@ void loadSettings() {
          (int)g_cfg.pedGuard, (int)g_cfg.enterAnim, (int)g_cfg.enterKeep, g_cfg.leaveFlags, g_cfg.jumpMode, g_cfg.jumpVz, g_cfg.jumpHoldMs,
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
+    logf("jack options: jack_sync %d, jacked_leave %d", (int)g_cfg.jackSync, g_cfg.jackedLeave);
+    logf("duck options: duck_detect %s, duck_height %.2f",
+         g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
          "weapon_give %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
@@ -959,7 +974,15 @@ struct SeatAsk {
     uint64_t at = 0;
     bool refused = false;      // to act on in the next frame (we need our ped)
     uint64_t refusedAt = 0;
+    bool jack = false;         // asked to take it from the player in it (jack_sync)
 } g_seatAsk;
+// jack_sync: we pull another player's copy out of a seat. Until `until` its VEHICLE node may still name that seat
+// (its game is getting it out): its copy is not put back in.
+struct JackHold { uint16_t net = 0; int8_t seat = 0; uint16_t victim = 0; uint64_t until = 0; } g_jackHold;
+// The jack guard's old way (a free seat) for this vehicle and seat until then: the server refused our jack.
+struct JackRefused { Vehicle veh; int seat = -3; uint64_t until = 0; } g_jackRefused;
+// Another player took our seat (KIND_SEAT, SEAT_JACKED): our ped gets out in the next frame.
+struct Jacked { uint16_t net = 0; int8_t seat = 0; uint16_t by = 0; bool due = false; } g_jacked;
 // The last time our own code stopped us getting into a car (seatStep on a refusal, the jack guard): for the line
 // "seat: enter cancelled ..." to say who did it.
 const char* g_enterStopBy = nullptr;
@@ -1167,6 +1190,14 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
 
 // The server says who sits in a seat, or refuses one we asked for.
 void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t now) {
+    if (result == 4) {  // SEAT_JACKED: `player` took our seat
+        g_jacked = Jacked{net, seat, player, true};
+        logf("seat: player %u took our seat %d of vehicle %u (a jack): we get out", player, seat, net);
+        auto it = g_remotes.find(player);
+        std::string who = it != g_remotes.end() ? it->second.name : "#" + std::to_string(player);
+        kit::chatLine("seat", (who + " took your seat").c_str(), kit::kSun);
+        return;
+    }
     if (result != 0) {
         const char* why = result == 1 ? "taken" : result == 2 ? "too far from it" : "no such vehicle";
         logf("seat: seat %d of vehicle %u refused: %s%s", seat, net, why,
@@ -1364,6 +1395,26 @@ void seatStep(Ped me, uint64_t now) {
         return;
     }
     enterWatch(me, now, v, seat, inCar);
+    if (g_jacked.due) {
+        g_jacked.due = false;
+        Vehicle mine = vehicleFor(g_jacked.net);
+        if (mine.valid() && PED::IS_PED_IN_VEHICLE(me, mine, FALSE, FALSE, FALSE)) {
+            TASK::TASK_LEAVE_VEHICLE(me, mine, g_cfg.jackedLeave, Entity{}, 0, 0);
+            noteEnterStop("seatStep: another player took our seat");
+            logf("seat: getting out of vehicle %u (seat %d taken by #%u), flags %d", g_jacked.net, g_jacked.seat, g_jacked.by,
+                 g_cfg.jackedLeave);
+        } else {
+            logf("seat: vehicle %u: seat %d taken by #%u, and we are not in it here", g_jacked.net, g_jacked.seat, g_jacked.by);
+        }
+    }
+    if (g_seatAsk.refused && g_seatAsk.jack) {
+        // Our jack was refused (jacking off, or an older server): the jack guard sends us to a free seat instead.
+        g_seatAsk.refused = false;
+        g_jackRefused = JackRefused{vehicleFor(g_seatAsk.net), g_seatAsk.seat, now + 5000};
+        g_jackHold = JackHold{};
+        logf("seat: our jack of seat %d of vehicle %u was refused: the jack guard's way (a free seat)", g_seatAsk.seat, g_seatAsk.net);
+        return;
+    }
     if (g_seatAsk.refused) {
         g_seatAsk.refused = false;
         Vehicle asked = vehicleFor(g_seatAsk.net);
@@ -1915,6 +1966,61 @@ std::string flagText(uint8_t f) {
     if (f & F_SWIM) s += "+nada";
     if (f & F_CLIMB) s += "+trepa";
     return s;
+}
+
+// ---- crouching: which native tells it in this build ------------------------------------------------------------
+// IS_PED_DUCKING's name is only inferred in the native table, and in a session (23:08) it never said we crouched.
+// Every change of it, of GET_PED_CROUCH_MOVEMENT (also inferred) and of our height above the ground goes to the log
+// ("crouch: ..."), so one crouch in a game shows which one moves. duck_detect picks what sets the ducking flag:
+// ducking (default, as before), crouch (also GET_PED_CROUCH_MOVEMENT not 0) or height (on foot, below duck_height).
+bool guardedCrouchMove(Ped me, int& out) {
+    __try {
+        out = vh::invoke<int>(0x294D59B6750719B8ull, me, 0);  // GET_PED_CROUCH_MOVEMENT
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedHeightAboveGround(Ped me, float& out) {
+    __try {
+        out = vh::invoke<float>(0x5F709C16F2C4A451ull, me, FALSE);  // GET_ENTITY_HEIGHT_ABOVE_GROUND
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint8_t duckWatch(Ped me, uint8_t f, uint64_t now) {
+    static bool crouchBroken = false, heightBroken = false;
+    static int lastDuck = -1, lastCrouch = -12345, lines = 0;
+    static float lastH = -1;
+    static uint64_t lastLine = 0;
+    int crouch = 0;
+    bool haveCrouch = false;
+    if (!crouchBroken) {
+        haveCrouch = guardedCrouchMove(me, crouch);
+        if (!haveCrouch) {
+            crouchBroken = true;
+            logf("crouch: GET_PED_CROUCH_MOVEMENT failed (guarded): not read again");
+        }
+    }
+    float h = -1;
+    if (!heightBroken && !guardedHeightAboveGround(me, h)) {
+        heightBroken = true;
+        h = -1;
+        logf("crouch: GET_ENTITY_HEIGHT_ABOVE_GROUND failed (guarded): not read again");
+    }
+    bool onFoot = !(f & (F_VEHICLE | F_JUMP | F_FALL | F_CLIMB | F_SWIM));
+    bool duck = (f & F_DUCK) != 0;
+    bool changed = static_cast<int>(duck) != lastDuck || (haveCrouch && crouch != lastCrouch) ||
+                   (onFoot && h > 0 && std::fabs(h - lastH) > 0.15f);
+    if (changed && lines < 80 && now - lastLine >= 200) {
+        ++lines;
+        lastLine = now;
+        logf("crouch: IS_PED_DUCKING %d, GET_PED_CROUCH_MOVEMENT %d%s, height above ground %.2f m, %s%s", (int)duck, crouch,
+             haveCrouch ? "" : " (not read)", h, flagText(f).c_str(), lines == 80 ? " (last crouch line)" : "");
+        lastDuck = duck;
+        lastCrouch = crouch;
+        lastH = h;
+    }
+    if (onFoot && g_cfg.duckDetect == 1 && haveCrouch && crouch != 0) f |= F_DUCK;
+    if (onFoot && g_cfg.duckDetect == 2 && h > 0.05f && h < g_cfg.duckHeight) f |= F_DUCK;
+    return f;
 }
 
 // Models the game would not make this session: spawnPed holds the script up to 300 frames
@@ -2537,6 +2643,9 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
     }
     showAgain(id, rm);
     Entity in = pedInSeat(v, rm.seat);
+    // We are pulling it out of that seat (jack_sync): its VEHICLE node is late, it is not put back in.
+    if (g_jackHold.victim == id && g_jackHold.net == rm.vehNet && g_jackHold.seat == rm.seat && now < g_jackHold.until && in != rm.ped)
+        return true;
     if (in != rm.ped && now - rm.lastSeatTry > 1000) {
         bool first = rm.lastSeatTry == 0;
         rm.lastSeatTry = now;
@@ -2931,6 +3040,7 @@ void mirrorReport(uint64_t now) {
     m = MirrorStats{};
     m.since = now;
 }
+
 
 uint64_t currentWeapon(Ped me);
 void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
@@ -5177,7 +5287,7 @@ void tickBody() {
         }
         std::memcpy(g_prevPos, p.pos, sizeof g_prevPos);
         g_prevPosT = now;
-        p.flags = stateFlags(me);
+        p.flags = duckWatch(me, stateFlags(me), now);
         // The jump: IS_PED_JUMPING or rising fast on foot (jump_vz); the motion node goes from here too.
         bool jumped = false;
         p.flags = ourMotion(me, p.flags, p.vel[2], now, jumped);

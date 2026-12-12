@@ -134,9 +134,14 @@ blob, takes part; an older client or server ignores the blob and everything stay
   takes part puts the epoch after the pose of its vehicle MOVEs (u16; an older server does not read it),
   and the server drops a MOVE with another epoch. A new owner that sends no pose of it within 2 s loses
   it to the next nearest, or to the server.
-- Seats: SEAT_REQUEST (12, client): u16 vehicle, i8 seat, u8 1 take / 0 leave. SEAT (13, server): u16
+- Seats: SEAT_REQUEST (12, client): u16 vehicle, i8 seat, u8 1 take / 0 leave / 2 jack (take it from the
+  player in it). SEAT (13, server): u16
   vehicle, i8 seat, u16 player (0: free), u8 result: 0 the seat's state (to everyone who takes part and
-  sees the vehicle), or to the asker alone 1 taken (by player), 2 too far (over 12 m), 3 no such vehicle.
+  sees the vehicle), or to the asker alone 1 taken (by player), 2 too far (over 12 m), 3 no such vehicle;
+  4 jacked, to the player pulled out alone (player: who took it; their game gets them out).
+  A jack is given when the server's `vimp_jacking` is on (default) and the asker is within 12 m; else it is
+  refused as a take would be (an older server reads 2 as a take). For 6 s after, the VEHICLE node of the
+  player pulled out naming that seat does not take it back.
   A seat asked for is held 10 s for the player's VEHICLE node to say they sit there; the VEHICLE node
   also fills and frees seats. Asking for the wheel of a vehicle with no driver hands it over.
 - Joining again (a new session, a new id): the game's client asks for each of its vehicles back under its
@@ -159,7 +164,7 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 9 | HELLO_CHAT | (none) | client: I show chat. Until then the server sends this client no CHAT |
 | 10 | HELLO_VEHICLES | (none) | both ways: I take part in vehicles handed over (below) |
 | 11 | OWNER | u16 vehicle, u16 owner, u16 epoch, u8 reason | server |
-| 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take | client |
+| 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take (0 leave, 1 take, 2 jack) | client |
 | 13 | SEAT | u16 vehicle, i8 seat, u16 player, u8 result | server |
 | 14 | HELLO_LATENT | (none) | both ways: I put latent events back together (below) |
 | 15 | LATENT | u32 transfer number, u32 total, u32 offset, bytes | both ways: a piece of a latent event |

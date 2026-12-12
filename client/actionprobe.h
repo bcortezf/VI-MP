@@ -95,6 +95,9 @@ const Flag kFlags[] = {
     {"shooting", "IS_PED_SHOOTING", 0x32F80E5ECB9E97D7ull, 1},
     {"reloading", "IS_PED_RELOADING", 0x739BA6AEDB4EFF39ull, 1},
     {"getting_in", "IS_PED_GETTING_INTO_A_VEHICLE", 0xA8DDB87144F9D4D4ull, 1},
+    {"ducking", "IS_PED_DUCKING", 0x4A3A181499F79EF6ull, 1},
+    {"crouch_move", "GET_PED_CROUCH_MOVEMENT", 0x294D59B6750719B8ull, 2},
+    {"action_mode", "IS_PED_USING_ACTION_MODE", 0x2F7A08BAFF18CB97ull, 1},
 };
 constexpr int kFlagCount = sizeof kFlags / sizeof kFlags[0];
 constexpr int kOffWeapon = kFlagCount, kOffTarget = kFlagCount + 1, kOffInCar = kFlagCount + 2;
