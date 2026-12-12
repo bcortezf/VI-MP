@@ -39,6 +39,9 @@
 # Whether a player may pull another player out of a car seat and take it (as in the game): on or off.
 # Off: that seat is refused, and the player is sent to a free seat. Default: on.
 #set vimp_jacking "on"
+# A chat line to everyone when a player dies: "Ana killed Beto" (the last player whose hit reached them, within
+# 10 s), "Ana ran over Beto" (with their car), or "Beto died" (anything else). Default: on.
+#set vimp_death_messages "on"
 # Where freeroam players start: x,y,z or x,y,z,heading. Default: the game's own start.
 #set vimp_spawn "0.0,0.0,0.0,0.0"
 # Metres within which players see each other. 50 to 1000. Default: 300.

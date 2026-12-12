@@ -36,7 +36,7 @@ fn usage() -> ! {
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
-         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_relay, vimp_relay_batch_ms and vimp_resources); resources come from
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_relay, vimp_relay_batch_ms, vimp_death_messages and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
          Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
          (sv_masterUrl changes where to).
@@ -122,6 +122,13 @@ fn config() -> (String, Config, Opts) {
                         "instant" => c.relay_instant = true,
                         "tick" => c.relay_instant = false,
                         _ => log(&format!("server.cfg: vimp_relay {r} is not instant or tick: keeping {}", if c.relay_instant { "instant" } else { "tick" })),
+                    }
+                }
+                if let Some(d) = cfg.var("vimp_death_messages").filter(|s| !s.trim().is_empty()) {
+                    match d.trim().to_ascii_lowercase().as_str() {
+                        "on" | "1" | "true" => c.death_messages = true,
+                        "off" | "0" | "false" => c.death_messages = false,
+                        _ => log(&format!("server.cfg: vimp_death_messages {d} is not on or off: keeping {}", if c.death_messages { "on" } else { "off" })),
                     }
                 }
                 if let Some(b) = cfg.var("vimp_relay_batch_ms").filter(|s| !s.trim().is_empty()) {

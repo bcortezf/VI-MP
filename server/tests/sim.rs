@@ -1923,6 +1923,55 @@ mod pvp {
         }
     }
 
+    /// A death is told to everyone in the chat: by whoever hurt the victim last (within 10 s), with a car when the
+    /// hit came with none, or by nothing; once per death; not at all with vimp_death_messages off.
+    #[test]
+    fn a_death_is_told_with_its_killer() {
+        let deaths = |c: &Client| -> Vec<String> {
+            chat(c).into_iter().filter(|l| l.contains("killed") || l.contains("ran over") || l.contains("died")).collect()
+        };
+        for seed in 1..=2 {
+            let (mut w, a, b) = two(Config::default(), 0.20, seed);
+            let (ida, idb) = (w.id(a), w.id(b));
+            // Ana shoots Beto, then Beto dies (his HEALTH node says so twice: one line).
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 120, PISTOL));
+            near(&mut w, a, b, 2_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 1_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 2_000);
+            // He comes back; then dies with no one's hit (a fall).
+            w.cl[b].set_node(idb, NODE_HEALTH, health(200, false));
+            near(&mut w, a, b, 1_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 2_000);
+            // Beto runs Ana over.
+            w.cl[b].set_node(idb, NODE_HEALTH, health(200, false));
+            w.cl[b].send_blob(blob::KIND_HIT, &blob::hit(ida, 200, 0));
+            near(&mut w, a, b, 2_000);
+            w.cl[a].set_node(ida, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 3_000);
+            let want = vec!["Ana killed Beto".to_string(), "Beto died".into(), "Beto ran over Ana".into()];
+            assert_eq!(deaths(&w.cl[a]), want, "seed {seed}: Ana's chat");
+            assert_eq!(deaths(&w.cl[b]), want, "seed {seed}: Beto's chat");
+        }
+        // A hit too long before the death is no kill; with vimp_death_messages off, no line at all.
+        let (mut w, a, b) = two(Config::default(), 0.0, 3);
+        let idb = w.id(b);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 50, PISTOL));
+        near(&mut w, a, b, 11_000);
+        w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+        near(&mut w, a, b, 1_000);
+        assert_eq!(deaths(&w.cl[a]), vec!["Beto died".to_string()]);
+        let (mut w, a, b) = two(Config { death_messages: false, ..Config::default() }, 0.0, 4);
+        let idb = w.id(b);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 50, PISTOL));
+        near(&mut w, a, b, 1_000);
+        w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+        near(&mut w, a, b, 1_000);
+        assert!(deaths(&w.cl[a]).is_empty());
+    }
+
     #[test]
     fn with_vimp_pvp_off_no_hit_arrives() {
         let cfg = Config { pvp: vimp_server::pvp::Rule::Off, ..Config::default() };

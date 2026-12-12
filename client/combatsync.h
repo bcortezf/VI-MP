@@ -403,7 +403,10 @@ void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
     // the same slow frame are 120 ms apart on their player's clock and both shown.
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) return shotSkipped(id, rm, SKIP_NO_COPY);
     if (ENTITY::IS_ENTITY_DEAD(rm.ped)) return shotSkipped(id, rm, SKIP_DEAD);
-    if (PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE)) return shotSkipped(id, rm, SKIP_VEHICLE);
+    // shot_vehicle=1: a shot from a car (a drive-by) is shown too, passing through the copy's own car; 0: skipped,
+    // as before 0.2.7-beta.5 (its player's game sent it all along).
+    bool inCar = PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE) != 0;
+    if (inCar && !g_cfg.shotVehicle) return shotSkipped(id, rm, SKIP_VEHICLE);
     if (!std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2])) return shotSkipped(id, rm, SKIP_BAD);
     if (rm.sync.lastShotT && tdiff(rm.sync.shotT, rm.sync.lastShotT) < 40) return shotSkipped(id, rm, SKIP_TOO_SOON);
     rm.sync.lastShotT = rm.sync.shotT ? rm.sync.shotT : 1;
@@ -416,6 +419,19 @@ void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
     // aim_sync: the copy keeps its weapon up at the shot; with shot_task=1 an aiming copy fires its own weapon.
     bool wasAiming = rm.aimState.on && rm.aimPed == rm.ped;
     Hash w = static_cast<Hash>(rm.weapon & 0xFFFFFFFFull);
+    if (inCar) {
+        // No turning a seated ped, no aim order: from its hand (or its weapon's muzzle), its car left out of the way.
+        Entity car = vh::invoke<Entity>(0xE5D157829F6B52FEull, rm.ped, FALSE);  // GET_VEHICLE_PED_IS_USING
+        Entity gun{};
+        bool fromMuzzle = aimsync::muzzle(rm.ped, copy, at, hand, gun);
+        if (!fromMuzzle) ++rm.sync.fromHand;
+        MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(vec(hand[0], hand[1], hand[2]), vec(at[0], at[1], at[2]), 0, TRUE,
+                                                              w ? w : kDefaultGun, Entity{}, TRUE, -1.0f, FALSE, car, Entity{});
+        if (often(++g_shots.played))
+            logf("shot: player %u (%s) fires from its car at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0],
+                 at[1], at[2], w ? w : kDefaultGun, g_shots.played);
+        return;
+    }
     if (aimsync::shot(id, rm, at, now)) {
         if (often(++g_shots.played))
             logf("shot: player %u (%s) fires at %.1f %.1f %.1f with its own weapon (%u shown so far)", id, rm.name.c_str(), at[0], at[1], at[2], g_shots.played);
