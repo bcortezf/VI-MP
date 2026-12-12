@@ -5362,33 +5362,6 @@ void tick() {
     if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
 }
 
-// conn_lost: the countdown ran out. A BYE (the server would drop us anyway), the other players' copies taken away, our
-// lanes reset; no more HELLOs (g_lost.dropped). conn_lost_quit=1: the game closes, as elaaabozak's VI-MP does.
-void netDisconnect(uint64_t now) {
-    logf("net: the server sent nothing for %llu s: disconnected%s", (unsigned long long)((now - g_lastHeard) / 1000),
-         g_cfg.connLostQuit ? "; the game closes (conn_lost_quit=1)" : " (join again from the launcher)");
-    sendMsg(Writer(BYE));
-    for (auto it = g_remotes.begin(); it != g_remotes.end();) {
-        if (it->first == kMirrorId) { ++it; continue; }
-        deletePed(it->second);
-        it = g_remotes.erase(it);
-    }
-    g_myId = -1;
-    g_lastFromServer = 0;
-    g_everJoined = false;
-    g_lateness.clear();
-    g_relSend = RelSend{};
-    g_relRecv = RelRecv{};
-    vsync::reset();
-    g_controlsVersion.clear();
-    scripts::reset();
-    drops::reset();
-    g_lostAt = now;
-    if (g_cfg.connLostQuit) {
-        logf("net: closing the game");
-        TerminateProcess(GetCurrentProcess(), 0);
-    }
-}
 
 void tickBody() {
     uint64_t now = nowMs();
