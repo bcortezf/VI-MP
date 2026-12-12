@@ -21,6 +21,7 @@ What is in this zip
                     such as VIctory forks (Raptor); vimp.exe puts it beside that layer's program
   vimp.ini.example  client settings; copied to larp\mods\vimp.ini on the first install
   vimp-server.exe   the server (the window's "Host server" runs it for you)
+  server.cfg.example  every server setting with its default, commented: copy it to server.cfg
   vimp-bot.exe      test players for a server
   server\           an example server.cfg with the default resources (player blips, admin commands, hardcap...)
                     and one example resource

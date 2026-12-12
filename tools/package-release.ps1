@@ -29,6 +29,7 @@ function Copy-Need($from, $to) {
 # Programs
 Copy-Need "$root\target\release\vimp.exe" $dir
 Copy-Need "$root\target\release\vimp-server.exe" $dir
+Copy-Need "$root\packaging\server.cfg.example" $dir
 Copy-Need "$root\target\release\vimp-bot.exe" $dir
 Copy-Need "$root\build\client\Release\vimp.asi" $dir
 Copy-Need "$ViceHook\build\Release\ViceHook.dll" $dir
