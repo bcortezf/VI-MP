@@ -33,7 +33,15 @@ struct Params {
     size_t window = 60;       // ~3 s of poses at 20 Hz
     float riseRate = 0.15f;   // ms of delay per ms while it goes up
     float fallRate = 0.03f;   // and while it comes down
+    int stallMs = 150;        // delay_stall_ms: see ownStall (0: every pose counts, as before)
 };
+
+// Our own pass came `passGapMs` after the one before (the game stood still: loading, a hitch). What it reads waited for
+// us, not on the network: it is not counted as lateness. Counted, one 1.7 s hitch of ours took the delay of a sender on
+// a 2 ms ping to 400 ms, and it took ~10 s to come down (12-12, while the game loaded).
+inline bool ownStall(uint64_t passGapMs, const Params& k) {
+    return k.stallMs > 0 && passGapMs > static_cast<uint64_t>(k.stallMs);
+}
 
 struct Lateness {
     std::deque<int32_t> late;  // ms, newest last

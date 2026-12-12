@@ -355,7 +355,8 @@ void step(Ped me, uint64_t now) {
     if (g_cfg.deathSync && !g_deathSaid) {
         g_deathSaid = true;
         logf("death: on (death_sync=1): a dead player's copy falls and stays down; a copy dead here while its player lives "
-             "is made again after %u ms", kRespawnMs);
+             "is made again after %u ms, after its player's respawn %d ms (respawn_ms); a living player's copy is kept at "
+             "%d health at least (copy_health_floor)", static_cast<unsigned>(kRespawnMs), g_cfg.respawnMs, g_cfg.copyHealthFloor);
     }
     uint64_t weapon = 0;
     Vehicle car{};
@@ -369,6 +370,7 @@ void step(Ped me, uint64_t now) {
     cfg.death = g_cfg.deathSync;
     cfg.respawnMs = kRespawnMs;
     cfg.respawnAfterDeathMs = static_cast<uint64_t>(g_cfg.respawnMs);
+    cfg.floor = g_cfg.copyHealthFloor;
     cfg.byMe = g_cfg.damageByMe;
     cfg.meleeBlame = g_cfg.meleeBlame;
     for (auto& [id, rm] : g_remotes) {

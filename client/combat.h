@@ -211,6 +211,10 @@ struct Config {
     // respawn_ms: after its player was seen dead and is alive again (a respawn), the dead copy is made again this soon.
     // It waited respawnMs too: the copy came back 1.5 s after its player, placed each frame meanwhile (12-12, 11:34).
     uint64_t respawnAfterDeathMs = 400;
+    // copy_health_floor (with death_sync): while its player lives, a copy is kept at this much health at least. With
+    // its player's own (say 24), one blow of ours killed it here first (it fell, lay 1.5 s and was made again, twice in
+    // a fight on 12-12): its death comes from its player now. 0: its player's health, as before.
+    int floor = 0;
     // damage_by_me: which drops are ours. 0: the game's damage record, our shot's line, a punch in reach or a car we
     // drove past (as before). 1: the record (our ped or our car) or our shot's line; a punch or a ram needs the record;
     // under kMinDrop never. 2: the record only, under kMinDrop never (elaaabozak's VI-MP).
@@ -304,18 +308,20 @@ struct HealthTrack {
             owed = owedByCar = 0;
             owedRecorded = owing = owedMelee = false;
         }
-        // Its player's health (alive only), set when it changes and again while this one differs.
-        if (cfg.mirror && ownerHealth > 0 && !ownerDead && haveHere && here != ownerHealth &&
-            (!haveApplied || applied != ownerHealth || now >= retryAt) && !g.dead()) {
+        // Its player's health (alive only), set when it changes and again while this one differs; with death_sync, at
+        // least copy_health_floor.
+        int want = cfg.death && cfg.floor > ownerHealth ? cfg.floor : ownerHealth;
+        if (cfg.mirror && ownerHealth > 0 && !ownerDead && haveHere && here != want &&
+            (!haveApplied || applied != want || now >= retryAt) && !g.dead()) {
             haveApplied = true;
-            applied = ownerHealth;
+            applied = want;
             retryAt = now + kMirrorRetryMs;
-            g.setHealth(ownerHealth);
+            g.setHealth(want);
             int back = 0;
             haveHere = g.health(back);
-            out.unheld = haveHere && back != ownerHealth;
-            // Never above its player's: a set that lands late must not make its player's own loss read as ours.
-            here = std::min(back, ownerHealth);
+            out.unheld = haveHere && back != want;
+            // Never above what was set: a set that lands late must not make its player's own loss read as ours.
+            here = std::min(back, want);
         }
         haveExpected = haveHere;
         expected = here;

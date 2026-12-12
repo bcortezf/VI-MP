@@ -166,7 +166,35 @@ static void networkTests() {
     }
 }
 
+// delay_stall_ms: poses read in a pass that came after a hitch of our own are not lateness.
+void stallTests() {
+    jitter::Params k;
+    k.minMs = 70;
+    jitter::Lateness counted, skipped;
+    uint64_t now = 0;
+    for (int i = 0; i < 60; ++i) {
+        now += 50;
+        counted.add(5, now, k.window);
+        skipped.add(5, now, k.window);
+    }
+    // A 1.7 s hitch: the 34 poses that waited are read at once, 0 to 1.7 s late.
+    uint64_t gap = 1700;
+    for (int i = 0; i < 34; ++i) {
+        int32_t late = static_cast<int32_t>(gap) - 50 * i;
+        counted.add(late, now + gap, k.window);
+        if (!jitter::ownStall(gap, k)) skipped.add(late, now + gap, k.window);
+    }
+    CHECK(counted.target(k) == k.maxMs);
+    CHECK(skipped.target(k) < 150);
+    CHECK(!jitter::ownStall(33, k));       // a frame at 30 fps
+    CHECK(jitter::ownStall(549, k));
+    jitter::Params off = k;
+    off.stallMs = 0;
+    CHECK(!jitter::ownStall(5000, off));   // delay_stall_ms=0: as before
+}
+
 int main() {
+    stallTests();
     latenessTests();
     delayTests();
     slewTests();

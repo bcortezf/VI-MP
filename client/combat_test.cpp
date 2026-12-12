@@ -108,6 +108,40 @@ void reportedAndFollowed() {
     check(t.update(g, off, b, 160, false, 1100 + combat::kHitSumMs).damage == 0, "with damage_sync off nothing is sent");
 }
 
+// copy_health_floor: a copy whose player is nearly dead is not killed here by one blow of ours; its blow still counts.
+void floor() {
+    combat::Blame b;
+    b.ped = true;
+    combat::Config cfg;
+    cfg.death = true;
+    cfg.floor = 100;
+    Stub g;
+    combat::HealthTrack t;
+    t.update(g, cfg, b, 24, false, 0);
+    check(g.hp == 100, "its player has 24: the copy is kept at 100");
+    g.hurt(10, true);
+    t.update(g, cfg, b, 24, false, 100);
+    check(!g.dead() && g.hp == 100, "a blow of 10 does not kill it, and is put back");
+    combat::Outcome o = t.update(g, cfg, b, 24, false, 100 + combat::kHitSumMs);
+    check(o.damage == 10, "and is sent as ours");
+    t.update(g, cfg, b, 120, false, 2000);
+    check(g.hp == 120, "over the floor: its player's own");
+    check(t.update(g, cfg, b, 0, true, 3000).killed && g.hp <= 0, "its player dies: killed here");
+    // Off (0), or without death_sync: its player's health, as before.
+    Stub h;
+    combat::HealthTrack th;
+    combat::Config off = cfg;
+    off.floor = 0;
+    th.update(h, off, b, 24, false, 0);
+    check(h.hp == 24, "copy_health_floor=0: its player's 24");
+    Stub k;
+    combat::HealthTrack tk;
+    combat::Config noDeath = cfg;
+    noDeath.death = false;
+    tk.update(k, noDeath, b, 24, false, 0);
+    check(k.hp == 24, "death_sync=0: no floor (nothing would kill it)");
+}
+
 void deaths() {
     Stub g;
     combat::Blame b;
@@ -438,6 +472,7 @@ int main() {
     geometry();
     reportedAndFollowed();
     shotsBlame();
+    floor();
     deaths();
     unheldOnce();
     ramsAndPunches();

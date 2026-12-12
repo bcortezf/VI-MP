@@ -36,6 +36,10 @@ adaptive_delay=1
 ; over 0.4 s (lost poses) or a teleport is drawn straight. linear: always straight (as before 0.2.7).
 interp=hermite
 delay_max_ms=400
+; delay_stall_ms: when your own game stops for longer than this (ms: loading, a hitch), the other players' moves read
+; right after are not taken as a slow network. Counted, one 1.7 s hitch put a player on a 2 ms ping 400 ms behind for
+; ~10 s. 0: they count, as before.
+delay_stall_ms=150
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
 ; place_offset=0: a remote ped placed (far off, or part of the way when it lags 3 m) is put at its pose's height
@@ -296,6 +300,11 @@ death_sync=1
 ; respawn_ms: when a player comes back to life, the copy that died with them is made again this many ms later
 ; (0 to 1500). It was 1500, the wait for a copy that died here alone (which stays 1500). [death: ... made again]
 respawn_ms=400
+; copy_health_floor (with death_sync=1): while a player lives, their copy here keeps at least this much health (0 to
+; 200). Their copy used to get their own health: with 24 left, one punch killed the copy in your game, which fell and
+; came back 1.5 s later, before they really died. Now they die here when they die in their game. Your hits still count
+; the same. 0: the copy gets their own health, as before. [death: ... copy_health_floor]
+copy_health_floor=100
 
 ; player_blips=1: every other player near enough to have a copy here (vimp_range, 300 m by default) has a blip on the
 ; minimap and the pause map, on their copy (it follows them and goes when they leave). The blip has no name (this game
