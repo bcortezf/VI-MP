@@ -115,6 +115,10 @@ target_compile_options(follow_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(anim_test anim_test.cpp)
 target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)
 
+# jitter_test: the adaptive playback delay and the clock slew (jitter.h) over a simulated network, no game.
+add_executable(jitter_test jitter_test.cpp)
+target_compile_options(jitter_test PRIVATE /W4 /EHsc /utf-8)
+
 # pending_test: the game's pending vehicle table and reference pool as pending.h reads them, no game.
 add_executable(pending_test pending_test.cpp)
 target_compile_options(pending_test PRIVATE /W4 /EHsc /utf-8)

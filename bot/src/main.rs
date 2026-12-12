@@ -5,7 +5,11 @@
 //! not start with the bot prefix, then walk in circles around where that
 //! player stood when found (`--center x,y,z` sets the place instead).
 //! `--wander` makes them walk a figure eight and stop now and then, so
-//! walking, stopping and turning are all seen.
+//! walking, stopping and turning are all seen. `--activities` makes them do
+//! what players do, in turn: walk and jump, sprint, shoot, drive their own
+//! car (activities.rs).
+
+mod activities;
 
 use vimp_proto::blob;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -46,6 +50,14 @@ struct Cfg {
     /// event (msgpack arguments in hex, e.g. 9105 for (5)) once in.
     scripts: bool,
     events: Vec<(String, Vec<u8>)>,
+    /// --activities: walk and jump, sprint, shoot, drive a car (activities.rs); --car-model and --gun pick the
+    /// car's model and the pistol.
+    activities: bool,
+    /// --degrees: send headings in degrees, as the bot always did; this game build reads radians (a car's
+    /// copy spun round when it turned), so radians are the default now.
+    degrees: bool,
+    car_model: u64,
+    gun: u64,
     /// --latent name:bytes[:rate]: once in, send that script event as a latent one, with one string of that
     /// many bytes as its argument.
     latents: Vec<(String, usize, i64)>,
@@ -55,6 +67,8 @@ fn usage() -> ! {
     eprintln!(
         "vimp-bot [--server 127.0.0.1:{DEFAULT_PORT}] [--count 3] [--prefix bot] [--radius 5] [--speed 1.4]\n\
          \x20        [--center x,y,z] [--model 0x32EDCFD0174003E8] [--wander] [--seconds N] [--names Ana,Mateo] [--showcase]\n\
+         \x20        [--activities [--car-model 0xAB8A9425D879B1C4] [--gun 0x362C337E]]   (walk, jump, sprint, shoot, drive)\n\
+         \x20        [--degrees]   (headings in degrees, as before; radians by default, as the game reads them)\n\
          \x20        [--scripts] [--event name:hex] [--latent name:bytes[:rate]]\n\
          \x20        [--ghost <player name> [--delay 3] [--offset 1.5,0]]   (one bot that repeats that player)
 \n                  [--replay vimp-rec-<name>.csv [--offset 1.5,0]]   (one bot that plays a recording, in a loop)"
@@ -81,6 +95,10 @@ fn cfg() -> Cfg {
         showcase: false,
         scripts: false,
         events: Vec::new(),
+        activities: false,
+        degrees: false,
+        car_model: 0xAB8A_9425_D879_B1C4,
+        gun: 0x362C_337E,
         latents: Vec::new(),
     };
     let mut a = std::env::args().skip(1);
@@ -95,6 +113,14 @@ fn cfg() -> Cfg {
         }
         if k == "--scripts" {
             c.scripts = true;
+            continue;
+        }
+        if k == "--activities" {
+            c.activities = true;
+            continue;
+        }
+        if k == "--degrees" {
+            c.degrees = true;
             continue;
         }
         let v = a.next().unwrap_or_else(|| usage());
@@ -144,6 +170,10 @@ fn cfg() -> Cfg {
                 c.scripts = true;
             }
             "--seconds" => c.seconds = Some(v.parse().unwrap_or_else(|_| usage())),
+            "--car-model" => {
+                c.car_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage())
+            }
+            "--gun" => c.gun = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
             "--model" => {
                 c.model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage())
             }
@@ -173,9 +203,11 @@ fn place(c: [f32; 3], radius: f32, speed: f32, phase: f32, t: f32, wander: bool)
     let w = speed / radius.max(0.5);
     let a = phase + w * t;
     if wander {
-        // Figure eight; stands still 3 s out of every 15.
+        // Figure eight; stands still 3 s out of every 15, then goes on from where it stood (the time walked
+        // leaves the stops out: counting them made the bot jump 3 s of path ahead when it set off again).
         let cycle = t % 15.0;
-        let a = if cycle > 12.0 { phase + w * (t - cycle + 12.0) } else { a };
+        let walked = t - 3.0 * (t / 15.0).floor() - (cycle - 12.0).max(0.0);
+        let a = phase + w * walked;
         [c[0] + radius * a.sin(), c[1] + radius * a.sin() * a.cos(), c[2]]
     } else {
         [c[0] + radius * a.cos(), c[1] + radius * a.sin(), c[2]]
@@ -193,6 +225,8 @@ struct Bot {
     last_show: u64,
     /// The showcase turn this bot last chatted in.
     said: usize,
+    /// --activities: what this bot is doing, once there is a centre.
+    acts: Option<activities::Acts>,
 }
 
 /// The gait flags a client sends (bits 0-1: 1 walk, 2 run, 3 sprint).
@@ -240,6 +274,7 @@ fn main() {
                 shown: (i16::MIN, false, u64::MAX, false),
                 last_show: 0,
                 said: usize::MAX,
+                acts: None,
             }
         })
         .collect();
@@ -251,6 +286,8 @@ fn main() {
     let mut last_flags = 0u8;
     let mut ghost_net: Option<u16> = None;
     let period = Duration::from_millis(1000 / SEND_HZ);
+    let mut next_send = Instant::now();
+    let mut next_status = 0u64;
     let mut buf = [0u8; 1500];
     println!("{} bot(s) -> {}", c.count, c.server);
     loop {
@@ -262,11 +299,29 @@ fn main() {
             println!("done: bye sent");
             return;
         }
-        for b in bots.iter_mut() {
+        let n_bots = bots.len();
+        if c.activities && now >= next_status {
+            next_status = now + 10_000;
+            let mut by: Vec<(String, usize)> = Vec::new();
+            for b in &bots {
+                if let Some(a) = &b.acts {
+                    let k = format!("{:?}", a.stage()).to_lowercase();
+                    match by.iter_mut().find(|e| e.0 == k) {
+                        Some(e) => e.1 += 1,
+                        None => by.push((k, 1)),
+                    }
+                }
+            }
+            if !by.is_empty() {
+                println!("activities: {}", by.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "));
+            }
+        }
+        for (bi, b) in bots.iter_mut().enumerate() {
             while let Ok((n, _)) = b.sock.recv_from(&mut buf) {
                 let had = b.cl.id;
                 let said = b.cl.connecting.clone();
-                b.cl.on_datagram(&buf[..n], now);
+                // The moment it came, not the loop's: a PONG read late makes the shared clock late.
+                b.cl.on_datagram(&buf[..n], ms());
                 if b.cl.connecting != said {
                     if let Some(t) = &b.cl.connecting {
                         println!("{}: connecting: {}", b.cl.name, t.replace('\n', " | "));
@@ -424,19 +479,24 @@ fn main() {
                     if let Some((&n, r)) = human {
                         let p = r.timeline.at(r.timeline.last_t().unwrap()).unwrap();
                         println!("following {} (net {n}): circles around {:.1} {:.1} {:.1}", name_of(&b.cl, n).unwrap(), p.pos[0], p.pos[1], p.pos[2]);
-                        center = Some([p.pos[0] + c.radius + 2.0, p.pos[1], p.pos[2]]);
+                        center = Some(if c.activities { p.pos } else { [p.pos[0] + c.radius + 2.0, p.pos[1], p.pos[2]] });
                     }
                 }
-                if let Some(ctr) = center {
+                if let (Some(ctr), true) = (center, c.activities) {
+                    let (cm, gun, deg) = (c.car_model, c.gun, c.degrees);
+                    b.acts.get_or_insert_with(|| activities::Acts::new(bi, n_bots, ctr, now, cm, gun, deg)).step(&mut b.cl, id, now);
+                } else if let Some(ctr) = center {
                     let ws = *walk_start.get_or_insert(now);
                     let t = (now - ws) as f32 / 1000.0;
                     let p = place(ctr, c.radius, c.speed, b.phase, t, c.wander);
                     let dt = 1.0 / SEND_HZ as f32;
                     let vel = b.prev.map_or([0.0; 3], |q| [(p[0] - q[0]) / dt, (p[1] - q[1]) / dt, 0.0]);
                     b.prev = Some(p);
-                    // GTA heading: degrees, 0 = north (+y), counter-clockwise.
+                    // GTA heading: 0 = north (+y), counter-clockwise; radians, as this game build reads it
+                    // (--degrees: degrees, as the bot sent before).
                     let heading = if vel[0].abs() + vel[1].abs() > 0.01 {
-                        (-vel[0]).atan2(vel[1]).to_degrees().rem_euclid(360.0)
+                        let r = (-vel[0]).atan2(vel[1]);
+                        if c.degrees { r.to_degrees().rem_euclid(360.0) } else { r }
                     } else {
                         0.0
                     };
@@ -447,6 +507,32 @@ fn main() {
                 let _ = b.sock.send_to(&d, c.server);
             }
         }
-        std::thread::sleep(period);
+        // A steady 20 a second: the next send is due a period after the last one was, not a period after this
+        // round of work ended (that made it slower than 20 Hz, the slower the more bots).
+        next_send += period;
+        let left = next_send.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            next_send = Instant::now();
+        } else {
+            std::thread::sleep(left);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    /// --wander stops 3 s in every 15 and sets off again from where it stood: no step jumps.
+    #[test]
+    fn wander_never_jumps() {
+        let (c, r, v) = ([0.0, 0.0, 0.0], 5.0, 1.4);
+        let mut prev = place(c, r, v, 0.3, 0.0, true);
+        for k in 1..=1200 {
+            let p = place(c, r, v, 0.3, k as f32 * 0.05, true);
+            let d = ((p[0] - prev[0]).powi(2) + (p[1] - prev[1]).powi(2)).sqrt();
+            assert!(d < v * 0.05 * 1.6, "step {k}: {d:.2} m");
+            prev = p;
+        }
     }
 }
