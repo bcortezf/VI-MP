@@ -1150,6 +1150,49 @@ mod handover {
     }
 
     #[test]
+    fn a_jack_takes_the_seat_and_tells_the_one_pulled_out() {
+        let xs = [0.0, 4.0, 100.0];
+        let (mut w, ids, car) = setup(Conditions::bad(0.10), 8, &xs);
+        let (a, b, d) = (ids[0], ids[1], ids[2]);
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.core.seat_holder(car, -1), Some(ida), "A sits at the wheel");
+        w.cl[d].request_seat_jack(car, -1); // 100 m away: too far
+        w.cl[b].request_seat_jack(car, -1); // B pulls A out
+        // A's game names the wheel a while longer (its ped is still getting out): it does not take it back.
+        w.run(2000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.cl[d].refused_seats, vec![(car, -1, 0, blob::SEAT_TOO_FAR)]);
+        assert_eq!(w.cl[a].jacked, vec![(car, -1, idb)], "A is told who took its seat");
+        assert!(w.cl[b].refused_seats.is_empty());
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb));
+        assert_eq!(w.core.vehicle_owner(car).map(|o| o.0), Some(idb), "the new driver drives it");
+        assert!(w.cl[b].driving.contains_key(&car));
+        // A is out (no vehicle) and B sits there: B keeps it.
+        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
+        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(car, -1));
+        w.run(8000, |w| tick(w, &ids, &xs, car, 4.0, &[]));
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb));
+        assert_eq!(w.cl[a].seats.get(&(car, -1)), Some(&idb), "A sees B at the wheel");
+    }
+
+    #[test]
+    fn with_jacking_off_a_jack_is_refused_as_taken() {
+        let xs = [0.0, 4.0];
+        let (mut w, ids, car) = setup(Conditions::PERFECT, 9, &xs);
+        w.core.cfg.jacking = false;
+        let (a, b) = (ids[0], ids[1]);
+        let ida = w.id(a);
+        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        w.cl[b].request_seat_jack(car, -1);
+        w.cl[b].request_seat_jack(car, 0); // a free seat is simply given
+        w.run(1500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
+        assert_eq!(w.cl[b].refused_seats, vec![(car, -1, ida, blob::SEAT_TAKEN)]);
+        assert!(w.cl[a].jacked.is_empty());
+        assert_eq!(w.core.seat_holder(car, -1), Some(ida));
+        assert_eq!(w.core.seat_holder(car, 0), Some(w.id(b)));
+    }
+
+    #[test]
     fn an_older_client_keeps_its_car_and_is_sent_none_of_this() {
         let mut w = World::new(Conditions::PERFECT, 7);
         let (a, b) = (w.add("Old"), w.add("New"));

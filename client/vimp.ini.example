@@ -121,8 +121,13 @@ jump_vz=2.5
 jump_hold_ms=800
 ; Stances of remote players, off by default: stance_sync=1 turns on all three, or each on its own:
 ; down_sync (ragdoll or a fall over 1 s: knocked out until it gets up), duck_sync (ducking while still),
-; climb_sync (TASK_CLIMB when it climbs). [stance:]
+; climb_sync (TASK_CLIMB when it climbs). duck_sync is now on by default (duck_sync=0: off). [stance:]
 stance_sync=0
+; duck_detect: how your game tells the others you crouch. ducking (default, as before): IS_PED_DUCKING. crouch:
+; also GET_PED_CROUCH_MOVEMENT. height: on foot and lower than duck_height metres above the ground. Every change
+; of all three goes to the log either way, to see which one works in this build. [crouch:]
+duck_detect=ducking
+duck_height=0.70
 ; melee_sync=1: a remote player punching a player is played with the game's own fighting (TASK_COMBAT_PED, real AI:
 ; it may hurt). Your punches are always sent. [melee:]
 melee_sync=0
@@ -139,6 +144,12 @@ pad=
 ; jack_guard=1: getting into a seat another player sits in, you go for a free seat instead of pulling them out.
 ; [jack guard:]
 jack_guard=1
+; jack_sync=1 (with jack_guard=1): instead, the server is asked to give you that seat; if it does (its
+; vimp_jacking is on), you pull them out as the game does, they get out in their game and you drive. Refused (or
+; an older server): a free seat, as jack_guard does. 0: always the free seat. jacked_leave: the flags your ped gets
+; out with when someone takes your seat (0: the usual way). [jack:]
+jack_sync=1
+jacked_leave=0
 
 ; pending_guard=1: the game lists each new car in a table of 100 until it has finished making it, and the 101st
 ; hangs it. No car is asked for while 60 are listed, and a car of ours still listed 3 s after it appeared, or about
@@ -190,6 +201,10 @@ hurt_apply=1
 ; shot_sync=1: another player's shot fires a bullet of 0 damage from their copy's gun hand to where theirs went (flash,
 ; sound, tracer, impacts here; the copy turns to it). It hurts nobody: their hits come as damage_sync. 0: only logged.
 shot_sync=1
+; aim_task=1: a player who aims has their copy walk (or stand) with its weapon up toward where they aim, and keep
+; it up aim_hold_ms after the last aim (shots no longer drop it). 0: the copy only turns to the aim point. [aim:]
+aim_task=1
+aim_hold_ms=700
 ; death_sync=1: when a player dies, their copy here is killed and lies where it fell (no orders, not moved); when they
 ; are alive again, or their copy died here of something else (a car, an explosion) while they live, it is made again
 ; 1.5 s later where they are. 0: copies are left to the game.

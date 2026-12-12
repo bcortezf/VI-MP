@@ -352,7 +352,7 @@ void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
     Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float copy[3] = {c.x, c.y, c.z}, hand[3], h = 0;
     combat::gunHand(copy, at, hand, h);
-    ENTITY::SET_ENTITY_HEADING(rm.ped, h);
+    if (!rm.aimTasked) ENTITY::SET_ENTITY_HEADING(rm.ped, h);  // aiming (aim_task), its aim order turns it
     Vector3 from = vec(hand[0], hand[1], hand[2]);
     Hash w = static_cast<Hash>(rm.weapon & 0xFFFFFFFFull);
     MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(from, vec(at[0], at[1], at[2]), 0, TRUE, w ? w : kDefaultGun, Entity{}, TRUE,

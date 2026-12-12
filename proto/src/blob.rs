@@ -72,6 +72,16 @@ pub const SEAT_OK: u8 = 0;
 pub const SEAT_TAKEN: u8 = 1;
 pub const SEAT_TOO_FAR: u8 = 2;
 pub const SEAT_NO_VEHICLE: u8 = 3;
+/// To the player pulled out of a seat by a jack (`SEAT_REQUEST_JACK`): `player` is who took it. Their game gets
+/// their ped out. An older client takes it as a refusal it did not ask for, and does nothing.
+pub const SEAT_JACKED: u8 = 4;
+
+/// KIND_SEAT_REQUEST's last byte: leave the seat, take it if free, or take it from the player in it (a jack: the
+/// server gives it when its `vimp_jacking` is on). An older server reads any byte but 0 as a take: it refuses a
+/// jack with SEAT_TAKEN, as before.
+pub const SEAT_REQUEST_LEAVE: u8 = 0;
+pub const SEAT_REQUEST_TAKE: u8 = 1;
+pub const SEAT_REQUEST_JACK: u8 = 2;
 
 /// The longest chat line, in characters; longer ones are cut.
 pub const MAX_CHAT_CHARS: usize = 150;
@@ -269,6 +279,19 @@ pub fn seat_request(net: u16, seat: i8, take: bool) -> Vec<u8> {
 
 pub fn read_seat_request(b: &[u8]) -> Option<(u16, i8, bool)> {
     Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), *b.get(2)? as i8, *b.get(3)? != 0))
+}
+
+/// KIND_SEAT_REQUEST asking to take a seat from the player in it (`SEAT_REQUEST_JACK`).
+pub fn seat_request_jack(net: u16, seat: i8) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.push(seat as u8);
+    v.push(SEAT_REQUEST_JACK);
+    v
+}
+
+/// KIND_SEAT_REQUEST with its last byte as it came (`SEAT_REQUEST_*`; any other byte but 0 is a take).
+pub fn read_seat_request_mode(b: &[u8]) -> Option<(u16, i8, u8)> {
+    Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), *b.get(2)? as i8, *b.get(3)?))
 }
 
 /// KIND_SEAT: u16 vehicle net, i8 seat, u16 player in it (0: free), u8 result (`SEAT_*`; with a refusal the
