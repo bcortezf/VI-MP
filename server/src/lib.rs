@@ -32,7 +32,7 @@ use vimp_proto::{blob, latent};
 use vimp_proto::{
     newer16, read_info_request, read_shot, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
     DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
-    NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
+    NODE_HEALTH, NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -115,7 +115,18 @@ pub struct Config {
     /// vimp_relay instant (default): a pose goes on to the players who see its entity as it comes, and a reliable item
     /// (an event, a node) as soon as it is queued, not at the next tick (up to 50 ms later at 20 Hz). tick: as before.
     pub relay_instant: bool,
+    /// vimp_relay_batch_ms: with relay_instant, a player is sent poses at most once in this many ms: a pose goes at
+    /// once if the last went that long ago, else with the others at the end of the wait, one datagram (up to
+    /// PER_PACKET poses), not one per pose. With 32 players a client got ~640 datagrams a second, the server ~20 000;
+    /// 10 ms: at most ~100 a second per client, and no wait at all with a few players. 0: each at once.
+    pub relay_batch_ms: u64,
+    /// vimp_death_messages: a chat line to everyone when a player dies: who killed them (the last player whose hit
+    /// reached them, within KILL_CREDIT_MS) or that they died. Off: no line.
+    pub death_messages: bool,
 }
+
+/// A death is put down to the last player who hurt the victim this long before it, at most.
+pub const KILL_CREDIT_MS: u64 = 10_000;
 
 impl Default for Config {
     fn default() -> Self {
@@ -131,6 +142,8 @@ impl Default for Config {
             jacking: true,
             weapon_drops: true,
             relay_instant: true,
+            relay_batch_ms: 10,
+            death_messages: true,
         }
     }
 }
@@ -204,6 +217,10 @@ struct Player {
     drops: bool,
     /// Routing bucket (FiveM: SetPlayerRoutingBucket); only entities in the same bucket are visible.
     bucket: i32,
+    /// Dead, as its HEALTH node last said (`death_messages`).
+    dead: bool,
+    /// The last player whose hit reached it: who, when, with what (0: their car).
+    last_hurt: Option<(u16, u64, u64)>,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -332,6 +349,11 @@ pub struct Core {
     next_id: u16,
     tick: u32,
     out: Vec<(SocketAddr, Vec<u8>)>,
+    /// relay_instant: poses waiting for their batch, by the player they go to, with when it goes; when each player
+    /// was last sent a batch; and the soonest batch.
+    relay_out: HashMap<u16, (Vec<Moved>, u64)>,
+    relay_last: HashMap<u16, u64>,
+    relay_due: Option<u64>,
     /// Lines for the console, for the caller to take.
     pub log: Vec<String>,
     /// The client side of the started resources, in start order: their files, then they start.
@@ -382,6 +404,9 @@ impl Core {
             next_id: 0,
             tick: 0,
             out: Vec::new(),
+            relay_out: HashMap::new(),
+            relay_last: HashMap::new(),
+            relay_due: None,
             log: Vec::new(),
             client_resources: Vec::new(),
             script_in: Vec::new(),
@@ -733,6 +758,7 @@ impl Core {
     /// `now`: the server's clock, in milliseconds (the shared clock).
     pub fn on_datagram(&mut self, from: SocketAddr, b: &[u8], now: u64) {
         self.now = now;
+        self.poll(now);
         // The server list and freeroam ask what we are, outside any session.
         if let Some(t) = read_info_request(b) {
             let info = ServerInfo {
@@ -862,13 +888,19 @@ impl Core {
                     self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
                 }
                 if instant {
-                    // On at once to everyone who sees it (a player who does not yet gets it, with the entity, at the tick).
-                    let to: Vec<SocketAddr> =
-                        self.players.iter().filter(|(&i, p)| i != id && p.sees.contains(&net)).map(|(_, p)| p.addr).collect();
-                    let m = Msg::Snapshot { tick: self.tick, moved: vec![Moved { net, t, pose }] };
-                    for a in to {
-                        self.send(a, &m);
+                    // On to everyone who sees it (a player who does not yet gets it, with the entity, at the tick):
+                    // at once with relay_batch_ms 0, else with the other poses of the next few ms.
+                    let to: Vec<u16> =
+                        self.players.iter().filter(|(&i, p)| i != id && p.sees.contains(&net)).map(|(&i, _)| i).collect();
+                    let batch = self.cfg.relay_batch_ms;
+                    for i in to {
+                        let due = self.relay_last.get(&i).map_or(now, |&l| (l + batch).max(now));
+                        let q = self.relay_out.entry(i).or_insert_with(|| (Vec::new(), due));
+                        q.0.retain(|m| m.net != net);  // an older pose of the same entity still waiting: the newest goes
+                        q.0.push(Moved { net, t, pose });
+                        self.relay_due = Some(self.relay_due.map_or(q.1, |d| d.min(q.1)));
                     }
+                    self.poll(now);
                 }
             }
             (Msg::Rel { seq, item }, Some(id)) => {
@@ -892,6 +924,32 @@ impl Core {
         if self.cfg.relay_instant {
             self.flush_reliable(now, id);
         }
+    }
+
+    /// relay_instant: the poses waiting for their batch go, when it is due. The server's loop calls it every pass
+    /// (every datagram and at least every 5 ms); a datagram and the tick call it too.
+    pub fn poll(&mut self, now: u64) {
+        if self.relay_due.is_some_and(|d| now >= d) {
+            self.flush_relay(now);
+        }
+    }
+
+    fn flush_relay(&mut self, now: u64) {
+        let ready: Vec<u16> = self.relay_out.iter().filter(|(_, (_, due))| *due <= now).map(|(&i, _)| i).collect();
+        self.relay_last.retain(|i, _| self.players.contains_key(i));
+        for i in ready {
+            let Some((mut moved, _)) = self.relay_out.remove(&i) else { continue };
+            let Some(p) = self.players.get(&i) else { continue };
+            self.relay_last.insert(i, now);
+            // Still seen and still there (a pose after its entity's GONE would bring it back).
+            moved.retain(|m| p.sees.contains(&m.net) && self.entities.contains_key(&m.net));
+            let a = p.addr;
+            for chunk in moved.chunks(PER_PACKET) {
+                let m = Msg::Snapshot { tick: self.tick, moved: chunk.to_vec() };
+                self.send(a, &m);
+            }
+        }
+        self.relay_due = self.relay_out.values().map(|(_, d)| *d).min();
     }
 
     /// relay_instant: the reliable items queued by this datagram (events, nodes, seats) go now, not at the next tick,
@@ -1067,6 +1125,8 @@ impl Core {
                 hits: combat::Bucket::new(combat::HIT_BURST),
                 drops: false,
                 bucket: entities::DEFAULT_BUCKET,
+                dead: false,
+                last_hurt: None,
             },
         );
         let key = self.pvp_key(id);
@@ -1114,8 +1174,12 @@ impl Core {
                     self.log.push(if w == 0 { format!("weapon: {name} (id {id}) holds nothing") } else { format!("weapon: {name} (id {id}) holds 0x{w:08X}") });
                 }
                 let player_vehicle = node == NODE_VEHICLE && net == id && e.kind == ENTITY_PLAYER;
+                let player_health = node == NODE_HEALTH && net == id && e.kind == ENTITY_PLAYER;
                 if player_vehicle {
                     self.on_vehicle_node(id, &data);
+                }
+                if player_health && data.len() >= 3 {
+                    self.on_health_node(id, data[2] != 0);
                 }
                 self.to_seers(net, Item::Node { net, node, version, data });
             }
@@ -1411,7 +1475,38 @@ impl Core {
         let key = self.pvp_key(from);
         self.pvp.hurt_someone(&key, self.now);
         self.combat.hits_delivered += 1;
+        let now = self.now;
+        if let Some(p) = self.players.get_mut(&target) {
+            p.last_hurt = Some((from, now, weapon));
+        }
         self.blob_to(target, blob::KIND_HURT, &blob::hurt(from, damage.min(combat::DAMAGE_CAP), weapon));
+    }
+
+    /// A player's HEALTH node: when it says they died, the chat line (`death_messages`) and the console's.
+    fn on_health_node(&mut self, id: u16, dead: bool) {
+        let now = self.now;
+        let Some(p) = self.players.get_mut(&id) else { return };
+        let was = std::mem::replace(&mut p.dead, dead);
+        if !dead {
+            if was {
+                p.last_hurt = None;  // alive again: an old hit kills no one
+            }
+            return;
+        }
+        if was {
+            return;
+        }
+        let victim = p.name.clone();
+        let by = p.last_hurt.take().filter(|&(k, at, _)| k != id && now.saturating_sub(at) <= KILL_CREDIT_MS);
+        let line = match by.and_then(|(k, _, w)| self.players.get(&k).map(|kp| (kp.name.clone(), w))) {
+            Some((killer, 0)) => format!("{killer} ran over {victim}"),
+            Some((killer, _)) => format!("{killer} killed {victim}"),
+            None => format!("{victim} died"),
+        };
+        self.log.push(format!("death: {line}"));
+        if self.cfg.death_messages {
+            self.say(&line);
+        }
     }
 
     /// A hit a weaponDamageEvent handler cancelled.
@@ -1872,6 +1967,7 @@ impl Core {
     /// One tick (`Config::tick_hz`, 20 a second by default): timeouts, who sees what, snapshots, reliable items due, acks.
     pub fn step(&mut self, now: u64) {
         self.now = now;
+        self.poll(now);
         self.tick = self.tick.wrapping_add(1);
         let gone: Vec<u16> =
             self.players.iter().filter(|(_, p)| now.saturating_sub(p.last_seen) > TIMEOUT_MS).map(|(&id, _)| id).collect();

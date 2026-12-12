@@ -23,6 +23,10 @@ struct World {
     /// A client that has quit: it neither sends nor hears.
     dead: Vec<bool>,
     now: u64,
+    /// Datagrams the server sent to the clients.
+    to_clients: u64,
+    /// How far one frame goes (10 ms; 1 to see waits under 10 ms).
+    step_ms: u64,
 }
 
 impl World {
@@ -31,7 +35,7 @@ impl World {
     }
 
     fn with(cfg: Config, cond: Conditions, seed: u64) -> World {
-        World { core: Core::new(cfg), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
+        World { core: Core::new(cfg), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0, to_clients: 0, step_ms: 10 }
     }
 
     fn add(&mut self, name: &str) -> usize {
@@ -87,10 +91,12 @@ impl World {
                 self.cl[to - 1].on_datagram(&b, l);
             }
         }
+        self.core.poll(now);
         if now % 50 == 0 {
             self.core.step(now);
         }
         for (a, b) in self.core.take_out() {
+            self.to_clients += 1;
             self.net.send(now, SERVER, (a.port() - 10_000) as usize, b);
         }
         for i in 0..self.cl.len() {
@@ -102,7 +108,7 @@ impl World {
                 self.net.send(now, i + 1, SERVER, b);
             }
         }
-        self.now += 10;
+        self.now += self.step_ms;
     }
 
     /// `ms` of frames; `f` runs before each one.
@@ -418,6 +424,59 @@ fn instant_relay_gets_poses_and_events_there_sooner() {
     assert!(inst_pose + 8.0 < tick_pose, "poses: instant {inst_pose:.0} ms, tick {tick_pose:.0} ms");
     assert!(inst_ev + 15.0 < tick_ev, "events: instant {inst_ev:.0} ms, tick {tick_ev:.0} ms");
     assert!(inst_ev_l + 30.0 < tick_ev_l, "events with loss: instant {inst_ev_l:.0} ms, tick {tick_ev_l:.0} ms");
+}
+
+/// `n` players walking near each other, each sending at 20 Hz on its own 10 ms slot: datagrams a second each client
+/// gets from the server, and how old the newest pose of player 0 is at player 1.
+fn crowd(n: usize, instant: bool, batch_ms: u64) -> (f64, f64) {
+    let cond = Conditions { loss: 0.0, duplicate: 0.0, delay_ms: 25, jitter_ms: 20 };
+    let mut w = World::new(cond, 21);
+    w.step_ms = 1;
+    w.core.cfg.relay_instant = instant;
+    w.core.cfg.relay_batch_ms = batch_ms;
+    let ids: Vec<usize> = (0..n).map(|i| w.add(&format!("P{i}"))).collect();
+    let send = |w: &mut World| {
+        for &i in &ids {
+            if w.now % 50 == (i as u64 * 7) % 50 && w.cl[i].id.is_some() {
+                let (id, l) = (w.id(i), w.local(i));
+                w.cl[i].send_move(id, at(i as f32 * 2.0), l);
+            }
+        }
+    };
+    w.run(3000, send);
+    let id0 = w.id(ids[0]);
+    let start = w.to_clients;
+    let (mut age, mut k) = (0u64, 0u64);
+    w.run(10_000, |w| {
+        send(w);
+        let Some(st) = w.cl[ids[1]].server_now(w.local(ids[1])) else { return };
+        if let Some(last) = w.cl[ids[1]].remotes.get(&id0).and_then(|r| r.timeline.last_t()) {
+            age += st.wrapping_sub(last) as u64;
+            k += 1;
+        }
+    });
+    ((w.to_clients - start) as f64 / 10.0 / n as f64, age as f64 / k.max(1) as f64)
+}
+
+#[test]
+fn a_crowd_gets_its_poses_soon_in_few_datagrams() {
+    let n = 32;
+    let (tick_pkts, tick_age) = crowd(n, false, 10);
+    let (each_pkts, each_age) = crowd(n, true, 0);
+    let (batch_pkts, batch_age) = crowd(n, true, 10);
+    eprintln!(
+        "{n} players, datagrams a second per client / newest pose age: tick {tick_pkts:.0} / {tick_age:.0} ms, \
+         instant each {each_pkts:.0} / {each_age:.0} ms, instant batched 10 ms {batch_pkts:.0} / {batch_age:.0} ms"
+    );
+    assert!(each_pkts > 400.0, "instant, one per pose: {each_pkts:.0} a second");
+    // ~100 batches and the tick's 20 snapshots (empty when every pose already went: they keep the line alive).
+    assert!(batch_pkts <= 125.0, "batched: {batch_pkts:.0} a second");
+    assert!(batch_age + 5.0 < tick_age, "batched {batch_age:.0} ms vs tick {tick_age:.0} ms");
+    // A few players: poses seldom come within 10 ms of each other for one client, so they hardly wait (~1 ms).
+    let (few_each_pkts, few_each) = crowd(3, true, 0);
+    let (few_batch_pkts, few_batch) = crowd(3, true, 10);
+    eprintln!("3 players: each {few_each_pkts:.0}/s {few_each:.1} ms, batched {few_batch_pkts:.0}/s {few_batch:.1} ms");
+    assert!(few_batch <= few_each + 3.0, "3 players: batched {few_batch:.1} ms vs each {few_each:.1} ms");
 }
 
 /// A real recording (Larp 1, walking, running, a car) through the server, as B would draw it
@@ -1862,6 +1921,55 @@ mod pvp {
             assert_eq!(w.core.combat.damage_capped, 1);
             assert_eq!(w.core.combat.hits_dropped, 2, "self and the player who takes no hits");
         }
+    }
+
+    /// A death is told to everyone in the chat: by whoever hurt the victim last (within 10 s), with a car when the
+    /// hit came with none, or by nothing; once per death; not at all with vimp_death_messages off.
+    #[test]
+    fn a_death_is_told_with_its_killer() {
+        let deaths = |c: &Client| -> Vec<String> {
+            chat(c).into_iter().filter(|l| l.contains("killed") || l.contains("ran over") || l.contains("died")).collect()
+        };
+        for seed in 1..=2 {
+            let (mut w, a, b) = two(Config::default(), 0.20, seed);
+            let (ida, idb) = (w.id(a), w.id(b));
+            // Ana shoots Beto, then Beto dies (his HEALTH node says so twice: one line).
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 120, PISTOL));
+            near(&mut w, a, b, 2_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 1_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 2_000);
+            // He comes back; then dies with no one's hit (a fall).
+            w.cl[b].set_node(idb, NODE_HEALTH, health(200, false));
+            near(&mut w, a, b, 1_000);
+            w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 2_000);
+            // Beto runs Ana over.
+            w.cl[b].set_node(idb, NODE_HEALTH, health(200, false));
+            w.cl[b].send_blob(blob::KIND_HIT, &blob::hit(ida, 200, 0));
+            near(&mut w, a, b, 2_000);
+            w.cl[a].set_node(ida, NODE_HEALTH, health(0, true));
+            near(&mut w, a, b, 3_000);
+            let want = vec!["Ana killed Beto".to_string(), "Beto died".into(), "Beto ran over Ana".into()];
+            assert_eq!(deaths(&w.cl[a]), want, "seed {seed}: Ana's chat");
+            assert_eq!(deaths(&w.cl[b]), want, "seed {seed}: Beto's chat");
+        }
+        // A hit too long before the death is no kill; with vimp_death_messages off, no line at all.
+        let (mut w, a, b) = two(Config::default(), 0.0, 3);
+        let idb = w.id(b);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 50, PISTOL));
+        near(&mut w, a, b, 11_000);
+        w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+        near(&mut w, a, b, 1_000);
+        assert_eq!(deaths(&w.cl[a]), vec!["Beto died".to_string()]);
+        let (mut w, a, b) = two(Config { death_messages: false, ..Config::default() }, 0.0, 4);
+        let idb = w.id(b);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 50, PISTOL));
+        near(&mut w, a, b, 1_000);
+        w.cl[b].set_node(idb, NODE_HEALTH, health(0, true));
+        near(&mut w, a, b, 1_000);
+        assert!(deaths(&w.cl[a]).is_empty());
     }
 
     #[test]

@@ -50,6 +50,10 @@ car_snap_lift_moving=0.05
 ; really is, LAN 1.14 -> 0.37 m, near 2.33 -> 0.90 m, internet 3.34 -> 1.90 m. 0: as before 0.2.7-beta.5.
 car_lead_ms=80
 car_lead_past_ms=60
+; car_air=pose: a remote vehicle off its wheels over 0.5 s (a helicopter, a plane, a car on its roof) or a boat
+; keeps its driver's height; with our gravity added each frame its copy sank up to a metre and bobbed. gravity: as
+; before 0.2.7-beta.5. [car N: height as its pose's]
+car_air=pose
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0
@@ -266,6 +270,9 @@ hurt_apply=1
 ; if it has none) to where theirs went (flash, sound, tracer, impacts here). It hurts nobody: their hits come as
 ; damage_sync. 0: only logged.
 shot_sync=1
+; shot_vehicle=1: a remote player's shots from a car (drive-bys) are shown too, passing through its own car's copy.
+; 0: skipped, as before 0.2.7-beta.5. [shot: ... fires from its car]
+shot_vehicle=1
 ; aim_sync=1: while another player aims, and for a moment after each of their shots, their copy raises its weapon at
 ; that point: the game's weapon task while it stands, the walk-while-aiming task (in place of the walk order, toward
 ; the same goal) while it walks. 0: the copy is only turned to the aim and its weapon stays down.
