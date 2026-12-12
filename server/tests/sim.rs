@@ -2128,3 +2128,79 @@ fn a_resource_command_typed_in_the_chat_is_not_shown_to_the_others() {
     assert!(w.core.take_script_in().is_empty());
     assert!(w.cl[b].blobs.iter().any(|(kind, _)| *kind == blob::KIND_CHAT), "an unknown word is a chat line, as before");
 }
+
+/// Weapons on the ground: one player drops, everyone who takes part sees it, the first near enough to ask gets it and
+/// everyone sees it go; a player who joins late is sent what lies there; an older client is sent none of it.
+#[test]
+fn a_dropped_weapon_is_seen_by_all_and_taken_once_with_20_percent_loss() {
+    use vimp_proto::blob;
+    const PISTOL: u64 = 0x1B06_D571;
+    let mut w = World::new(Conditions::bad(0.20), 31);
+    let a = w.add("Ana");
+    let b = w.add("Bruno");
+    let c = w.add("Carla");
+    let old = w.add("Viejo");
+    for i in [a, b, c] {
+        w.cl[i].send_blob(blob::KIND_HELLO_DROPS, &[]);
+    }
+    let pos = |x: f32| Pose { pos: [x, 0.0, 0.0], ..Pose::default() };
+    w.run(2_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let dropped = |cl: &Client| -> Vec<blob::Dropped> {
+        cl.blobs.iter().filter(|(k, _)| *k == blob::KIND_DROPPED).filter_map(|(_, b)| blob::read_dropped(b)).collect()
+    };
+    let picked = |cl: &Client| -> Vec<(u32, u16)> {
+        cl.blobs.iter().filter(|(k, _)| *k == blob::KIND_PICKED).filter_map(|(_, b)| blob::read_picked(b)).collect()
+    };
+    for i in [a, b, c] {
+        assert!(w.cl[i].blobs.iter().any(|(k, _)| *k == blob::KIND_HELLO_DROPS), "the server says it takes drops");
+    }
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 60, [1.0, 0.0, 0.0]));
+    // A drop far from its player is refused.
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 60, [500.0, 0.0, 0.0]));
+    w.run(2_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let seen = dropped(&w.cl[b]);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let d = seen[0];
+    assert_eq!((d.by, d.weapon, d.ammo, d.pos), (w.id(a), PISTOL, 60, [1.0, 0.0, 0.0]));
+    assert_eq!(dropped(&w.cl[a]), vec![d], "the dropper sees it too");
+    assert_eq!(dropped(&w.cl[c]), vec![d]);
+    // Both ask; whoever's PICKUP comes first gets it, and everyone is told the same taker.
+    w.cl[b].send_blob(blob::KIND_PICKUP, &blob::pickup(d.id));
+    w.cl[c].send_blob(blob::KIND_PICKUP, &blob::pickup(d.id));
+    w.run(3_000, |w| {
+        w.walk(a, pos(0.0));
+        w.walk(b, pos(2.0));
+        w.walk(c, pos(3.0));
+    });
+    let taker = picked(&w.cl[a]);
+    assert_eq!(taker.len(), 1, "{taker:?}");
+    assert_eq!(taker[0].0, d.id);
+    assert!(taker[0].1 == w.id(b) || taker[0].1 == w.id(c));
+    for i in [b, c] {
+        assert!(picked(&w.cl[i]).contains(&taker[0]), "everyone hears who took it");
+    }
+    assert!(w.core.drops.is_empty());
+    // A second drop lies there when someone joins late: they are sent it.
+    w.cl[a].send_blob(blob::KIND_DROP, &blob::drop(PISTOL, 0, [0.5, 0.0, 0.0]));
+    w.run(1_500, |w| w.walk(a, pos(0.0)));
+    let late = w.add("Tarde");
+    w.cl[late].send_blob(blob::KIND_HELLO_DROPS, &[]);
+    w.run(2_000, |_| {});
+    let got = dropped(&w.cl[late]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].pos, [0.5, 0.0, 0.0]);
+    // It lies 5 minutes, then everyone is told it is gone (taken by no one).
+    w.run(vimp_server::drops::TTL_MS + 1_000, |_| {});
+    assert!(picked(&w.cl[late]).contains(&(got[0].id, 0)));
+    assert!(w.core.drops.is_empty());
+    // A client that never said HELLO_DROPS gets none of these blobs.
+    assert!(w.cl[old].blobs.iter().all(|(k, _)| ![blob::KIND_DROPPED, blob::KIND_PICKED, blob::KIND_HELLO_DROPS].contains(k)));
+}

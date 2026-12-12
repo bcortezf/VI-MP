@@ -55,6 +55,19 @@ pub const KIND_HURT: u8 = 18;
 /// `sync_report`). The server compares it with what it relayed and logs the differences (`sync` in the server).
 /// An older server ignores it.
 pub const KIND_SYNC_REPORT: u8 = 19;
+/// Both ways, after WELCOME (body: nothing). Client: "I drop and pick up weapons". Server, in answer: the same,
+/// then a KIND_DROPPED for every weapon on the ground (a player who joins late sees them). Only such clients are
+/// sent KIND_DROPPED and KIND_PICKED, and only their KIND_DROP and KIND_PICKUP are taken (see `drop`).
+pub const KIND_HELLO_DROPS: u8 = 20;
+/// Client to server: we dropped a weapon (died, or let it go) (see `drop`).
+pub const KIND_DROP: u8 = 21;
+/// Server to client: a weapon is on the ground (see `dropped`).
+pub const KIND_DROPPED: u8 = 22;
+/// Client to server: we pick up that weapon (see `pickup`). The first to ask gets it.
+pub const KIND_PICKUP: u8 = 23;
+/// Server to client: that weapon is gone from the ground, taken by a player (0: it lay too long, or the server
+/// took it) (see `picked`). The taker's game gives the weapon to its own player.
+pub const KIND_PICKED: u8 = 24;
 
 /// The PvP rule in the KIND_HELLO_COMBAT answer.
 pub const PVP_OFF: u8 = 0;
@@ -343,6 +356,73 @@ pub fn read_hurt(b: &[u8]) -> Option<(u16, u16, u64)> {
     read_hit(b)
 }
 
+/// KIND_DROP: u64 the weapon (its item hash, as NODE_WEAPON has it), u16 rounds (0: the game's usual), f32 x, y, z.
+pub fn drop(weapon: u64, ammo: u16, pos: [f32; 3]) -> Vec<u8> {
+    let mut v = weapon.to_le_bytes().to_vec();
+    v.extend_from_slice(&ammo.to_le_bytes());
+    for c in pos {
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    v
+}
+
+pub fn read_drop(b: &[u8]) -> Option<(u64, u16, [f32; 3])> {
+    let weapon = u64::from_le_bytes(b.get(0..8)?.try_into().ok()?);
+    let ammo = u16::from_le_bytes(b.get(8..10)?.try_into().ok()?);
+    let mut pos = [0f32; 3];
+    for (i, c) in pos.iter_mut().enumerate() {
+        *c = f32::from_le_bytes(b.get(10 + 4 * i..14 + 4 * i)?.try_into().ok()?);
+    }
+    pos.iter().all(|c| c.is_finite()).then_some((weapon, ammo, pos))
+}
+
+/// One weapon on the ground, as KIND_DROPPED carries it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dropped {
+    /// The server's number for it (never 0, not used again while the server runs).
+    pub id: u32,
+    /// The player who dropped it.
+    pub by: u16,
+    pub weapon: u64,
+    pub ammo: u16,
+    pub pos: [f32; 3],
+}
+
+/// KIND_DROPPED: u32 id, u16 the player who dropped it, then the KIND_DROP body.
+pub fn dropped(d: &Dropped) -> Vec<u8> {
+    let mut v = d.id.to_le_bytes().to_vec();
+    v.extend_from_slice(&d.by.to_le_bytes());
+    v.extend_from_slice(&drop(d.weapon, d.ammo, d.pos));
+    v
+}
+
+pub fn read_dropped(b: &[u8]) -> Option<Dropped> {
+    let id = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?);
+    let by = u16::from_le_bytes(b.get(4..6)?.try_into().ok()?);
+    let (weapon, ammo, pos) = read_drop(b.get(6..)?)?;
+    Some(Dropped { id, by, weapon, ammo, pos })
+}
+
+/// KIND_PICKUP: u32 the id of the weapon on the ground.
+pub fn pickup(id: u32) -> Vec<u8> {
+    id.to_le_bytes().to_vec()
+}
+
+pub fn read_pickup(b: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(0..4)?.try_into().ok()?))
+}
+
+/// KIND_PICKED: u32 the id, u16 the player who took it (0: none, it is just gone).
+pub fn picked(id: u32, by: u16) -> Vec<u8> {
+    let mut v = id.to_le_bytes().to_vec();
+    v.extend_from_slice(&by.to_le_bytes());
+    v
+}
+
+pub fn read_picked(b: &[u8]) -> Option<(u32, u16)> {
+    Some((u32::from_le_bytes(b.get(0..4)?.try_into().ok()?), u16::from_le_bytes(b.get(4..6)?.try_into().ok()?)))
+}
+
 /// KIND_SYNC_REPORT's flags for one other player's copy.
 pub const SYNC_SPAWNED: u8 = 1; // the copy exists here
 pub const SYNC_COMPARABLE: u8 = 2; // on foot and read: `held` is what it has in hand
@@ -451,6 +531,19 @@ pub fn clean_chat(body: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn drops_round_trip() {
+        let d = Dropped { id: 7, by: 3, weapon: 0x1B06_D571, ammo: 60, pos: [1.5, -2.0, 30.25] };
+        assert_eq!(read_dropped(&dropped(&d)), Some(d));
+        assert_eq!(read_drop(&drop(5, 0, [0.0; 3])), Some((5, 0, [0.0; 3])));
+        assert_eq!(read_drop(&drop(5, 0, [f32::NAN, 0.0, 0.0])), None, "not a place");
+        assert_eq!(read_drop(&[0; 10]), None, "too short");
+        assert_eq!(read_pickup(&pickup(9)), Some(9));
+        assert_eq!(read_picked(&picked(9, 4)), Some((9, 4)));
+        assert_eq!(read_picked(&[1, 0, 0]), None);
+    }
+
     #[test]
     fn sync_report_round_trip_and_layout() {
         let r = SyncReport {

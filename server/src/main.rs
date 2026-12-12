@@ -36,7 +36,7 @@ fn usage() -> ! {
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
-         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_relay and vimp_resources); resources come from
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_weapon_drops, vimp_relay and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
          Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
          (sv_masterUrl changes where to).
@@ -129,6 +129,16 @@ fn config() -> (String, Config, Opts) {
                         "on" | "1" | "true" | "yes" => c.jacking = true,
                         "off" | "0" | "false" | "no" => c.jacking = false,
                         _ => log(&format!("server.cfg: vimp_jacking {j} is not on or off: keeping {}", if c.jacking { "on" } else { "off" })),
+                    }
+                }
+                if let Some(d) = cfg.var("vimp_weapon_drops").filter(|s| !s.trim().is_empty()) {
+                    match d.trim().to_ascii_lowercase().as_str() {
+                        "on" | "1" | "true" | "yes" => c.weapon_drops = true,
+                        "off" | "0" | "false" | "no" => c.weapon_drops = false,
+                        _ => log(&format!(
+                            "server.cfg: vimp_weapon_drops {d} is not on or off: keeping {}",
+                            if c.weapon_drops { "on" } else { "off" }
+                        )),
                     }
                 }
                 if let Some(s) = cfg.var("vimp_spawn").filter(|s| !s.trim().is_empty()) {

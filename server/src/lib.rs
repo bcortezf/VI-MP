@@ -11,6 +11,7 @@ pub mod admin;
 pub mod bans;
 pub mod combat;
 pub mod deferral;
+pub mod drops;
 pub mod http;
 pub mod ident;
 pub mod luaval;
@@ -107,6 +108,9 @@ pub struct Config {
     /// vimp_jacking: a player may take a seat from another player (blob::SEAT_REQUEST_JACK). Off: such a request
     /// is refused as taken, as before.
     pub jacking: bool,
+    /// vimp_weapon_drops (on by default): weapons players drop lie on the ground for everyone and can be picked up
+    /// (`drops`). Off: the server answers no HELLO_DROPS, so clients drop nothing.
+    pub weapon_drops: bool,
     /// vimp_relay instant (default): a pose goes on to the players who see its entity as it comes, and a reliable item
     /// (an event, a node) as soon as it is queued, not at the next tick (up to 50 ms later at 20 Hz). tick: as before.
     pub relay_instant: bool,
@@ -124,6 +128,7 @@ impl Default for Config {
             password: None,
             pvp: pvp::Rule::default(),
             jacking: true,
+            weapon_drops: true,
             relay_instant: true,
         }
     }
@@ -194,6 +199,8 @@ struct Player {
     /// Its SHOOT events and HITs, rate limited (`combat`).
     shots: combat::Bucket,
     hits: combat::Bucket,
+    /// It said it drops and picks up weapons (HELLO_DROPS): it is sent KIND_DROPPED and KIND_PICKED.
+    drops: bool,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -350,6 +357,10 @@ pub struct Core {
     combat_log_at: u64,
     /// What was relayed against what each client says it drew (`sync`).
     pub sync: sync::Audit,
+    /// Weapons on the ground (`drops`).
+    pub drops: drops::Drops,
+    drops_logged: drops::DropStats,
+    drops_log_at: u64,
 }
 
 impl Core {
@@ -382,6 +393,9 @@ impl Core {
             combat_logged: Default::default(),
             combat_log_at: 0,
             sync: sync::Audit::default(),
+            drops: drops::Drops::new(),
+            drops_logged: Default::default(),
+            drops_log_at: 0,
         }
     }
 
@@ -991,6 +1005,7 @@ impl Core {
                 combat: false,
                 shots: combat::Bucket::new(combat::SHOT_BURST),
                 hits: combat::Bucket::new(combat::HIT_BURST),
+                drops: false,
             },
         );
         let key = self.pvp_key(id);
@@ -1131,6 +1146,24 @@ impl Core {
                             self.on_hit(id, target, damage, weapon);
                         }
                     }
+                    blob::KIND_HELLO_DROPS if !p.drops && self.cfg.weapon_drops => {
+                        p.drops = true;
+                        self.blob_to(id, blob::KIND_HELLO_DROPS, &[]);
+                        // What lies on the ground now: a player who joins late sees it too.
+                        for d in self.drops.all() {
+                            self.blob_to(id, blob::KIND_DROPPED, &blob::dropped(&d));
+                        }
+                    }
+                    blob::KIND_DROP if p.drops => {
+                        if let Some((weapon, ammo, pos)) = blob::read_drop(&body) {
+                            self.on_drop(id, weapon, ammo, pos);
+                        }
+                    }
+                    blob::KIND_PICKUP if p.drops => {
+                        if let Some(drop_id) = blob::read_pickup(&body) {
+                            self.on_pickup(id, drop_id);
+                        }
+                    }
                     blob::KIND_SYNC_REPORT => {
                         if let Some(r) = blob::read_sync_report(&body) {
                             self.on_sync_report(id, &r);
@@ -1157,6 +1190,81 @@ impl Core {
             },
             None => String::new(),
         }
+    }
+
+    /// Every player who takes part in weapon drops (HELLO_DROPS).
+    fn drop_players(&self) -> Vec<u16> {
+        self.players.iter().filter(|(_, p)| p.drops).map(|(k, _)| *k).collect()
+    }
+
+    /// Player `id` dropped a weapon: on the ground for everyone, if `drops` lets it.
+    fn on_drop(&mut self, id: u16, weapon: u64, ammo: u16, pos: [f32; 3]) {
+        let at = self.player_pos(id);
+        match self.drops.drop(id, at, weapon, ammo, pos, self.now) {
+            drops::Verdict::Dropped { drop, gone } => {
+                let name = self.players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                self.log.push(format!(
+                    "drops: {name} (id {id}) dropped weapon 0x{weapon:X} ({ammo} rounds) at {:.1} {:.1} {:.1}: #{}",
+                    pos[0], pos[1], pos[2], drop.id
+                ));
+                for to in self.drop_players() {
+                    for g in &gone {
+                        self.blob_to(to, blob::KIND_PICKED, &blob::picked(*g, 0));
+                    }
+                    self.blob_to(to, blob::KIND_DROPPED, &blob::dropped(&drop));
+                }
+            }
+            drops::Verdict::Refused(why) => self.log.push(format!("drops: a drop by id {id} refused: {why}")),
+            drops::Verdict::Picked { .. } => {}
+        }
+    }
+
+    /// Player `id` asks for weapon `drop_id`: the first near enough gets it, and everyone is told it is gone.
+    fn on_pickup(&mut self, id: u16, drop_id: u32) {
+        let at = self.player_pos(id);
+        match self.drops.pickup(id, at, drop_id, self.now) {
+            drops::Verdict::Picked { drop } => {
+                let name = self.players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                self.log.push(format!("drops: {name} (id {id}) picked up #{drop_id} (weapon 0x{:X})", drop.weapon));
+                for to in self.drop_players() {
+                    self.blob_to(to, blob::KIND_PICKED, &blob::picked(drop_id, id));
+                }
+            }
+            drops::Verdict::Refused(why) => {
+                self.log.push(format!("drops: id {id} may not pick up #{drop_id}: {why}"));
+                // It may have missed that the weapon went: tell it alone (by 0: gone, not yours).
+                if self.drops.all().iter().all(|d| d.id != drop_id) {
+                    self.blob_to(id, blob::KIND_PICKED, &blob::picked(drop_id, 0));
+                }
+            }
+            drops::Verdict::Dropped { .. } => {}
+        }
+    }
+
+    /// Weapons that lay too long go; a line when drops were counted since the last one, at most once a minute.
+    fn drops_step(&mut self, now: u64) {
+        let old = self.drops.expire(now);
+        if !old.is_empty() {
+            for to in self.drop_players() {
+                for g in &old {
+                    self.blob_to(to, blob::KIND_PICKED, &blob::picked(*g, 0));
+                }
+            }
+        }
+        if now.saturating_sub(self.drops_log_at) < 60_000 || self.drops_logged == self.drops.stats {
+            return;
+        }
+        self.drops_log_at = now;
+        self.drops_logged = self.drops.stats;
+        let s = self.drops.stats;
+        self.log.push(format!(
+            "drops: {} dropped, {} picked up, {} gone by time, {} refused; {} on the ground",
+            s.dropped,
+            s.picked,
+            s.expired,
+            s.refused,
+            self.drops.len()
+        ));
     }
 
     /// A client's report of what it sent and drew: compared with what was relayed, the differences to the console.
@@ -1362,6 +1470,7 @@ impl Core {
         self.by_addr.remove(&p.addr);
         self.limits.forget(id);
         self.sync.forget(id);
+        self.drops.forget(id);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
         if why != RECONNECTED {
             self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
@@ -1709,6 +1818,7 @@ impl Core {
         self.connecting_step(now);
         self.vehicles_step(now);
         self.combat_log(now);
+        self.drops_step(now);
         self.sync_log(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);

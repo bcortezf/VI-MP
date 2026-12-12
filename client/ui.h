@@ -172,6 +172,8 @@ struct Cam {
     Vector3 pos, rot;
     float fov = 50.f;
 };
+// More tags at places in the world (drops.h: weapons on the ground), drawn with this frame's camera.
+void (*g_extraTags)(Vector3 mePos, const Cam& cam, uint64_t now) = nullptr;
 Track g_camPos, g_camRot, g_camFov;
 std::map<uint16_t, Track> g_heads;
 double g_frameT = 0;
@@ -594,9 +596,11 @@ int draw(Ped me, bool meValid, uint64_t now) {
         for (auto& o : order) still = still || o.second == it->first;
         it = still ? std::next(it) : g_heads.erase(it);
     }
-    if (g_cfg.tags && meValid) {
+    if ((g_cfg.tags || g_extraTags) && meValid) {
         Cam cam = frameCamera();
-        for (auto& [d2, id] : order) tag(id, g_remotes[id], mePos, cam, now);
+        if (g_extraTags) g_extraTags(mePos, cam, now);  // under the player tags
+        if (g_cfg.tags)
+            for (auto& [d2, id] : order) tag(id, g_remotes[id], mePos, cam, now);
     }
 
     playerList(rows, meValid);

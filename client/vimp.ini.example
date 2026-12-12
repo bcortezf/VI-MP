@@ -243,6 +243,17 @@ melee_blame=1
 ; melee_react=1: a blow another player lands on you is felt: a cry of pain and a small push away from them. 0: only the
 ; health goes.
 melee_react=1
+; weapon_drop_sync=1: weapons dropped by players lie on the ground for everyone (5 minutes) and the first to pick one up
+; gets it (a server with vimp_weapon_drops on, the default). Each shows as a tag where it lies (no 3D weapon); 0: off.
+weapon_drop_sync=1
+; weapon_drop_on_death=1: when you die, the weapon you last held (not fists or a melee weapon) is dropped where you
+; fell. The game gives no way to take it out of your own inventory, so you keep it too. 0: dying drops nothing.
+weapon_drop_on_death=1
+; weapon_drop_key: a key (a letter or digit, F1-F24) that lets the weapon in your hand go, when the game takes it out
+; of your inventory (MAKE_PED_DROP_WEAPON; not seen working yet). none: no key.
+weapon_drop_key=none
+; weapon_pickup_key: picks up the dropped weapon at your feet (within 1.5 m, on foot). none: no key.
+weapon_pickup_key=E
 ; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
 ; take within 0.3 s. 0: our health is set at once.
 hurt_apply=1

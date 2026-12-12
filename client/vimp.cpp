@@ -45,6 +45,7 @@
 #include "arm.h"
 #include "outfit.h"
 #include "combat.h"
+#include "speclists.h"
 #include "aim.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -202,6 +203,11 @@ struct Settings {
     // Blows that hurt (combat.h, combatsync.h).
     bool meleeBlame = true;                  // melee_blame=0: a punch needs the game's damage record, as before
     int meleeReact = 1;                      // melee_react=1: a blow taken is felt (a cry, a small push); 0 nothing
+    // Weapons on the ground (drops.h).
+    bool weaponDropSync = true;              // weapon_drop_sync=0: no weapons dropped or picked up between players
+    bool weaponDropOnDeath = true;           // weapon_drop_on_death=0: dying drops nothing
+    int weaponDropKey = 0;                   // weapon_drop_key: lets the weapon in hand go (none by default)
+    int weaponPickupKey = 'E';               // weapon_pickup_key: picks up the weapon at our feet (none: off)
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -239,6 +245,12 @@ int keyByName(std::string k) {
     return 0;
 }
 namespace phone { bool command(const std::string& line); }
+bool gameInFront();
+namespace drops {  // drops.h
+void hello();
+void reset();
+bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
+}
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
 namespace newcars {  // pendingguard.h
@@ -522,6 +534,10 @@ void loadSettings() {
     g_cfg.connLostQuit = iniString("conn_lost_quit", "0") == "1";
     g_cfg.meleeBlame = iniString("melee_blame", "1") != "0";
     g_cfg.meleeReact = iniString("melee_react", "1") == "0" ? 0 : 1;
+    g_cfg.weaponDropSync = iniString("weapon_drop_sync", "1") != "0";
+    g_cfg.weaponDropOnDeath = iniString("weapon_drop_on_death", "1") != "0";
+    g_cfg.weaponDropKey = keyByName(iniString("weapon_drop_key", "none"));
+    g_cfg.weaponPickupKey = keyByName(iniString("weapon_pickup_key", "E"));
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -1596,6 +1612,8 @@ void onItem(const Item& it, uint64_t now) {
             }
             else if (csync::onBlob(it.blobKind, body, now)) {
             }
+            else if (drops::onBlob(it.blobKind, body, now)) {
+            }
             else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
@@ -1784,6 +1802,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_vehInfo.clear();
             sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
             csync::hello();                      // KIND_HELLO_COMBAT: we report hits and take hurts
+            drops::hello();                      // KIND_HELLO_DROPS: weapons on the ground
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -3661,6 +3680,7 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
+#include "drops.h"
 #include "settings.h"
 #include "voice_ui.h"
 
@@ -5325,6 +5345,7 @@ void netDisconnect(uint64_t now) {
     vsync::reset();
     g_controlsVersion.clear();
     scripts::reset();
+    drops::reset();
     g_lostAt = now;
     if (g_cfg.connLostQuit) {
         logf("net: closing the game");
@@ -5519,6 +5540,7 @@ void tickBody() {
     vsync::step(me, now);
     osync::step(me, now);
     csync::step(me, now);
+    drops::step(me, now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;
