@@ -53,6 +53,9 @@ struct Cfg {
     /// --activities: walk and jump, sprint, shoot, drive a car (activities.rs); --car-model and --gun pick the
     /// car's model and the pistol.
     activities: bool,
+    /// --degrees: send headings in degrees, as the bot always did; this game build reads radians (a car's
+    /// copy spun round when it turned), so radians are the default now.
+    degrees: bool,
     car_model: u64,
     gun: u64,
 }
@@ -62,6 +65,7 @@ fn usage() -> ! {
         "vimp-bot [--server 127.0.0.1:{DEFAULT_PORT}] [--count 3] [--prefix bot] [--radius 5] [--speed 1.4]\n\
          \x20        [--center x,y,z] [--model 0x32EDCFD0174003E8] [--wander] [--seconds N] [--names Ana,Mateo] [--showcase]\n\
          \x20        [--activities [--car-model 0xAB8A9425D879B1C4] [--gun 0x362C337E]]   (walk, jump, sprint, shoot, drive)\n\
+         \x20        [--degrees]   (headings in degrees, as before; radians by default, as the game reads them)\n\
          \x20        [--ghost <player name> [--delay 3] [--offset 1.5,0]]   (one bot that repeats that player)
 \n                  [--replay vimp-rec-<name>.csv [--offset 1.5,0]]   (one bot that plays a recording, in a loop)"
     );
@@ -88,6 +92,7 @@ fn cfg() -> Cfg {
         scripts: false,
         events: Vec::new(),
         activities: false,
+        degrees: false,
         car_model: 0xAB8A_9425_D879_B1C4,
         gun: 0x362C_337E,
     };
@@ -107,6 +112,10 @@ fn cfg() -> Cfg {
         }
         if k == "--activities" {
             c.activities = true;
+            continue;
+        }
+        if k == "--degrees" {
+            c.degrees = true;
             continue;
         }
         let v = a.next().unwrap_or_else(|| usage());
@@ -431,8 +440,8 @@ fn main() {
                     }
                 }
                 if let (Some(ctr), true) = (center, c.activities) {
-                    let (cm, gun) = (c.car_model, c.gun);
-                    b.acts.get_or_insert_with(|| activities::Acts::new(bi, n_bots, ctr, now, cm, gun)).step(&mut b.cl, id, now);
+                    let (cm, gun, deg) = (c.car_model, c.gun, c.degrees);
+                    b.acts.get_or_insert_with(|| activities::Acts::new(bi, n_bots, ctr, now, cm, gun, deg)).step(&mut b.cl, id, now);
                 } else if let Some(ctr) = center {
                     let ws = *walk_start.get_or_insert(now);
                     let t = (now - ws) as f32 / 1000.0;
@@ -440,9 +449,11 @@ fn main() {
                     let dt = 1.0 / SEND_HZ as f32;
                     let vel = b.prev.map_or([0.0; 3], |q| [(p[0] - q[0]) / dt, (p[1] - q[1]) / dt, 0.0]);
                     b.prev = Some(p);
-                    // GTA heading: degrees, 0 = north (+y), counter-clockwise.
+                    // GTA heading: 0 = north (+y), counter-clockwise; radians, as this game build reads it
+                    // (--degrees: degrees, as the bot sent before).
                     let heading = if vel[0].abs() + vel[1].abs() > 0.01 {
-                        (-vel[0]).atan2(vel[1]).to_degrees().rem_euclid(360.0)
+                        let r = (-vel[0]).atan2(vel[1]);
+                        if c.degrees { r.to_degrees().rem_euclid(360.0) } else { r }
                     } else {
                         0.0
                     };

@@ -16,7 +16,10 @@ const CAR_LOCAL: u16 = 1;
 const WALK_MS: u64 = 12_000;
 const SPRINT_MS: u64 = 6_000;
 const SHOOT_MS: u64 = 8_000;
-const GET_IN_MS: u64 = 1_500;
+/// Getting in takes the game about 2.2 s; the bot gives it 3 s, then sits a while before it drives off, so a
+/// player watching sees it sit down before the car moves (it ran after its car when the car left at 1.5 s).
+const GET_IN_MS: u64 = 3_000;
+const SETTLE_MS: u64 = 2_000;
 const GET_OUT_MS: u64 = 1_500;
 const WALK_SPEED: f32 = 1.4;
 const SPRINT_SPEED: f32 = 5.5;
@@ -29,6 +32,13 @@ const JUMP_MS: u64 = 700;
 const JUMP_HEIGHT: f32 = 0.45;
 /// A ped's position is about a metre above the ground, a car's about half a metre.
 const CAR_BELOW_PED: f32 = 0.5;
+/// The circles walked and sprinted (radius, m), and how far from the centre the bots' spots and their cars'
+/// ring are: all of it within about 40 m of the centre, as the bot takes the ground there to be as high as the
+/// centre (farther out, where it was lower, cars stood 4 m in the air).
+const WALK_R: f32 = 3.0;
+const SPRINT_R: f32 = 5.0;
+const SPOT_R: [f32; 4] = [6.0, 9.0, 12.0, 15.0];
+const RING_R: [f32; 5] = [27.0, 30.0, 33.0, 36.0, 39.0];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
@@ -71,9 +81,12 @@ pub struct Acts {
     car_model: u64,
     gun: u64,
     started: bool,
+    /// Headings go out in degrees (--degrees) instead of radians, which this game build uses.
+    degrees: bool,
 }
 
-/// GTA heading (degrees, 0 = north (+y), counter-clockwise) of a direction, and back.
+/// GTA heading (degrees, 0 = north (+y), counter-clockwise) of a direction, and back. The bot works in degrees
+/// and sends radians (`sent`), as the game's own client does.
 fn heading_of(dx: f32, dy: f32) -> f32 {
     (-dx).atan2(dy).to_degrees().rem_euclid(360.0)
 }
@@ -95,11 +108,11 @@ fn gait(speed: f32) -> u8 {
 
 impl Acts {
     /// Bot `i` of `n` around `center`.
-    pub fn new(i: usize, n: usize, center: [f32; 3], now: u64, car_model: u64, gun: u64) -> Acts {
+    pub fn new(i: usize, n: usize, center: [f32; 3], now: u64, car_model: u64, gun: u64, degrees: bool) -> Acts {
         let a = i as f32 * std::f32::consts::TAU / n.max(1) as f32;
         let (c, s) = (a.cos(), a.sin());
-        let r = 8.0 + (i % 4) as f32 * 4.0;
-        let ring = 32.0 + (i % 5) as f32 * 5.0;
+        let r = SPOT_R[i % SPOT_R.len()];
+        let ring = RING_R[i % RING_R.len()];
         let spot = [center[0] + c * r, center[1] + s * r, center[2]];
         let car_pos = [center[0] + c * ring, center[1] + s * ring, center[2] - CAR_BELOW_PED];
         // Parked across the ring, ready to go round it counter-clockwise (the centre on its left).
@@ -114,7 +127,7 @@ impl Acts {
             last: None,
             spot,
             ring,
-            circle: ([0.0; 3], 4.0, 0.0),
+            circle: ([0.0; 3], WALK_R, 0.0),
             jump_at: 0,
             next_jump: now + JUMP_EVERY_MS / 2 + (i as u64 * 397) % JUMP_EVERY_MS,
             next_shot: now,
@@ -123,9 +136,20 @@ impl Acts {
             car_model,
             gun,
             started: false,
+            degrees,
         };
-        b.circle_from_here(4.0, a);
+        b.circle_from_here(WALK_R, a);
         b
+    }
+
+    /// A heading as it goes out: radians in (-pi, pi], or degrees with --degrees.
+    fn sent(&self, deg: f32) -> f32 {
+        if self.degrees {
+            deg
+        } else {
+            let r = deg.to_radians();
+            r - std::f32::consts::TAU * (r / std::f32::consts::TAU).round()
+        }
     }
 
     pub fn stage(&self) -> Stage {
@@ -144,7 +168,7 @@ impl Acts {
         match stage {
             Stage::Walk | Stage::Sprint => {
                 // Going on the way it faces: on a counter-clockwise circle, the angle is the heading.
-                let (r, a) = (if stage == Stage::Sprint { 7.0 } else { 4.0 }, self.heading.to_radians());
+                let (r, a) = (if stage == Stage::Sprint { SPRINT_R } else { WALK_R }, self.heading.to_radians());
                 self.circle_from_here(r, a);
                 cl.set_node(id, NODE_MOTION, motion(if stage == Stage::Sprint { 3 } else { 1 }, 0, 0, 0));
             }
@@ -276,6 +300,15 @@ impl Acts {
                     self.go(Stage::Drive, cl, id, now);
                 }
             }
+            Stage::Drive if in_stage < SETTLE_MS => {
+                // Sitting, the engine running, before driving off.
+                self.pos = [self.car.pos[0], self.car.pos[1], self.car.pos[2] + CAR_BELOW_PED];
+                self.heading = self.car.heading;
+                flags = F_VEHICLE;
+                if let Some(net) = self.car.net {
+                    cl.set_node(net, NODE_CONTROLS, controls(0.0, 0.0, 0.0, 1.0));
+                }
+            }
             Stage::Drive => {
                 let car = &mut self.car;
                 let lap = std::f32::consts::TAU;
@@ -328,11 +361,12 @@ impl Acts {
             pos[2] += 4.0 * JUMP_HEIGHT * x * (1.0 - x);
             flags |= F_JUMP;
         }
-        cl.send_move(id, Pose { pos, heading: self.heading, vel, flags, rot: [0.0; 2] }, now);
+        cl.send_move(id, Pose { pos, heading: self.sent(self.heading), vel, flags, rot: [0.0; 2] }, now);
         if let Some(net) = self.car.net {
             let f = forward(self.car.heading);
             let v = [f[0] * self.car.speed, f[1] * self.car.speed, 0.0];
-            cl.send_move(net, Pose { pos: self.car.pos, heading: self.car.heading, vel: v, flags: 0, rot: [0.0; 2] }, now);
+            let heading = self.sent(self.car.heading);
+            cl.send_move(net, Pose { pos: self.car.pos, heading, vel: v, flags: 0, rot: [0.0; 2] }, now);
         }
     }
 }
@@ -347,7 +381,7 @@ mod tests {
     fn the_round_is_done_and_the_path_is_continuous() {
         let mut cl = Client::new("t");
         for i in 0..8 {
-            let mut a = Acts::new(i, 8, [100.0, -50.0, 7.0], 0, 1, 2);
+            let mut a = Acts::new(i, 8, [100.0, -50.0, 7.0], 0, 1, 2, false);
             a.car.net = Some(500 + i as u16);
             let mut seen = Vec::new();
             let mut prev = a.pos;
@@ -374,7 +408,7 @@ mod tests {
     #[test]
     fn a_lap_ends_where_it_began() {
         let mut cl = Client::new("t");
-        let mut a = Acts::new(0, 1, [0.0; 3], 0, 1, 2);
+        let mut a = Acts::new(0, 1, [0.0; 3], 0, 1, 2, false);
         a.car.net = Some(9);
         let parked = a.car.pos;
         let mut k = 0u64;
@@ -388,5 +422,33 @@ mod tests {
         }
         let d = ((a.car.pos[0] - parked[0]).powi(2) + (a.car.pos[1] - parked[1]).powi(2)).sqrt();
         assert!(d < 3.0, "the car stopped {d:.1} m from where it was parked");
+    }
+
+    /// Headings go out in radians (this game build's unit), in (-pi, pi]; --degrees keeps degrees.
+    #[test]
+    fn headings_go_out_in_radians() {
+        let a = Acts::new(0, 1, [0.0; 3], 0, 1, 2, false);
+        assert!((a.sent(90.0) - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((a.sent(270.0) + std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(a.sent(359.0).abs() < 0.02);
+        let d = Acts::new(0, 1, [0.0; 3], 0, 1, 2, true);
+        assert_eq!(d.sent(270.0), 270.0);
+    }
+
+    /// Everything stays within about 40 m of the centre (the bot cannot see the ground farther out).
+    #[test]
+    fn it_all_stays_near_the_centre() {
+        let mut cl = Client::new("t");
+        for i in 0..29 {
+            let mut a = Acts::new(i, 29, [0.0; 3], 0, 1, 2, false);
+            a.car.net = Some(500 + i as u16);
+            for k in 1..=4000u64 {
+                a.step(&mut cl, 1, k * 50);
+                for p in [a.pos, a.car.pos] {
+                    let d = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                    assert!(d < 42.0, "bot {i} step {k} {:?}: {d:.1} m out", a.stage);
+                }
+            }
+        }
     }
 }
