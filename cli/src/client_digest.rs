@@ -3,7 +3,8 @@
 //! Written on every release install (`update::install`) and by `tools/package-release.ps1`.
 //! Before copying into a game layer, `install_parts` checks that each source file still matches,
 //! so a swapped `vimp.asi` while the launcher is open cannot be used on Connect. The window keeps
-//! read handles on those files (no write/delete share) for the same reason.
+//! read handles on those files (no write/delete share) for the same reason, and drops them before
+//! `vimp update` so the files can be renamed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

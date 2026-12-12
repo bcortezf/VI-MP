@@ -738,9 +738,22 @@ struct Host {
     public_busy: AtomicBool,
     /// The page shows Servers > Public: only then is the masterlist fetched and its servers asked.
     public_open: AtomicBool,
+    /// Read handles on client files beside vimp.exe (see client_digest::hold_client_files).
+    client_hold: Mutex<Option<crate::client_digest::ClientHold>>,
 }
 
 impl Host {
+    fn release_client_hold(&self) {
+        *self.client_hold.lock().unwrap() = None;
+    }
+
+    fn acquire_client_hold(&self) {
+        let mut g = self.client_hold.lock().unwrap();
+        if g.is_none() {
+            *g = Some(crate::client_digest::hold_client_files(&exe_dir()));
+        }
+    }
+
     fn eval(&self, js: String) {
         let _ = self.proxy.send_event(UserEvent::Eval(js));
     }
@@ -1139,6 +1152,7 @@ impl Host {
         if self.updating.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.release_client_hold();
         let dir = exe_dir();
         let last = Mutex::new(Instant::now());
         let result = update::update(
@@ -1163,6 +1177,7 @@ impl Host {
             Ok(_) => self.restart(),
             Err(e) => {
                 self.updating.store(false, Ordering::SeqCst);
+                self.acquire_client_hold();
                 self.set_update("available", &[("error", jstr(&e))]);
                 self.notice("bad", &format!("The update failed: {e}"));
             }
@@ -1553,7 +1568,6 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
     let updated_from = std::env::var("VIMP_UPDATED_FROM").ok();
     std::env::remove_var("VIMP_UPDATED_FROM");
     std::env::remove_var("VIMP_WAIT_PID");
-    let _client_hold = crate::client_digest::hold_client_files(&exe_dir());
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -1578,6 +1592,7 @@ pub fn run(from_explorer: bool) -> Result<(), String> {
         public: Mutex::new(masterlist::Public::default()),
         public_busy: AtomicBool::new(false),
         public_open: AtomicBool::new(false),
+        client_hold: Mutex::new(Some(crate::client_digest::hold_client_files(&exe_dir()))),
     });
 
     // The server list, every few seconds or when something changed.
