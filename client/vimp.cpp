@@ -32,6 +32,7 @@
 #include "wire.h"
 #include "follow.h"
 #include "interp.h"
+#include "netlost.h"
 #include "anim.h"
 #include "jitter.h"
 #include "ui_kit.h"
@@ -194,6 +195,10 @@ struct Settings {
     bool interpHermite = true;               // interp=hermite (default): a curve through the poses and their speeds; linear: as before
     // A world with no one but players (population.h).
     bool emptyWorld = true;                  // empty_world=0: no population sphere, the vehicle generators left on
+    // The server going quiet (netlost.h).
+    int connLostAfterMs = 3000;              // conn_lost_after: seconds of silence before the box shows (0: never)
+    int connLostSeconds = 15;                // conn_lost_countdown: seconds the box counts down before we disconnect
+    bool connLostQuit = false;               // conn_lost_quit=1: the game closes at 0, as elaaabozak's VI-MP does
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -509,6 +514,9 @@ void loadSettings() {
     g_cfg.playerBlips = iniString("player_blips", "1") != "0";
     g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
     g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
+    g_cfg.connLostAfterMs = std::max(0, std::min(60, std::atoi(iniString("conn_lost_after", "3").c_str()))) * 1000;
+    g_cfg.connLostSeconds = std::max(1, std::min(300, std::atoi(iniString("conn_lost_countdown", "15").c_str())));
+    g_cfg.connLostQuit = iniString("conn_lost_quit", "0") == "1";
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -832,6 +840,12 @@ std::string gaitMatrix(const MirrorStats& m, const MirrorStats* base = nullptr, 
 int g_myId = -1;
 // When the server last sent us something of the game (a welcome, a snapshot, a player's details).
 uint64_t g_lastFromServer = 0;
+// The connection-lost box (netlost.h): when the server last sent anything at all (a pong too), whether it ever let us
+// in since we started (or since we last left), and the countdown.
+uint64_t g_lastHeard = 0;
+bool g_everJoined = false;
+netlost::Watch g_lost;
+uint64_t g_lostAt = 0;  // when we left at the end of the countdown (the box stays a while)
 std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
 std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
@@ -1716,6 +1730,7 @@ void voiceFrame(Ped me, uint64_t now, bool focused) {
 
 void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     if (n < 3 || b[0] != 'V' || b[1] != 'M') return;
+    g_lastHeard = now;
     if (b[2] == 13 /* INFO_REPLY */) return freeroam::onInfo(b, n);
     if (b[2] == voice::kVoiceFrom) {
         Reader v{b + 3, n - 3};
@@ -1747,6 +1762,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             }
         }
         g_lastFromServer = now;
+        g_everJoined = true;
         g_connecting.clear();
         if (g_myId != id) {
             g_myId = id;
@@ -5284,6 +5300,33 @@ void tick() {
     if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
 }
 
+// conn_lost: the countdown ran out. A BYE (the server would drop us anyway), the other players' copies taken away, our
+// lanes reset; no more HELLOs (g_lost.dropped). conn_lost_quit=1: the game closes, as elaaabozak's VI-MP does.
+void netDisconnect(uint64_t now) {
+    logf("net: the server sent nothing for %llu s: disconnected%s", (unsigned long long)((now - g_lastHeard) / 1000),
+         g_cfg.connLostQuit ? "; the game closes (conn_lost_quit=1)" : " (join again from the launcher)");
+    sendMsg(Writer(BYE));
+    for (auto it = g_remotes.begin(); it != g_remotes.end();) {
+        if (it->first == kMirrorId) { ++it; continue; }
+        deletePed(it->second);
+        it = g_remotes.erase(it);
+    }
+    g_myId = -1;
+    g_lastFromServer = 0;
+    g_everJoined = false;
+    g_lateness.clear();
+    g_relSend = RelSend{};
+    g_relRecv = RelRecv{};
+    vsync::reset();
+    g_controlsVersion.clear();
+    scripts::reset();
+    g_lostAt = now;
+    if (g_cfg.connLostQuit) {
+        logf("net: closing the game");
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
 void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
@@ -5318,7 +5361,24 @@ void tickBody() {
         vsync::reset();
         g_controlsVersion.clear();
     }
-    if (g_myId < 0 && g_refused.empty() && now - g_lastHello >= 1000) {
+    // The server going quiet: the box, its countdown, and leaving at 0 (netlost.h).
+    switch (g_lost.step(now, g_lastHeard, g_everJoined, static_cast<uint64_t>(g_cfg.connLostAfterMs),
+                        static_cast<uint64_t>(g_cfg.connLostSeconds) * 1000)) {
+    case netlost::SHOW:
+        if (g_lost.lostSince == now)
+            logf("net: nothing from the server for %d s: the connection-lost box counts down %d s", g_cfg.connLostAfterMs / 1000,
+                 g_cfg.connLostSeconds);
+        break;
+    case netlost::BACK:
+        logf("net: the server answers again: the connection-lost box goes");
+        break;
+    case netlost::DISCONNECT:
+        netDisconnect(now);
+        break;
+    default:
+        break;
+    }
+    if (g_myId < 0 && g_refused.empty() && !g_lost.dropped && now - g_lastHello >= 1000) {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);

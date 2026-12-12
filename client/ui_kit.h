@@ -594,7 +594,7 @@ inline std::vector<std::string> wrap(const std::string& s, float size, Font f, f
 
 // The connection badge, bottom left: the wordmark on a light block, then the server.
 struct BadgeView {
-    int link = 1;                // 0 joining, 1 connected, 2 no answer, 3 refused
+    int link = 1;                // 0 joining, 1 connected, 2 no answer, 3 refused, 4 left (the server stopped answering)
     std::string server, name, reason;
     int ping = 0;
     std::string ver;             // "v0.2.7": this client's, plus the server's when it differs
@@ -612,6 +612,7 @@ inline void badge(const BadgeView& v) {
         case 0: main = "Connecting to " + v.server; break;
         case 2: main = "No answer from " + v.server; break;
         case 3: main = "Refused: " + v.reason; break;
+        case 4: main = "Disconnected from " + v.server; break;
         default: main = v.server; extra = v.name; ping = std::to_string(v.ping) + " ms";
     }
     // What the server says while it decides (link 0), and a refusal too long for the badge, go above it.
@@ -649,6 +650,37 @@ inline void badge(const BadgeView& v) {
     if (!extra.empty()) tx += g + text(extra, tx + g, ty, size, SEMI, kMist, 1, 0, false, 20);
     if (!ping.empty()) tx += g + text(ping, tx + g, ty, size, BOLD, pingColour(v.ping), 1, 0, false, 20);
     if (!v.ver.empty()) text(v.ver, tx + g, ty + u(2), u(15), SEMI, v.verWarn ? kWarn : kMist, 1, 0, false, 20);
+}
+
+// The connection-lost box, centred in the upper third (netlost.h): the server stopped answering, and we leave in
+// `left` seconds unless it answers again; `dropped`: we left. A bar under the text runs down with the time.
+struct LostView {
+    std::string server;
+    int left = 0;            // whole seconds to go
+    float frac = 1.0f;       // the time left, 1 to 0 (the bar)
+    bool dropped = false;    // the countdown ran out: disconnected
+    bool quitting = false;   // conn_lost_quit=1: the game closes at 0
+};
+
+inline void lostBox(const LostView& v) {
+    const std::string title = v.dropped ? "DISCONNECTED" : "CONNECTION LOST";
+    const std::string line = v.dropped
+        ? v.server + " stopped answering. Join again from the launcher."
+        : "No answer from " + v.server + ". " + (v.quitting ? "The game closes" : "Disconnecting") + " in " +
+              std::to_string(v.left) + " s unless it comes back.";
+    const float tSize = u(30), lSize = u(21), pad = u(26), edge = u(8);
+    const float wide = std::max(measure(title, tSize, XBOLD, 40), measure(line, lSize, SEMI, 15)) + 2 * pad + edge;
+    const float h = u(132), x = std::round((W - wide) / 2), y = std::round(H * 0.22f);
+    plate(x, y, wide, h, kNight0, 0.9f);
+    slant(x - lean(h) * 0.5f, y, edge + lean(h), h, kDanger, 1);
+    float tx = x + edge + pad;
+    text(title, tx, y + u(20), tSize, XBOLD, kSand, 1, 0, false, 40);
+    text(line, tx, y + u(66), lSize, SEMI, kSand, 1, 0, false, 15);
+    if (!v.dropped) {
+        const float bw = wide - edge - 2 * pad - lean(h), by = y + h - u(22);
+        rect(tx, by, bw, u(5), kMist2, 0.6f);
+        rect(tx, by, std::round(bw * std::clamp(v.frac, 0.0f, 1.0f)), u(5), kDanger, 1);
+    }
 }
 
 // Notices, top left: a slanted coloured edge and a dark plate. `strong` (a name) goes first, heavier.

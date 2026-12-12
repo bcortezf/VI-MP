@@ -296,11 +296,12 @@ void askServerVersion() {
 
 // ---- connection badge (bottom left) -------------------------------------------------------------------
 void badge(uint64_t now) {
-    int link = !g_refused.empty() ? 3 : (g_myId < 0 ? 0 : (g_lastPong && now - g_lastPong > 6000 ? 2 : 1));
+    int link = g_lost.dropped ? 4 : !g_refused.empty() ? 3 : (g_myId < 0 ? 0 : (g_lastPong && now - g_lastPong > 6000 ? 2 : 1));
     if (link != g_link) {
         if (link == 1 && g_link != 1) notice("", "Connected to " + g_cfg.server, kit::kOk);
         if (link == 2) notice("", "Lost the connection to the server", kit::kDanger);
         if (link == 3) notice("", "The server refused the connection", kit::kDanger);
+        if (link == 4) notice("", "Disconnected: the server stopped answering", kit::kDanger);
         g_link = link;
         g_linkSince = now;
     }
@@ -616,6 +617,17 @@ int draw(Ped me, bool meValid, uint64_t now) {
         if (!g_chatClosingKey && g_chatHoldFrames > 0) --g_chatHoldFrames;
     }
     kit::chat(g_typing, g_entry);
+    // The server went quiet (netlost.h): the countdown, then "disconnected" for 10 s.
+    if (g_lost.lostSince || (g_lost.dropped && now - g_lostAt < 10000)) {
+        const uint64_t count = static_cast<uint64_t>(g_cfg.connLostSeconds) * 1000;
+        kit::LostView lv;
+        lv.server = g_cfg.server;
+        lv.dropped = g_lost.dropped;
+        lv.left = g_lost.left(now, count);
+        lv.frac = g_lost.frac(now, count);
+        lv.quitting = g_cfg.connLostQuit;
+        kit::lostBox(lv);
+    }
     badge(now);
     return shown;
 }

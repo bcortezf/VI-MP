@@ -4,6 +4,13 @@
 server=127.0.0.1:7788
 ; Your name over your head in the others' games. Default: this PC's name.
 name=
+; conn_lost_after: seconds with nothing from the server before a box says the connection is lost and counts down
+; conn_lost_countdown seconds; anything from the server takes it away (you are let back in by yourself). At 0 you
+; leave: the other players go and the badge says "Disconnected" (join again from the launcher). conn_lost_quit=1: the
+; game closes at 0 instead. conn_lost_after=0: no box (the client still tries to join again). [net:]
+conn_lost_after=3
+conn_lost_countdown=15
+conn_lost_quit=0
 ; The ped the others see you as: auto (your own ped's model, Jason or Lucia included) or a 64-bit key (hex).
 model=auto
 ; What to show a player whose model can't be created here (logged "can't be made here"). Jason and Lucia can: their
