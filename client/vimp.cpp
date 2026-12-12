@@ -31,8 +31,6 @@
 #include "natives.h"
 #include "wire.h"
 #include "follow.h"
-#include "interp.h"
-#include "netlost.h"
 #include "anim.h"
 #include "jitter.h"
 #include "ui_kit.h"
@@ -45,7 +43,6 @@
 #include "arm.h"
 #include "outfit.h"
 #include "combat.h"
-#include "speclists.h"
 #include "aim.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -173,6 +170,8 @@ struct Settings {
     bool vehParts = true;                    // veh_parts=0: doors, tyres, windows and health are left alone
     bool vehLights = true;                   // veh_lights=0: headlights and high beams are not read or put on
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
+    bool vehPaint = true;                    // veh_paint=0: custom paint item hashes are not synced (Kerosene)
+    bool vehSiren = false;                   // veh_siren=1: copy gets police siren parts (Kerosene #70)
     // The weapon in a copy's hand (weaponsync.h).
     bool weaponGive = true;                  // weapon_give=0: a copy is only told SET_CURRENT_PED_WEAPON
     bool weaponGiveInternal = true;          // weapon_give_internal=0: no second way of giving (the game's give steps)
@@ -180,6 +179,7 @@ struct Settings {
     bool outfitSync = true;                  // outfit_sync=0: our clothes are not sent, copies not dressed
     int outfitBody = 1;                      // outfit_body: 1 the copy's body first, items with a slot; 2 also fit; 0 all
     bool outfitAllow = true;                 // outfit_allow=0: the game's list of allowed bodies is left alone
+    int outfitMode = 0;                      // outfit_mode: 0 pool, 1 metaped (Kerosene), 2 auto pool then metaped
     // PvP (combatsync.h).
     bool copyTarget = true;                  // copy_target=0: copies stay invincible and in their own group
     bool damageSync = true;                  // damage_sync=0: no hits sent, no hurts taken
@@ -190,24 +190,6 @@ struct Settings {
     // Copies that aim (aimsync.h).
     bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
     bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
-    // Players on the map (blips.h).
-    bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
-    // Where a copy is drawn between its poses (interp.h).
-    bool interpHermite = true;               // interp=hermite (default): a curve through the poses and their speeds; linear: as before
-    // A world with no one but players (population.h).
-    bool emptyWorld = true;                  // empty_world=0: no population sphere, the vehicle generators left on
-    // The server going quiet (netlost.h).
-    int connLostAfterMs = 3000;              // conn_lost_after: seconds of silence before the box shows (0: never)
-    int connLostSeconds = 15;                // conn_lost_countdown: seconds the box counts down before we disconnect
-    bool connLostQuit = false;               // conn_lost_quit=1: the game closes at 0, as elaaabozak's VI-MP does
-    // Blows that hurt (combat.h, combatsync.h).
-    bool meleeBlame = true;                  // melee_blame=0: a punch needs the game's damage record, as before
-    int meleeReact = 1;                      // melee_react=1: a blow taken is felt (a cry, a small push); 0 nothing
-    // Weapons on the ground (drops.h).
-    bool weaponDropSync = true;              // weapon_drop_sync=0: no weapons dropped or picked up between players
-    bool weaponDropOnDeath = true;           // weapon_drop_on_death=0: dying drops nothing
-    int weaponDropKey = 0;                   // weapon_drop_key: lets the weapon in hand go (none by default)
-    int weaponPickupKey = 'E';               // weapon_pickup_key: picks up the weapon at our feet (none: off)
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -245,12 +227,6 @@ int keyByName(std::string k) {
     return 0;
 }
 namespace phone { bool command(const std::string& line); }
-bool gameInFront();
-namespace drops {  // drops.h
-void hello();
-void reset();
-bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
-}
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
 namespace newcars {  // pendingguard.h
@@ -526,18 +502,6 @@ void loadSettings() {
     // take nothing from us, only its player's real hits (HURT) do.
     g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
-    g_cfg.playerBlips = iniString("player_blips", "1") != "0";
-    g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
-    g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
-    g_cfg.connLostAfterMs = std::max(0, std::min(60, std::atoi(iniString("conn_lost_after", "3").c_str()))) * 1000;
-    g_cfg.connLostSeconds = std::max(1, std::min(300, std::atoi(iniString("conn_lost_countdown", "15").c_str())));
-    g_cfg.connLostQuit = iniString("conn_lost_quit", "0") == "1";
-    g_cfg.meleeBlame = iniString("melee_blame", "1") != "0";
-    g_cfg.meleeReact = iniString("melee_react", "1") == "0" ? 0 : 1;
-    g_cfg.weaponDropSync = iniString("weapon_drop_sync", "1") != "0";
-    g_cfg.weaponDropOnDeath = iniString("weapon_drop_on_death", "1") != "0";
-    g_cfg.weaponDropKey = keyByName(iniString("weapon_drop_key", "none"));
-    g_cfg.weaponPickupKey = keyByName(iniString("weapon_pickup_key", "E"));
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -561,11 +525,14 @@ void loadSettings() {
     g_cfg.vehParts = iniString("veh_parts", "1") != "0";
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
+    g_cfg.vehPaint = iniString("veh_paint", "1") != "0";
+    g_cfg.vehSiren = iniString("veh_siren", "0") == "1";
     g_cfg.weaponGive = iniString("weapon_give", "1") != "0";
     g_cfg.weaponGiveInternal = iniString("weapon_give_internal", "1") != "0";
     g_cfg.outfitSync = iniString("outfit_sync", "1") != "0";
     g_cfg.outfitBody = std::clamp(std::atoi(iniString("outfit_body", "1").c_str()), 0, 2);
     g_cfg.outfitAllow = iniString("outfit_allow", "1") != "0";
+    g_cfg.outfitMode = std::clamp(std::atoi(iniString("outfit_mode", "0").c_str()), 0, 2);
     g_cfg.copyTarget = iniString("copy_target", "1") != "0";
     g_cfg.damageSync = iniString("damage_sync", "1") != "0";
     g_cfg.damageByMe = std::clamp(std::atoi(iniString("damage_by_me", "1").c_str()), 0, 2);
@@ -615,12 +582,13 @@ void loadSettings() {
     logf("jack options: jack_sync %d, jacked_leave %d", (int)g_cfg.jackSync, g_cfg.jackedLeave);
     logf("duck options: duck_detect %s, duck_height %.2f",
          g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight);
-    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
-         "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
+    logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, veh_paint %d, veh_siren %d, car_controls_send %d, "
+         "weapon_give %d, weapon_give_internal %d, outfit_sync %d, outfit_body %d, outfit_allow %d, outfit_mode %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
-         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
+         (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.vehPaint, (int)g_cfg.vehSiren,
+         (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
          (int)g_cfg.weaponGiveInternal,
-         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
+         (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow, g_cfg.outfitMode);
     logf("pvp options: copy_target %d, damage_sync %d, damage_by_me %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d",
          (int)g_cfg.copyTarget, (int)g_cfg.damageSync, g_cfg.damageByMe, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
 }
@@ -686,6 +654,7 @@ struct SyncCounts {
     uint32_t got = 0, shown = 0, skipped = 0, fromHand = 0;  // its SHOOT events: arrived, shown, not shown, shown from the gun hand
     uint32_t skipWhy[SKIP_N] = {};
     uint32_t gotNew = 0, shownNew = 0, skippedNew = 0;
+    uint32_t outfitWant = 0, outfitHave = 0, outfitMiss = 0;  // last outfit verify (Kerosene-style 1:1)
     uint32_t shotT = 0, lastShotT = 0;                        // the shot being played and the last one shown (their player's clock)
     uint32_t aimOrders = 0, aimFailed = 0, aimEnds = 0, gunMisses = 0;
     uint32_t aimFailedNew = 0;
@@ -798,9 +767,6 @@ struct Remote {
     jitter::Delay delay;
     bool stale = false;                // no news for 5 s: its copy is gone, its record kept until news comes again
     uint64_t staleSince = 0;
-    // player_blips (blips.h): the map blip on its copy, and the copy it is on.
-    int blip = 0;
-    Ped blipPed;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -861,12 +827,6 @@ std::string gaitMatrix(const MirrorStats& m, const MirrorStats* base = nullptr, 
 int g_myId = -1;
 // When the server last sent us something of the game (a welcome, a snapshot, a player's details).
 uint64_t g_lastFromServer = 0;
-// The connection-lost box (netlost.h): when the server last sent anything at all (a pong too), whether it ever let us
-// in since we started (or since we last left), and the countdown.
-uint64_t g_lastHeard = 0;
-bool g_everJoined = false;
-netlost::Watch g_lost;
-uint64_t g_lostAt = 0;  // when we left at the end of the countdown (the box stays a while)
 std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
 std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
@@ -1612,8 +1572,6 @@ void onItem(const Item& it, uint64_t now) {
             }
             else if (csync::onBlob(it.blobKind, body, now)) {
             }
-            else if (drops::onBlob(it.blobKind, body, now)) {
-            }
             else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
@@ -1753,7 +1711,6 @@ void voiceFrame(Ped me, uint64_t now, bool focused) {
 
 void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     if (n < 3 || b[0] != 'V' || b[1] != 'M') return;
-    g_lastHeard = now;
     if (b[2] == 13 /* INFO_REPLY */) return freeroam::onInfo(b, n);
     if (b[2] == voice::kVoiceFrom) {
         Reader v{b + 3, n - 3};
@@ -1785,7 +1742,6 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             }
         }
         g_lastFromServer = now;
-        g_everJoined = true;
         g_connecting.clear();
         if (g_myId != id) {
             g_myId = id;
@@ -1802,7 +1758,6 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_vehInfo.clear();
             sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
             csync::hello();                      // KIND_HELLO_COMBAT: we report hits and take hurts
-            drops::hello();                      // KIND_HELLO_DROPS: weapons on the ground
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -1954,8 +1909,8 @@ void delayStep(Remote& rm, uint64_t now) {
     rm.delay.step(target, now, k);
 }
 
-// The pose at timeline time `t`: between the samples around it (on a Hermite curve with interp=hermite, interp.h), or
-// the last one carried forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs with interp=linear.
+// The pose at timeline time `t`: between the samples around it, or the last one carried
+// forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs.
 bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
     if (rm.samples.empty()) return false;
     const auto& last = rm.samples.back();
@@ -1977,14 +1932,10 @@ bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
             int32_t span = tdiff(b.first, a.first);
             float f = static_cast<float>(tdiff(t, a.first)) / static_cast<float>(span > 0 ? span : 1);
             out = b.second;
-            // interp=hermite: a curve through both poses with their velocities (interp.h); a span it does not trust,
-            // and interp=linear, straight.
-            if (!g_cfg.interpHermite || !interp::hermite(a.second.pos, a.second.vel, b.second.pos, b.second.vel,
-                                                         static_cast<float>(span) / 1000.0f, f, out.pos, out.vel))
-                for (int k = 0; k < 3; ++k) {
-                    out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
-                    out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
-                }
+            for (int k = 0; k < 3; ++k) {
+                out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
+                out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
+            }
             out.heading = angleLerp(a.second.heading, b.second.heading, f);
             out.rot[0] = angleLerp(a.second.rot[0], b.second.rot[0], f);
             out.rot[1] = angleLerp(a.second.rot[1], b.second.rot[1], f);
@@ -2217,24 +2168,7 @@ void feedMirror(uint64_t now, Pose p, uint64_t model) {
 }
 
 // ---- remote peds --------------------------------------------------------------------------------
-// REMOVE_BLIP takes the address of the variable that holds the blip, and clears it (a cell of our own).
-bool guardedRemoveBlip(int blip) {
-    alignas(16) int64_t cell[8] = {blip};
-    __try {
-        vh::invoke<void>(0xB8555AB50D3C3625ull, reinterpret_cast<Any>(cell));  // REMOVE_BLIP
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-// The map blip on a copy (blips.h), taken off before the copy goes.
-void dropBlip(Remote& rm) {
-    if (rm.blip) guardedRemoveBlip(rm.blip);
-    rm.blip = 0;
-    rm.blipPed = Ped{};
-}
-
 void deletePed(Remote& rm) {
-    dropBlip(rm);
     if (!rm.spawned) return;
     if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(rm.ped, TRUE, TRUE);
@@ -3159,8 +3093,8 @@ namespace {
 #include "outfitsync.h"
 #include "aimsync.h"
 #include "combatsync.h"
-#include "blips.h"
 #include "syncreport.h"
+#include "outfitdiag.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -3680,7 +3614,6 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
-#include "drops.h"
 #include "settings.h"
 #include "voice_ui.h"
 
@@ -5325,34 +5258,6 @@ void tick() {
     if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
 }
 
-// conn_lost: the countdown ran out. A BYE (the server would drop us anyway), the other players' copies taken away, our
-// lanes reset; no more HELLOs (g_lost.dropped). conn_lost_quit=1: the game closes, as elaaabozak's VI-MP does.
-void netDisconnect(uint64_t now) {
-    logf("net: the server sent nothing for %llu s: disconnected%s", (unsigned long long)((now - g_lastHeard) / 1000),
-         g_cfg.connLostQuit ? "; the game closes (conn_lost_quit=1)" : " (join again from the launcher)");
-    sendMsg(Writer(BYE));
-    for (auto it = g_remotes.begin(); it != g_remotes.end();) {
-        if (it->first == kMirrorId) { ++it; continue; }
-        deletePed(it->second);
-        it = g_remotes.erase(it);
-    }
-    g_myId = -1;
-    g_lastFromServer = 0;
-    g_everJoined = false;
-    g_lateness.clear();
-    g_relSend = RelSend{};
-    g_relRecv = RelRecv{};
-    vsync::reset();
-    g_controlsVersion.clear();
-    scripts::reset();
-    drops::reset();
-    g_lostAt = now;
-    if (g_cfg.connLostQuit) {
-        logf("net: closing the game");
-        TerminateProcess(GetCurrentProcess(), 0);
-    }
-}
-
 void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
@@ -5387,24 +5292,7 @@ void tickBody() {
         vsync::reset();
         g_controlsVersion.clear();
     }
-    // The server going quiet: the box, its countdown, and leaving at 0 (netlost.h).
-    switch (g_lost.step(now, g_lastHeard, g_everJoined, static_cast<uint64_t>(g_cfg.connLostAfterMs),
-                        static_cast<uint64_t>(g_cfg.connLostSeconds) * 1000)) {
-    case netlost::SHOW:
-        if (g_lost.lostSince == now)
-            logf("net: nothing from the server for %d s: the connection-lost box counts down %d s", g_cfg.connLostAfterMs / 1000,
-                 g_cfg.connLostSeconds);
-        break;
-    case netlost::BACK:
-        logf("net: the server answers again: the connection-lost box goes");
-        break;
-    case netlost::DISCONNECT:
-        netDisconnect(now);
-        break;
-    default:
-        break;
-    }
-    if (g_myId < 0 && g_refused.empty() && !g_lost.dropped && now - g_lastHello >= 1000) {
+    if (g_myId < 0 && g_refused.empty() && now - g_lastHello >= 1000) {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);
@@ -5535,12 +5423,10 @@ void tickBody() {
         }
     }
 
-    pblips::step(now);
     newcars::step(now);
     vsync::step(me, now);
     osync::step(me, now);
     csync::step(me, now);
-    drops::step(me, now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;
@@ -5636,11 +5522,6 @@ void scriptMain() {
         };
         // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
         env.nuiHost = iniString("nui_host", "");
-        // Convars the client sets for its resources (vimp_client_*): what it already does itself.
-        env.clientConvar = [](const std::string& name) -> std::string {
-            if (name == "vimp_client_player_blips") return g_cfg.playerBlips ? "1" : "0";
-            return std::string();
-        };
         env.enabled = g_cfg.scripts;
         scripts::init(env, g_dir);
     }

@@ -4,13 +4,6 @@
 server=127.0.0.1:7788
 ; Your name over your head in the others' games. Default: this PC's name.
 name=
-; conn_lost_after: seconds with nothing from the server before a box says the connection is lost and counts down
-; conn_lost_countdown seconds; anything from the server takes it away (you are let back in by yourself). At 0 you
-; leave: the other players go and the badge says "Disconnected" (join again from the launcher). conn_lost_quit=1: the
-; game closes at 0 instead. conn_lost_after=0: no box (the client still tries to join again). [net:]
-conn_lost_after=3
-conn_lost_countdown=15
-conn_lost_quit=0
 ; The ped the others see you as: auto (your own ped's model, Jason or Lucia included) or a 64-bit key (hex).
 model=auto
 ; What to show a player whose model can't be created here (logged "can't be made here"). Jason and Lucia can: their
@@ -31,10 +24,6 @@ delay_ms=70
 ; adaptive_delay=1: each player (and the car they drive) is shown as far behind as their poses need to arrive in time
 ; over your network and theirs (from delay_ms up to delay_max_ms; on a LAN it stays at delay_ms). 0: always delay_ms.
 adaptive_delay=1
-; interp=hermite: between two of a player's poses their copy (and car) is drawn on a curve through both, with the
-; speeds they sent, so a turn is followed instead of cut straight and the speed does not jump at each pose; a span
-; over 0.4 s (lost poses) or a teleport is drawn straight. linear: always straight (as before 0.2.7).
-interp=hermite
 delay_max_ms=400
 ; Beyond this distance from where it should be, a remote ped is placed instead of walking.
 teleport_m=8
@@ -93,11 +82,6 @@ freeroam_cars=
 ; players_only=1 (default): none of the game's own people or traffic (each game has its own, so the others
 ; never see them); what moves is players. 0: the game's world as it is.
 players_only=1
-; empty_world=1 (with players_only=1): also a population sphere over the whole map with no people and no traffic, and
-; the vehicle generators (cars parked along the streets) off over the whole map, so nothing of the game's own appears
-; even far off. Each native is looked up in this game first and called under a guard. 0: only what players_only
-; does. [population:]
-empty_world=1
 ; kill_scripts=<hash or name>,...: the game's own scripts to end whenever they run (the FiveM way: no story or
 ; phone scripts in a multiplayer world). vimp.log lists the running ones ("game scripts:"); "scripts" in the chat
 ; lists them too. Empty (default): none are ended.
@@ -198,6 +182,9 @@ veh_look=1
 veh_parts=1
 veh_burnout=1
 veh_lights=1
+; veh_paint=1: sync custom paint mod items (PAINT1/PAINT2; Kerosene vehcustom). veh_siren=1: send siren flag and fit police parts on copies.
+veh_paint=1
+veh_siren=0
 
 ; weapon_give=1: the weapon another player holds is given to their copy here (into its inventory, 120 rounds, with
 ; the game's own function, checked against the dump first), drawn, and put away when they hold none; a weapon this
@@ -222,6 +209,8 @@ outfit_body=1
 ; bodies (the game's own add, checked against the dump first). The game fills that list for its two lead characters
 ; only and drops every other such item: without it a copy wore 13 to 17 of its player's 33 items. 0: list left alone.
 outfit_allow=1
+; outfit_mode=0: dress copies with the outfit pool (default). 1: Kerosene MetaPed inventory dress. 2: pool first, metaped if still partial.
+outfit_mode=0
 
 ; PvP (docs/PROTOCOL.md, "PvP"). The server decides who may hurt whom (vimp_pvp in its server.cfg; /passive, /pvp).
 ; copy_target=1: copies of other players join the civilians' group, so they can be aimed at (a story character's
@@ -236,24 +225,6 @@ damage_sync=1
 ; punch or a ram needs the record. 2: the record only. 0: as before (also a punch in reach or a car we drove past,
 ; any drop). Drops left out are logged ("combat: ... NOT counted").
 damage_by_me=1
-; melee_blame=1 (with damage_by_me=1): a copy within reach that loses 2 or more while you fight in melee (fists or a
-; melee weapon) was hit by you, even when the game's damage record does not say so (it misses many punches, as it
-; misses many shots). 0: a punch needs the record, as before 0.2.7.
-melee_blame=1
-; melee_react=1: a blow another player lands on you is felt: a cry of pain and a small push away from them. 0: only the
-; health goes.
-melee_react=1
-; weapon_drop_sync=1: weapons dropped by players lie on the ground for everyone (5 minutes) and the first to pick one up
-; gets it (a server with vimp_weapon_drops on, the default). Each shows as a tag where it lies (no 3D weapon); 0: off.
-weapon_drop_sync=1
-; weapon_drop_on_death=1: when you die, the weapon you last held (not fists or a melee weapon) is dropped where you
-; fell. The game gives no way to take it out of your own inventory, so you keep it too. 0: dying drops nothing.
-weapon_drop_on_death=1
-; weapon_drop_key: a key (a letter or digit, F1-F24) that lets the weapon in your hand go, when the game takes it out
-; of your inventory (MAKE_PED_DROP_WEAPON; not seen working yet). none: no key.
-weapon_drop_key=none
-; weapon_pickup_key: picks up the dropped weapon at your feet (within 1.5 m, on foot). none: no key.
-weapon_pickup_key=E
 ; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
 ; take within 0.3 s. 0: our health is set at once.
 hurt_apply=1
@@ -272,12 +243,6 @@ shot_task=0
 ; are alive again, or their copy died here of something else (a car, an explosion) while they live, it is made again
 ; 1.5 s later where they are. 0: copies are left to the game.
 death_sync=1
-
-; player_blips=1: every other player near enough to have a copy here (vimp_range, 300 m by default) has a blip on the
-; minimap and the pause map, on their copy (it follows them and goes when they leave). The blip has no name (this game
-; names blips after its own players only); the tag over the copy does. The playerblips resource adds none while this
-; is on. 0: none of our own (the playerblips resource, if the server runs it, adds them). [blips:]
-player_blips=1
 
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder

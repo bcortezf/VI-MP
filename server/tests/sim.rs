@@ -2204,3 +2204,71 @@ fn a_dropped_weapon_is_seen_by_all_and_taken_once_with_20_percent_loss() {
     // A client that never said HELLO_DROPS gets none of these blobs.
     assert!(w.cl[old].blobs.iter().all(|(k, _)| ![blob::KIND_DROPPED, blob::KIND_PICKED, blob::KIND_HELLO_DROPS].contains(k)));
 }
+
+#[test]
+fn player_scope_events_fire_when_players_enter_and_leave_range() {
+    use vimp_server::ScriptIn;
+    let mut core = Core::new(Config::default());
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    core.on_datagram(addr(2), &Msg::Hello { version: vimp_proto::VERSION, name: "Bob".into() }.encode(), 0);
+    let ids = core.player_ids();
+    let ida = ids[0];
+    let idb = ids[1];
+    core.take_script_in();
+    let here = Pose { pos: [0.0, 0.0, 0.0], ..Default::default() };
+    let far = Pose { pos: [500.0, 0.0, 0.0], ..Default::default() };
+    let near = Pose { pos: [5.0, 0.0, 0.0], ..Default::default() };
+    core.on_datagram(addr(1), &Msg::Move { net: ida, seq: 1, t: 100, pose: here }.encode(), 100);
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 1, t: 100, pose: far }.encode(), 100);
+    for t in (0..10).map(|i| 200 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 2, t: 500, pose: far }.encode(), 500);
+    for t in (0..10).map(|i| 600 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 3, t: 900, pose: near }.encode(), 900);
+    for t in (0..10).map(|i| 1000 + i * 50) {
+        core.step(t);
+    }
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 4, t: 1200, pose: far }.encode(), 1200);
+    for t in (0..15).map(|i| 1300 + i * 50) {
+        core.step(t);
+    }
+    let ins = core.take_script_in();
+    let entered = ins
+        .iter()
+        .filter(|i| matches!(i, ScriptIn::PlayerScope { for_player, other, entered: true } if *for_player == ida && *other == idb))
+        .count();
+    let left = ins
+        .iter()
+        .filter(|i| matches!(i, ScriptIn::PlayerScope { for_player, other, entered: false } if *for_player == ida && *other == idb))
+        .count();
+    assert!(entered >= 1, "scope in: {ins:?}");
+    assert!(left >= 1, "scope out: {ins:?}");
+}
+
+#[test]
+fn routing_buckets_hide_players_in_other_worlds() {
+    let mut core = Core::new(Config::default());
+    core.on_datagram(addr(1), &Msg::Hello { version: vimp_proto::VERSION, name: "Ana".into() }.encode(), 0);
+    core.on_datagram(addr(2), &Msg::Hello { version: vimp_proto::VERSION, name: "Bob".into() }.encode(), 0);
+    let ids = core.player_ids();
+    let (ida, idb) = (ids[0], ids[1]);
+    assert!(core.set_player_routing_bucket(idb, 3));
+    let pose = Pose { pos: [0.0, 0.0, 0.0], ..Default::default() };
+    core.on_datagram(addr(1), &Msg::Move { net: ida, seq: 1, t: 1, pose }.encode(), 1);
+    core.on_datagram(addr(2), &Msg::Move { net: idb, seq: 1, t: 1, pose }.encode(), 1);
+    core.step(50);
+    let mut sees = |id: u16| {
+        core.take_out()
+            .into_iter()
+            .filter(|(a, _)| *a == if id == ida { addr(1) } else { addr(2) })
+            .flat_map(|(_, m)| match Msg::decode(&m) {
+                Some(Msg::Snapshot { moved, .. }) => moved.into_iter().map(|x| x.net).collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(sees(ida).is_empty(), "Ana must not see Bob in bucket 3");
+}

@@ -190,7 +190,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     send(&writer, FROM_HELLO, &[]);
 
     let mut last = (0, 0, 0, 0);
-    let mut focused = false;
+    let mut kb_focus = false;
+    let mut cursor_focus = false;
     let mut pages = 0usize;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -267,16 +268,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     }
                     TO_FOCUS => {
                         let (res, kb, cursor) = (s(0), s(1) == "1", s(2) == "1");
-                        let on = kb || cursor;
-                        let _ = webview.evaluate_script(&format!("__vimpFocus({},{})", js_str(&res), on));
-                        if on != focused {
-                            focused = on;
-                            click_through(&window, !on);
-                            window.set_focusable(on);
-                            if on {
+                        let wants = kb || cursor;
+                        let _ = webview.evaluate_script(&format!(
+                            "__vimpFocus({},{},{})",
+                            js_str(&res),
+                            kb,
+                            cursor
+                        ));
+                        if wants != kb_focus || cursor != cursor_focus {
+                            kb_focus = kb;
+                            cursor_focus = cursor;
+                            click_through(&window, !cursor_focus);
+                            window.set_focusable(wants);
+                            if wants {
                                 unsafe { SetForegroundWindow(window.hwnd()) };
-                                window.set_focus();
-                                let _ = webview.focus();
+                                if kb {
+                                    window.set_focus();
+                                }
+                                if kb || cursor {
+                                    let _ = webview.focus();
+                                }
                             } else if game != 0 {
                                 unsafe { SetForegroundWindow(game) };
                             }
@@ -420,33 +431,42 @@ fn percent_decode(s: &str) -> String {
 /// The root page: one iframe per resource page, the bridge to the window (window.ipc), and the focus.
 const ROOT: &str = r#"<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}
-iframe{position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none;z-index:1}
 iframe.focus{pointer-events:auto;z-index:10}
 </style></head><body><script>
-const frames={},calls={};let next=1;
+const frames={},calls={};let next=1,order=0;
+const msg=(w,d)=>{try{w.dispatchEvent(new MessageEvent('message',{data:d}))}catch(e){w.postMessage(d,'*')}};
 window.__vimpPage=(res,url)=>{__vimpDrop(res);const el=document.createElement('iframe');el.setAttribute('allowtransparency','true');
- const fr={el,ready:false,q:[]};frames[res]=fr;el.onload=()=>{fr.ready=true;for(const m of fr.q)el.contentWindow.postMessage(m,'*');fr.q=[]};
+ const fr={el,ready:false,q:[],z:++order};frames[res]=fr;el.style.zIndex=String(fr.z);
+ el.onload=()=>{fr.ready=true;for(const m of fr.q)msg(el.contentWindow,m);fr.q=[]};
  el.src=url;document.body.appendChild(el)};
 window.__vimpDrop=res=>{const fr=frames[res];if(fr){fr.el.remove();delete frames[res]}};
-window.__vimpMsg=(res,data)=>{const fr=frames[res];if(!fr)return;if(fr.ready)fr.el.contentWindow.postMessage(data,'*');else fr.q.push(data)};
-window.__vimpFocus=(res,on)=>{const fr=frames[res];if(!fr)return;fr.el.classList.toggle('focus',on);if(on){fr.el.focus();try{fr.el.contentWindow.focus()}catch(e){}}};
+window.__vimpMsg=(res,data)=>{const fr=frames[res];if(!fr)return;if(fr.ready)msg(fr.el.contentWindow,data);else fr.q.push(data)};
+window.__vimpFocus=(res,kb,cursor)=>{for(const k in frames){const f=frames[k];if(!f)continue;
+ const on=k===res&&(kb||cursor);f.el.classList.toggle('focus',on&&cursor);f.el.style.zIndex=on?'10':String(f.z);
+ if(on&&kb){f.el.focus();try{f.el.contentWindow.focus()}catch(e){}}}};
 window.__vimpCall=(res,name,body)=>new Promise(ok=>{const id=next++;calls[id]=ok;
- window.ipc.postMessage(id+'\n'+res+'\n'+name+'\n'+(body==null?'':String(body)))});
-window.__vimpReply=(id,text)=>{const ok=calls[id];delete calls[id];if(ok)ok(text)};
+ window.ipc.postMessage(id+'\n'+res+'\n'+name+'\n'+(body==null?'{}':String(body)))});
+window.__vimpReply=(id,text)=>{const ok=calls[id];delete calls[id];if(ok)ok(text==null||text===''?'{}':text)};
 </script></body></html>"#;
 
 /// Put first in every resource page. `https://<resource>/<name>` (a host with no dot) is a callback; the rest
 /// goes out as usual.
 const SHIM: &str = r#"(function(){var R=__RES__;window.GetParentResourceName=function(){return R};var P=window.parent;
-function cb(u){try{var x=new URL(String(u),location.href);if(x.protocol==='https:'&&x.hostname.indexOf('.')<0&&x.hostname!=='localhost')return[x.hostname.replace(/^cfx-nui-/,''),decodeURIComponent(x.pathname.slice(1))]}catch(e){}return null}
-var F=window.fetch;window.fetch=function(u,o){var c=cb(u&&u.url?u.url:u);if(!c)return F.apply(this,arguments);
- return P.__vimpCall(c[0],c[1],o&&o.body).then(function(t){return new Response(t,{status:200,headers:{'Content-Type':'application/json'}})})};
+function cb(u){try{var x=new URL(String(u),location.href);var h=x.hostname,p=x.protocol;
+ if(p!=='https:'&&p!=='http:')return null;if(h.indexOf('.')>=0&&h!=='localhost')return null;
+ var name=decodeURIComponent(x.pathname.replace(/^\//,''));if(!name)return null;
+ return[h.replace(/^cfx-nui-/i,''),name]}catch(e){}return null}
+function bodyOf(o){if(!o||o.body==null)return'{}';return typeof o.body==='string'?o.body:String(o.body)}
+function resp(t){if(t==null||t==='')t='{}';return new Response(t,{status:200,headers:{'Content-Type':'application/json; charset=UTF-8'}})}
+var F=window.fetch;window.fetch=function(u,o){var url=u&&typeof u==='object'&&u.url?u.url:u;var c=cb(url);if(!c)return F.apply(this,arguments);
+ return P.__vimpCall(c[0],c[1],bodyOf(o)).then(resp)};
 var X=window.XMLHttpRequest.prototype,O=X.open,S=X.send,H=X.setRequestHeader;
-X.open=function(m,u){this.__v=cb(u);if(!this.__v)return O.apply(this,arguments)};
+X.open=function(m,u){this.__v=cb(u);if(!this.__v)return O.apply(this,arguments);this.__vm=m||'POST'};
 X.setRequestHeader=function(){if(!this.__v)return H.apply(this,arguments)};
-X.send=function(b){var t=this;if(!t.__v)return S.apply(t,arguments);P.__vimpCall(t.__v[0],t.__v[1],b).then(function(r){
+X.send=function(b){var t=this;if(!t.__v)return S.apply(t,arguments);P.__vimpCall(t.__v[0],t.__v[1],b==null?'{}':b).then(function(r){
  ['readyState','status','responseText','response','statusText'].forEach(function(k,i){Object.defineProperty(t,k,{value:[4,200,r,r,'OK'][i],configurable:true})});
- t.getResponseHeader=function(){return'application/json'};t.getAllResponseHeaders=function(){return'content-type: application/json\r\n'};
+ t.getResponseHeader=function(){return'application/json; charset=UTF-8'};t.getAllResponseHeaders=function(){return'content-type: application/json; charset=UTF-8\r\n'};
  ['readystatechange','load','loadend'].forEach(function(e){var h=t['on'+e];if(h)h.call(t,new Event(e));t.dispatchEvent(new Event(e))})})};
 })();"#;
 

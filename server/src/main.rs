@@ -14,7 +14,7 @@ use vimp_proto::blob;
 use vimp_server::manager::{self, Manager};
 use vimp_server::script::{Out, Runtime};
 use vimp_server::bans::Bans;
-use vimp_server::{admin, ClientResource, Config, Core, ScriptIn};
+use vimp_server::{admin, entities, ClientResource, Config, Core, ScriptIn};
 
 /// The resources' server side: the Lua runtime, and what starts and stops resources in it.
 struct Scripts {
@@ -227,7 +227,7 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
         Some(r) => std::path::PathBuf::from(r),
         None => cfg_path.parent().unwrap_or(std::path::Path::new(".")).join("resources"),
     };
-    let loaded = resources::load(cfg, &root);
+    let mut loaded = resources::load(cfg, &root);
     for l in &loaded.log {
         log(l);
     }
@@ -254,6 +254,12 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
     // vimp_deferral_timeout: the seconds playerConnecting has to decide.
     if let Some(s) = loaded.convars.get("vimp_deferral_timeout").and_then(|v| v.0.trim().parse::<u64>().ok()) {
         core.deferral_timeout_ms = s.max(1).saturating_mul(1000);
+    }
+    // vimp_world_mode: empty (default) or local — drives replicated players_only and empty_world on clients.
+    if let Some(mode) = loaded.convars.get("vimp_world_mode") {
+        let (po, ew) = entities::world_mode_convars(&mode.0);
+        loaded.convars.insert("players_only".into(), (po.into(), true));
+        loaded.convars.insert("empty_world".into(), (ew.into(), true));
     }
     // With scripts running, a new player waits for their playerConnecting, and a hit for weaponDamageEvent.
     core.ask_before_joining(true);
@@ -321,6 +327,16 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
                     }
                 }
                 Out::VoiceMuted { id, muted } => core.set_voice_muted(id, muted),
+                Out::PlayerBucket { id, bucket } => {
+                    if !core.set_player_routing_bucket(id, bucket) {
+                        log(&format!("SetPlayerRoutingBucket: no player {id}"));
+                    }
+                }
+                Out::EntityBucket { net, bucket } => {
+                    if !core.set_entity_routing_bucket(net, bucket) {
+                        log(&format!("SetEntityRoutingBucket: no entity {net}"));
+                    }
+                }
                 Out::Resource { verb, name } => manage.push((verb, name)),
             }
         }
@@ -389,6 +405,7 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
                     core.deliver_hurt(from, target, damage, weapon);
                 }
             }
+            ScriptIn::PlayerScope { for_player, other, entered } => rt.player_scope(for_player, other, entered),
         }
         handle_out(s, core);
     }
@@ -556,6 +573,7 @@ fn main() {
                 for id in core.player_ids() {
                     s.rt.set_player_pos(id, core.player_pos(id));
                 }
+                s.rt.sync_entities(core.entity_views());
                 s.rt.tick();
                 handle_out(s, &mut core);
                 core.set_script_commands(s.rt.command_names());

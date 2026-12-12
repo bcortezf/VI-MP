@@ -40,7 +40,8 @@ Every program VI:MP starts is one of these, started with ordinary user rights.
 - **`%TEMP%\vimp-update\`**: an update's download, deleted after installing or when the check fails.
 - **The folder `vimp.exe` is in**: an update replaces the release files there (the running ones are renamed to
   `<name>.old` and deleted at the next start). `config.ini`, `vimp.ini` and files already in `server\` are never
-  replaced.
+  replaced. `client.sha256` lists the SHA-256 of the client binaries the launcher copies into a game (see
+  [Client file integrity](#client-file-integrity)).
 
 ### Network
 
@@ -135,6 +136,32 @@ tell you) or `off`. An update:
 
 It never runs anything from the download other than the new `vimp.exe` it just installed and checked.
 
+6. after the files are in place, writes or refreshes `client.sha256` beside `vimp.exe` from the installed copies
+   (`cli/src/client_digest.rs`, `cli/src/update.rs`). If that step fails, the update rolls back like any other
+   install error.
+
+### Client file integrity
+
+The game client is three files beside `vimp.exe` that `vimp play` copies into the layer's `mods` folder (and the
+loader when the layer needs one): `vimp.asi`, `ViceHook.dll`, and `loader/xinput1_4.dll`. Swapping one of them
+while the launcher is open would otherwise let a different build join after Connect; the release layout guards that.
+
+- **`client.sha256`**: one line per file: the SHA-256 in lowercase hex, a tab, then the path (forward slashes, as in
+  the zip). It is in every release zip (`tools/package-release.ps1`) and rewritten when an update installs
+  (`cli/src/client_digest.rs`).
+- **Before Connect** (`install_parts` in `cli/src/main.rs`): if the source file is the copy beside `vimp.exe`, its
+  SHA-256 must match `client.sha256`. A mismatch refuses install with a message to run Update or restore the zip
+  files. Paths set with `vimp config asi`, `vicehook` or `loader` to another folder (a developer build) are not
+  checked.
+- **While the window is open** (`cli/src/window.rs`): `vimp.exe` keeps a read-only handle on each of those files
+  when they are present, with sharing that does not allow replace or delete from another program. That is a
+  convenience lock, not a kernel barrier; the hash check is what Connect enforces.
+- **A `vimp.exe` built from the repository** (`target\release` or `target\debug` next to `Cargo.toml`): checks are
+  off when `client.sha256` is missing (`cli/src/update.rs` `dev_build`), so local builds work as before.
+
+This is not anti-cheat: someone with full control of the PC can edit or replace both the binaries and
+`client.sha256`. It keeps the installed release and what goes into the game aligned for normal use and updates.
+
 ## What VI:MP never does
 
 - **No administrator rights.** Every program carries a manifest with `requestedExecutionLevel asInvoker`
@@ -176,14 +203,25 @@ Releases are built by GitHub Actions from this repository (`.github/workflows/re
    ```
 
    The hash must equal the one listed for that file name.
-2. **Build provenance.** Releases made after this page was added carry a GitHub artifact attestation, which proves
+2. **`client.sha256`.** After you unzip or update, the folder with `vimp.exe` also has `client.sha256`. You can
+   confirm the client files the launcher will use:
+
+   ```
+   Get-FileHash .\vimp.asi -Algorithm SHA256
+   Get-FileHash .\ViceHook.dll -Algorithm SHA256
+   Get-FileHash .\loader\xinput1_4.dll -Algorithm SHA256
+   ```
+
+   Each hash must match the first field on the line for that path in `client.sha256` (same order as in
+   `SHA256SUMS.txt` for those three files).
+3. **Build provenance.** Releases made after this page was added carry a GitHub artifact attestation, which proves
    that the release workflow of `bcortezf/VI-MP` built that exact file from a given commit. With the GitHub CLI:
 
    ```
    gh attestation verify .\VI-MP-v0.2.5-windows-x64.zip --repo bcortezf/VI-MP
    gh attestation verify .\vimp.exe --repo bcortezf/VI-MP
    ```
-3. **Version resource.** Right-click `vimp.exe` > Properties > Details: product "VI:MP", the release's version,
+4. **Version resource.** Right-click `vimp.exe` > Properties > Details: product "VI:MP", the release's version,
    "GPL-3.0-or-later".
 
 ## Build it yourself
@@ -191,8 +229,9 @@ Releases are built by GitHub Actions from this repository (`.github/workflows/re
 Everything shipped is built from this repository plus ViceHook (at the commit pinned in
 `.github/workflows/release.yml`, with `third_party/vicehook-patches`) and libopus 1.5.2 (`tools/fetch-opus.ps1`
 checks its SHA-256). See the README's "Build and install": `tools\build.cmd <ViceHook folder>`, then
-`tools\package-release.ps1 -Version <version> -ViceHook <ViceHook folder>` makes the same zip and its
-`SHA256SUMS.txt`. A `vimp.exe` built from the repository (`target\release`) never updates itself.
+`tools\package-release.ps1 -Version <version> -ViceHook <ViceHook folder>` makes the same zip, its
+`SHA256SUMS.txt`, and `client.sha256`. A `vimp.exe` built from the repository (`target\release`) never updates
+itself and does not require `client.sha256` while you develop.
 
 ## Reporting a vulnerability
 

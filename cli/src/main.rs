@@ -15,6 +15,7 @@
 
 #[cfg(windows)]
 mod audio;
+mod client_digest;
 mod hostcfg;
 mod ini;
 mod masterlist;
@@ -288,14 +289,20 @@ fn client_targets(ctx: &Ctx, rt: &Runtime) -> Vec<(&'static str, Option<PathBuf>
 }
 
 /// What the client in the layer's mods looks like, without changing anything: one word per file for people
-/// (`ready`, `missing`, `other version`, `installed`), and whether Connect can fix what is wrong.
+/// (`ready`, `missing`, `other version`, `not from this release`, `installed`), and whether Connect can fix.
 fn client_state(ctx: &Ctx, rt: &Runtime) -> Vec<(&'static str, &'static str, bool)> {
+    let release = exe_dir();
     client_targets(ctx, rt)
         .into_iter()
         .map(|(name, src, dst)| {
+            let bad_source = |s: &Path| {
+                client_digest::tracked_key(name).is_some_and(|key| !client_digest::matches(&release, key, s))
+            };
             match (src, dst.is_file()) {
+                (Some(s), true) if bad_source(&s) => (name, "not from this release", false),
                 (Some(s), true) if same_file(&s, &dst) => (name, "ready", true),
                 (Some(_), true) => (name, "other version", true),
+                (Some(s), false) if bad_source(&s) => (name, "not from this release", false),
                 (Some(_), false) => (name, "missing", true),
                 (None, true) => (name, "installed", true),
                 (None, false) => (name, "missing", false),
@@ -333,11 +340,16 @@ fn install_parts(ctx: &Ctx, rt: &Runtime, strict: bool) -> Result<Vec<(&'static 
         ));
     }
     let mods = rt.mods.clone();
+    let release = exe_dir();
     std::fs::create_dir_all(&mods).map_err(|e| format!("cannot make {}: {e}", mods.display()))?;
     let mut parts = Vec::new();
     for (name, src, dst) in client_targets(ctx, rt) {
         let part = match src {
-            Some(src) => match copy_if_changed(&src, &dst) {
+            Some(src) => {
+                if let Some(key) = client_digest::tracked_key(name) {
+                    client_digest::verify_source(&release, key, &src)?;
+                }
+                match copy_if_changed(&src, &dst) {
                 Ok(Copied::Same) => Part::Same,
                 Ok(Copied::Copied) => Part::Copied,
                 Ok(Copied::InUse) => Part::InUse,
@@ -350,7 +362,8 @@ fn install_parts(ctx: &Ctx, rt: &Runtime, strict: bool) -> Result<Vec<(&'static 
                     ))
                 }
                 Err(e) => return Err(e),
-            },
+                }
+            }
             None if dst.is_file() => Part::Kept,
             None => return Err(missing_source(name)),
         };

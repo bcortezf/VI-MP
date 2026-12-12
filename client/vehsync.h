@@ -36,7 +36,13 @@ const GameFn kStateBool = {
     "vehicle variable read"};
 constexpr uint32_t kLightsVar = 0xC6A2C4F2, kHighBeamVar = 0xE3A0BAC9;
 
-int g_on = -1, g_look = -1, g_lights = -1;  // -1 not checked, 0 off, 1 on
+constexpr uint64_t kGetPaintSlot = 0x5F92584040AFFA8Full;
+constexpr uint64_t kFitModItem = 0xF8D9720AB9633C40ull;
+constexpr uint64_t kRemoveModItem = 0xBAF45734DD937C4Eull;
+constexpr uint32_t kPaint1 = 0xFDB508CBu, kPaint2 = 0x96853611u;
+constexpr uint32_t kSirenParts[] = {0x4FD248B1u, 0xE98F6CA0u, 0xECEABCD5u, 0x8B99F1D5u};
+
+int g_on = -1, g_look = -1, g_lights = -1, g_paint = -1;  // -1 not checked, 0 off, 1 on
 uintptr_t g_base = 0;
 
 // What the server holds of each vehicle, as far as we know: said by its driver, or sent by us.
@@ -96,6 +102,13 @@ bool on() {
         g_look = 1;
         logf("veh look: on (appearance lookup matches the dump)");
     }
+    g_paint = 0;
+    if (!g_cfg.vehPaint) logf("veh paint: off: veh_paint=0");
+    else if (nativeExists(kGetPaintSlot) && nativeExists(kFitModItem)) {
+        g_paint = 1;
+        logf("veh paint: on (mod-slot natives found; Kerosene vehcustom path)");
+    } else
+        logf("veh paint: off: mod-slot natives not in this game");
     g_lights = 0;
     if (!g_cfg.vehLights) logf("veh lights: off: veh_lights=0");
     else if (!g_base) logf("veh lights: off: no game image");
@@ -174,6 +187,58 @@ bool applyPreset(Vehicle v, uint32_t preset) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+int64_t paintSlot(Vehicle v, uint32_t slot) {
+    __try {
+        const uint32_t r = vh::invoke<uint32_t>(kGetPaintSlot, v, static_cast<uint64_t>(slot));
+        return r == slot ? -1 : static_cast<int64_t>(r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+bool readPaint(Vehicle v, uint32_t& pri, uint32_t& sec) {
+    pri = sec = 0;
+    if (g_paint != 1) return false;
+    const int64_t a = paintSlot(v, kPaint1), b = paintSlot(v, kPaint2);
+    if (a <= 0 && b <= 0) return false;
+    if (a > 0) pri = static_cast<uint32_t>(a);
+    if (b > 0) sec = static_cast<uint32_t>(b);
+    return pri || sec;
+}
+
+bool fitMod(Vehicle v, uint32_t item) {
+    __try {
+        vh::invoke<void>(kFitModItem, v, static_cast<uint64_t>(item), uint64_t(0));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool applyPaint(Vehicle v, uint32_t pri, uint32_t sec) {
+    if (g_paint != 1) return false;
+    __try {
+        if (pri) {
+            const int64_t cur = paintSlot(v, kPaint1);
+            if (cur > 0 && static_cast<uint32_t>(cur) != pri) vh::invoke<void>(kRemoveModItem, v, static_cast<uint64_t>(cur));
+            if (cur != static_cast<int64_t>(pri)) fitMod(v, pri);
+        }
+        if (sec) {
+            const int64_t cur = paintSlot(v, kPaint2);
+            if (cur > 0 && static_cast<uint32_t>(cur) != sec) vh::invoke<void>(kRemoveModItem, v, static_cast<uint64_t>(cur));
+            if (cur != static_cast<int64_t>(sec)) fitMod(v, sec);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void applySiren(Vehicle v) {
+    if (!g_cfg.vehSiren) return;
+    for (uint32_t part : kSirenParts) fitMod(v, part);
 }
 
 // ---- the parts ---------------------------------------------------------------------------------
@@ -349,6 +414,14 @@ void ours(Ped me, uint64_t now) {
         bool lit = false, high = false;
         if (readLights(mv.veh, lit, high))
             st.flags |= vehstate::kLightsKnown | (lit ? vehstate::kLights : 0) | (high ? vehstate::kHighBeams : 0);
+        if (g_paint == 1) {
+            uint32_t pri = 0, sec = 0;
+            if (readPaint(mv.veh, pri, sec)) {
+                st.paintPri = pri;
+                st.paintSec = sec;
+            }
+        }
+        if (g_cfg.vehSiren) st.flags = static_cast<uint8_t>(st.flags | vehstate::kSiren);
         if (!(k.read == mv.veh)) {
             k.read = mv.veh;
             logf("veh state: ours (vehicle %u) first reading: %s, preset 0x%08X", mv.net, partsText(st).c_str(), st.preset);
@@ -539,6 +612,12 @@ void copies(Ped me, uint64_t now) {
         auto k = g_known.find(net);
         if (k == g_known.end() || !k->second.any) continue;
         if (g_look == 1) dress(net, c, k->second.st.preset, now);
+        const vehstate::State& st = k->second.st;
+        if (g_paint == 1 && now - c.since >= 1500 && (st.paintPri || st.paintSec)) {
+            uint32_t pri = 0, sec = 0;
+            if (!readPaint(c.v, pri, sec) || pri != st.paintPri || sec != st.paintSec) applyPaint(c.v, st.paintPri, st.paintSec);
+        }
+        if ((st.flags & vehstate::kSiren) && g_cfg.vehSiren && now - c.since >= 1500) applySiren(c.v);
         repairAndBreak(net, c, k->second.st, now);
         lightUp(net, c, k->second.st.flags, now);
     }

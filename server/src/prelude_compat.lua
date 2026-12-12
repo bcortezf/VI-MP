@@ -274,6 +274,35 @@ if IS_SERVER then
 	function FlagServerAsPrivate() end
 	function EnableEnhancedHostSupport() end
 	function ScheduleResourceTick() end
+	function SetPlayerRoutingBucket(player, bucket)
+		host.set_player_bucket(tonumber(player) or 0, tonumber(bucket) or 0)
+	end
+	function GetPlayerRoutingBucket(player)
+		return host.player_routing_bucket(tonumber(player) or 0)
+	end
+	function SetEntityRoutingBucket(net, bucket)
+		host.set_entity_bucket(tonumber(net) or 0, tonumber(bucket) or 0)
+	end
+	function GetEntityRoutingBucket(net)
+		return host.entity_bucket(tonumber(net) or 0)
+	end
+	function NetworkDoesNetworkIdExist(net)
+		return host.entity_exists(tonumber(net) or 0)
+	end
+	function NetworkGetEntityFromNetworkId(net) return tonumber(net) or 0 end
+	function NetworkGetNetworkIdFromEntity(ent) return tonumber(ent) or 0 end
+	function GetAllVehicles()
+		local r = {}
+		for _, net in ipairs(host.entity_nets()) do
+			if host.entity_kind(net) == 2 then r[#r + 1] = net end
+		end
+		return r
+	end
+	function GetAllPeds()
+		local r = {}
+		for _, id in ipairs(host.players()) do r[#r + 1] = id end
+		return r
+	end
 end
 
 -- ---- the rest ----------------------------------------------------------------------------------------

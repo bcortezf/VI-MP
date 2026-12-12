@@ -11,6 +11,7 @@ pub mod admin;
 pub mod bans;
 pub mod combat;
 pub mod deferral;
+pub mod entities;
 pub mod drops;
 pub mod http;
 pub mod ident;
@@ -201,6 +202,8 @@ struct Player {
     hits: combat::Bucket,
     /// It said it drops and picks up weapons (HELLO_DROPS): it is sent KIND_DROPPED and KIND_PICKED.
     drops: bool,
+    /// Routing bucket (FiveM: SetPlayerRoutingBucket); only entities in the same bucket are visible.
+    bucket: i32,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
@@ -226,6 +229,8 @@ pub enum ScriptIn {
     /// A hit that passed the caps and the PvP rule, for the scripts' weaponDamageEvent (FiveM: cancelable).
     /// Delivered with `Core::deliver_hurt` unless a handler cancelled it.
     WeaponDamage { from: u16, target: u16, damage: u16, weapon: u64 },
+    /// Another player entered or left `for_player`'s interest range (FiveM: playerEnteredScope / playerLeftScope).
+    PlayerScope { for_player: u16, other: u16, entered: bool },
 }
 
 /// One file each client gets: (resource, path, bytes).
@@ -282,6 +287,8 @@ struct Entity {
     jacked: BTreeMap<i8, (u16, u64)>,
     /// The server keeps it since then (owner 0).
     kept_since: Option<u64>,
+    /// Routing bucket; player entities use the same number as their [`Player::bucket`].
+    bucket: i32,
 }
 
 impl Entity {
@@ -302,6 +309,7 @@ impl Entity {
             seats: BTreeMap::new(),
             jacked: BTreeMap::new(),
             kept_since: None,
+            bucket: entities::DEFAULT_BUCKET,
         }
     }
 }
@@ -660,6 +668,58 @@ impl Core {
         self.entities.len()
     }
 
+    pub fn player_bucket(&self, id: u16) -> Option<i32> {
+        self.players.get(&id).map(|p| p.bucket)
+    }
+
+    pub fn entity_bucket(&self, net: u16) -> Option<i32> {
+        self.entities.get(&net).map(|e| e.bucket)
+    }
+
+    pub fn set_player_routing_bucket(&mut self, id: u16, bucket: i32) -> bool {
+        let Some(p) = self.players.get_mut(&id) else { return false };
+        p.bucket = bucket;
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.bucket = bucket;
+        }
+        true
+    }
+
+    pub fn set_entity_routing_bucket(&mut self, net: u16, bucket: i32) -> bool {
+        let Some(e) = self.entities.get_mut(&net) else { return false };
+        e.bucket = bucket;
+        if e.kind == ENTITY_PLAYER {
+            if let Some(p) = self.players.get_mut(&net) {
+                p.bucket = bucket;
+            }
+        }
+        true
+    }
+
+    pub fn entity_view(&self, net: u16) -> Option<entities::EntityView> {
+        let e = self.entities.get(&net)?;
+        Some(entities::EntityView {
+            net,
+            kind: e.kind,
+            owner: e.owner,
+            bucket: e.bucket,
+            pos: e.pose.map(|(_, p)| p.pos),
+        })
+    }
+
+    pub fn entity_views(&self) -> Vec<entities::EntityView> {
+        self.entities
+            .iter()
+            .map(|(&net, e)| entities::EntityView {
+                net,
+                kind: e.kind,
+                owner: e.owner,
+                bucket: e.bucket,
+                pos: e.pose.map(|(_, p)| p.pos),
+            })
+            .collect()
+    }
+
     /// Network ids are shared by players and entities: a player's entity has its id.
     fn free_id(&mut self) -> u16 {
         loop {
@@ -1006,6 +1066,7 @@ impl Core {
                 shots: combat::Bucket::new(combat::SHOT_BURST),
                 hits: combat::Bucket::new(combat::HIT_BURST),
                 drops: false,
+                bucket: entities::DEFAULT_BUCKET,
             },
         );
         let key = self.pvp_key(id);
@@ -1078,7 +1139,10 @@ impl Core {
                     return;
                 }
                 let net = self.free_id();
-                self.entities.insert(net, Entity::new(id, kind, BTreeMap::new()));
+                let bucket = self.players.get(&id).map(|p| p.bucket).unwrap_or(entities::DEFAULT_BUCKET);
+                let mut ent = Entity::new(id, kind, BTreeMap::new());
+                ent.bucket = bucket;
+                self.entities.insert(net, ent);
                 self.players.get_mut(&id).unwrap().tx.push(Item::Entity { net, owner: id, kind, local });
             }
             Item::Gone { net } => {
@@ -1825,12 +1889,18 @@ impl Core {
         let ids: Vec<u16> = self.players.keys().copied().collect();
         for id in ids {
             let me = self.entities.get(&id).and_then(|e| e.pose).map(|p| p.1);
+            let my_bucket = self.players.get(&id).map(|p| p.bucket).unwrap_or(entities::DEFAULT_BUCKET);
             let p = self.players.get_mut(&id).unwrap();
             let mut moved = Vec::new();
             let mut sees = HashSet::new();
+            let mut scope_in = Vec::new();
+            let mut scope_out = Vec::new();
             for (&net, e) in &self.entities {
                 let Some((t, pose)) = e.pose else { continue };
                 if e.owner == id {
+                    continue;
+                }
+                if e.bucket != my_bucket {
                     continue;
                 }
                 // A player with no pose yet sees everyone; then within range, with hysteresis.
@@ -1839,17 +1909,22 @@ impl Core {
                     continue;
                 }
                 sees.insert(net);
+                let dist_sq = me.map(|m| m.dist2(&pose)).unwrap_or(0.0);
+                let lod_skip = p.sees.contains(&net) && entities::pose_lod_skip(self.tick as u64, net, dist_sq);
                 // relay_instant: this tick's newest pose already reached the players who saw the entity.
                 let relayed = e.relayed && e.fresh_since_tick && p.sees.contains(&net);
                 // The poses that came since the last tick before the newest, oldest first (the receiver puts each in
                 // time order and ignores a repeat; an older client does the same).
-                if !relayed {
+                if !relayed && !lod_skip {
                     for &(ft, fpose) in &e.fresh {
                         moved.push(Moved { net, t: ft, pose: fpose });
                     }
                     moved.push(Moved { net, t, pose });
                 }
                 if !p.sees.contains(&net) {
+                    if e.kind == ENTITY_PLAYER && net != id {
+                        scope_in.push(net);
+                    }
                     // Coming into range: the entity and everything known of it, in that order.
                     p.tx.push(Item::Entity { net, owner: e.owner, kind: e.kind, local: 0 });
                     for (&node, (version, data)) in &e.nodes {
@@ -1870,8 +1945,17 @@ impl Core {
             }
             for &net in p.sees.difference(&sees) {
                 p.tx.push(Item::Gone { net });
+                if self.entities.get(&net).is_some_and(|e| e.kind == ENTITY_PLAYER) {
+                    scope_out.push(net);
+                }
             }
             p.sees = sees;
+            for other in scope_in {
+                self.script_in.push(ScriptIn::PlayerScope { for_player: id, other, entered: true });
+            }
+            for other in scope_out {
+                self.script_in.push(ScriptIn::PlayerScope { for_player: id, other, entered: false });
+            }
             // The next pieces of its latent events, behind what is already waiting.
             for piece in p.latent_out.pump(now, p.tx.unacked()) {
                 for it in blob::split(blob::KIND_LATENT, &piece) {

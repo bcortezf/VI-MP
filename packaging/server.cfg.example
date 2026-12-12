@@ -31,6 +31,8 @@
 #sets tags "freeroam, english"
 
 # ---------------------------------------------------------------- Gameplay
+# World on each client: empty (default, players only + empty map sphere) or local (the game's own NPCs/traffic).
+#set vimp_world_mode "empty"
 # Who may hurt whom: on, opt-in, teams or off. Default: on.
 #   on = everyone can shoot everyone; opt-in = only players who typed /pvp;
 #   teams = /team N groups players and friendly fire is off; off = nobody gets hurt.

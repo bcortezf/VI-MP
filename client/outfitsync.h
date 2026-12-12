@@ -23,7 +23,9 @@
 // crates/vimp-asi/src/look.rs (`Dresser`, Step::Create), GPL-3.0-or-later, Copyright (c) the vimp contributors.
 // Changed: the fit test that gecko took out (it answers only for items already loaded) is kept as outfit_body=2 and is
 // skipped when it would leave nothing.
+// outfit_mode (vimp.ini): 0 pool (default), 1 metaped inventory dress (Kerosene), 2 auto — pool then metaped if partial.
 #pragma once
+#include "outfit_metaped.h"
 
 namespace osync {
 
@@ -104,6 +106,8 @@ struct Copy {
     int refused = 0;
     outfit::List put;  // the items put into the outfit (all of the list without the body step)
     int left = 0;      // items left off by the body step
+    bool metapedPath = false;  // dress through ometa::dressPed instead of the outfit pool
+    bool metapedTried = false; // auto mode: already tried metaped after a partial pool dress
 };
 std::map<uint16_t, Copy> g_copies;
 uint16_t g_active = 0;  // the copy being dressed (0: none)
@@ -167,6 +171,9 @@ bool on() {
     }
     if (!g_body) logf("outfit: body step off%s", g_cfg.outfitBody ? "" : " (outfit_body=0)");
     else logf("outfit: body step on: the copy's body first, then only items with a slot%s", g_body == 2 ? " that fit it" : "");
+    if (g_cfg.outfitMode == 1 || g_cfg.outfitMode == 2) (void)ometa::ready();
+    logf("outfit: mode %s (outfit_mode=%d)", g_cfg.outfitMode == 1 ? "metaped" : g_cfg.outfitMode == 2 ? "auto" : "pool", g_cfg.outfitMode);
+    if (g_cfg.dev) outfitdiag::run();
     return true;
 }
 
@@ -451,6 +458,27 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
         c.left = 0;
         c.put.clear();
         const char* why = "the outfit could not be made or requested";
+        if (c.metapedPath && ometa::g_on == 1) {
+            choose(rm.ped, *l, c.put, c.left);
+            if (c.put.empty() && !l->empty()) {
+                c.job.built(false, now, "none of its items has a slot");
+                break;
+            }
+            allow(id, rm, c.put, now);
+            const char* mwhy = nullptr;
+            const bool ok = ometa::dressPed(rm.ped, c.put, &mwhy);
+            c.job.built(ok, now, mwhy ? mwhy : why);
+            if (ok) {
+                c.job.phase = outfit::Dress::APPLIED;
+                c.job.at = now;
+                c.job.pass = 1;
+                c.job.checked = false;
+            }
+            if (g_rate.ok(now, "outfit:"))
+                logf("outfit: player %u (%s): metaped dress from %zu items, pass %d%s", id, rm.name.c_str(), l->size(), c.job.pass + 1,
+                     ok ? "" : (mwhy ? std::string(": ") + mwhy : "").c_str());
+            break;
+        }
         uint32_t h = 0;
         bool ok = nCreate(h);
         if (ok) {
@@ -501,8 +529,12 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
     }
     case outfit::VERIFY: {
         outfit::List worn;
-        int miss = wears(rm.ped, worn) ? outfit::missing(c.put, worn) : -1;
+        int miss = wears(rm.ped, worn) ? outfit::missingStrict(*l, worn) : -1;
+        if (miss < 0 && wears(rm.ped, worn)) miss = outfit::missing(c.put, worn);
         c.job.verified(miss);
+        rm.sync.outfitWant = static_cast<uint32_t>(l->size());
+        rm.sync.outfitHave = miss >= 0 ? static_cast<uint32_t>(l->size() - miss) : 0;
+        rm.sync.outfitMiss = miss >= 0 ? static_cast<uint32_t>(miss) : 0;
         if (g_rate.ok(now, "outfit:")) {
             if (miss < 0) logf("outfit: player %u (%s): pass %d applied; what it wears could not be read back", id, rm.name.c_str(), c.job.pass);
             else logf("outfit: player %u (%s): pass %d: it wears %zu of %zu items (%d missing, %zu worn in all)%s", id, rm.name.c_str(),
@@ -515,10 +547,11 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
         c.job.released(now);
         break;
     case outfit::DONE: {
-        c.busy = false;
-        c.dressedFold = c.jobFold;
-        g_activeSet = false;
         const outfit::Dress& j = c.job;
+        const bool autoRetry = j.last > 0 && g_cfg.outfitMode == 2 && !c.metapedTried && ometa::g_on == 1 && !c.metapedPath;
+        c.busy = false;
+        c.dressedFold = autoRetry ? c.dressedFold : c.jobFold;
+        g_activeSet = false;
         if (j.pass == 0) {
             ++g_failed;
             logf("outfit: player %u (%s): not dressed after %d attempts (%s)", id, rm.name.c_str(), j.attempts, j.why);
@@ -529,6 +562,17 @@ void work(uint16_t id, Remote& rm, Copy& c, uint64_t now) {
             ++(j.last == 0 ? g_dressed : g_partial);
             logf("outfit: player %u (%s): dressed, %zu of %zu items after %d pass%s (%d refused by the game, %d of %zu left off)", id,
                  rm.name.c_str(), c.put.size() - j.last, c.put.size(), j.pass, j.pass == 1 ? "" : "es", c.refused, c.left, l->size());
+        }
+        if (autoRetry) {
+            c.metapedTried = true;
+            c.metapedPath = true;
+            c.busy = true;
+            c.job = outfit::Dress(now);
+            c.jobFold = c.fold;
+            g_active = id;
+            g_activeSet = true;
+            logf("outfit: player %u (%s): auto mode retry with metaped (%d missing)", id, rm.name.c_str(), j.last);
+            work(id, rm, c, now);
         }
         break;
     }
@@ -597,6 +641,8 @@ void step(Ped me, uint64_t now) {
         c.busy = true;
         c.job = outfit::Dress(now);
         c.jobFold = fold;
+        c.metapedPath = g_cfg.outfitMode == 1 && ometa::g_on == 1;
+        c.metapedTried = c.metapedPath;
         g_active = id;
         g_activeSet = true;
         g_nextFrom = id;

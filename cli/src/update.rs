@@ -784,6 +784,15 @@ pub fn install(from: &Path, to: &Path) -> Result<Installed, String> {
         }
         return Err(format!("{e}. Nothing was changed."));
     }
+    if let Err(e) = crate::client_digest::write_digest(to) {
+        for (dst, old) in undo.into_iter().rev() {
+            let _ = std::fs::remove_file(&dst);
+            if let Some(o) = old {
+                let _ = std::fs::rename(o, &dst);
+            }
+        }
+        return Err(format!("{e}. Nothing was changed."));
+    }
     Ok(done)
 }
 
