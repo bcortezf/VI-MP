@@ -43,6 +43,7 @@
 #include "arm.h"
 #include "outfit.h"
 #include "combat.h"
+#include "aim.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -118,8 +119,6 @@ struct Settings {
     int jumpMode = 5;                        // jump_mode=5 (follow the sender's height: 3 of 3 in game), test, or 0..5
     bool placeClear = false;                 // place_clear=1: clear the walk order before placing from far
     bool aimFace = true;                     // aim_face=0: the copy does not turn to the aim point
-    bool aimTask = true;                     // aim_task=0: an aiming copy only turns to the aim point (the old way)
-    int aimHoldMs = 700;                     // aim_hold_ms: an aiming copy keeps its weapon up this long after the last aim
     int taskCheck = 0;                       // task_check: 1 log the walk order's status, 2 also redo it when gone
     // TASK_GO_TO_COORD_ANY_MEANS's last float is maxRangeToShootTargets (GTA V's name, the same slot in this build's
     // _EXTRA_PARAMS form), not an arrival radius. Over 0 the task looks for targets every so often, and that check
@@ -179,6 +178,9 @@ struct Settings {
     int hurtApply = 1;                       // hurt_apply: 1 APPLY_DAMAGE_TO_PED, then set if it did not take; 0 set
     bool shotSync = true;                    // shot_sync=0: the others' shots are only logged, not fired from their copy
     bool deathSync = true;                   // death_sync=0: a copy neither dies with its player nor is made again
+    // Copies that aim (aimsync.h).
+    bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
+    bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -457,8 +459,6 @@ void loadSettings() {
     g_cfg.anyMeansRange = static_cast<float>(std::atof(iniString("anymeans_range", "0").c_str()));
     g_cfg.taskCheck = std::atoi(iniString("task_check", "0").c_str());
     g_cfg.aimFace = iniString("aim_face", "1") != "0";
-    g_cfg.aimTask = iniString("aim_task", "1") != "0";
-    g_cfg.aimHoldMs = std::max(0, std::atoi(iniString("aim_hold_ms", "700").c_str()));
     g_cfg.placeClear = iniString("place_clear", "0") == "1";
     g_cfg.blendAsSpeed = iniString("blend_as", "gait") == "speed";
     g_cfg.maxRate = static_cast<float>(std::atof(iniString("max_rate", "1.4").c_str()));
@@ -517,6 +517,8 @@ void loadSettings() {
     g_cfg.hurtApply = iniString("hurt_apply", "1") == "0" ? 0 : 1;
     g_cfg.shotSync = iniString("shot_sync", "1") != "0";
     g_cfg.deathSync = iniString("death_sync", "1") != "0";
+    g_cfg.aimSync = iniString("aim_sync", "1") != "0";
+    g_cfg.shotTask = iniString("shot_task", "0") == "1";
     g_cfg.tags = iniString("tags", "1") != "0";
     g_cfg.tagHeight = static_cast<float>(std::atof(iniString("tag_height", "1.0").c_str()));
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "120").c_str());
@@ -556,16 +558,15 @@ void loadSettings() {
          (int)g_cfg.downSync, (int)g_cfg.duckSync, (int)g_cfg.climbSync, (int)g_cfg.meleeSync,
          g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0", (int)g_cfg.jackGuard);
     logf("jack options: jack_sync %d, jacked_leave %d", (int)g_cfg.jackSync, g_cfg.jackedLeave);
-    logf("duck options: duck_detect %s, duck_height %.2f; aim options: aim_task %d, aim_hold_ms %d",
-         g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight, (int)g_cfg.aimTask,
-         g_cfg.aimHoldMs);
+    logf("duck options: duck_detect %s, duck_height %.2f",
+         g_cfg.duckDetect == 1 ? "crouch" : g_cfg.duckDetect == 2 ? "height" : "ducking", g_cfg.duckHeight);
     logf("port options: pending_guard %s, veh_state %d, veh_look %d, veh_parts %d, veh_burnout %d, veh_lights %d, car_controls_send %d, "
          "weapon_give %d, outfit_sync %d, outfit_body %d, outfit_allow %d",
          g_cfg.pendingGuard == 2 ? "watch" : g_cfg.pendingGuard ? "1" : "0", (int)g_cfg.vehState, (int)g_cfg.vehLook,
          (int)g_cfg.vehParts, (int)g_cfg.vehBurnout, (int)g_cfg.vehLights, (int)g_cfg.carControlsSend, (int)g_cfg.weaponGive,
          (int)g_cfg.outfitSync, g_cfg.outfitBody, (int)g_cfg.outfitAllow);
-    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d, death_sync %d", (int)g_cfg.copyTarget,
-         (int)g_cfg.damageSync, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync);
+    logf("pvp options: copy_target %d, damage_sync %d, hurt_apply %d, shot_sync %d, death_sync %d, aim_sync %d, shot_task %d", (int)g_cfg.copyTarget,
+         (int)g_cfg.damageSync, g_cfg.hurtApply, (int)g_cfg.shotSync, (int)g_cfg.deathSync, (int)g_cfg.aimSync, (int)g_cfg.shotTask);
 }
 
 // ---- network ------------------------------------------------------------------------------------
@@ -618,7 +619,28 @@ void sendMsg(const Writer& w) {
 
 // ---- state --------------------------------------------------------------------------------------
 
+// Why another player's shot was not shown here (combatsync.h), counted per copy.
+enum ShotSkip : uint8_t { SKIP_OFF, SKIP_NO_COPY, SKIP_DEAD, SKIP_VEHICLE, SKIP_BAD, SKIP_TOO_SOON, SKIP_LATE, SKIP_N };
+const char* const kShotSkipName[SKIP_N] = {"shot_sync off", "no copy here", "copy dead", "copy in a vehicle", "bad target",
+                                           "under 40 ms after the last", "over 2 s late"};
+
+// What became of another player's weapon, aim and shots on its copy here: in all, and since the last report to the
+// server (the ...New fields; syncreport.h).
+struct SyncCounts {
+    uint32_t got = 0, shown = 0, skipped = 0, fromHand = 0;  // its SHOOT events: arrived, shown, not shown, shown from the gun hand
+    uint32_t skipWhy[SKIP_N] = {};
+    uint32_t gotNew = 0, shownNew = 0, skippedNew = 0;
+    uint32_t shotT = 0, lastShotT = 0;                        // the shot being played and the last one shown (their player's clock)
+    uint32_t aimOrders = 0, aimFailed = 0, aimEnds = 0, gunMisses = 0;
+    uint32_t aimFailedNew = 0;
+    bool gunMiss = false;
+    uint32_t held = 0;                                        // what the copy held at the last report
+    bool compared = false;
+    uint64_t said = 0;                                        // the summary line last written (a sum of the counts)
+};
+
 struct Remote {
+    SyncCounts sync;
     std::string name;
     uint64_t model = 0;
     uint64_t nextTaskCheck = 0;  // task_check
@@ -655,10 +677,6 @@ struct Remote {
     bool hiddenNoCar = false;  // in a vehicle we have no copy of: hidden, not walking in the air (seatPed)
     uint64_t weapon = 0;
     bool aiming = false;
-    // aim_task: its copy walks (or stands) with its weapon up toward the aim point, held aim_hold_ms past the last
-    // aim so a shot or a dropped node does not lower it (it went up and down every 0.3 s).
-    uint64_t aimHoldUntil = 0, aimTaskAt = 0;
-    bool aimTasked = false;
     float aimAt[3] = {};  // where it aims (the weapon node's 21-byte form), and when that came
     uint64_t aimAtWhen = 0;
     uint64_t weaponTried = 0;  // the weapon last put in the ped's hand
@@ -668,6 +686,11 @@ struct Remote {
     bool dead = false, haveHealth = false;
     uint64_t lastShot = 0;
     int shotsLogged = 0;
+    float shotAt[3] = {};      // where its last shot went and when (aimsync.h: the copy keeps its weapon up at it)
+    uint64_t shotAtWhen = 0;
+    aim::State aimState;       // aim_sync: the aim order its ped has, for ped aimPed
+    Ped aimPed;
+    uint64_t aimCheckAt = 0;   // when to look whether the gun task took
     int jumpWay = -1;          // the way of the jump playing now
     follow::State follow;      // walk orders and standing (follow.h)
     float prevZ = 0;
@@ -808,6 +831,8 @@ uint16_t g_nodeVersion = 0;
 std::map<uint16_t, uint16_t> g_controlsVersion;
 int32_t g_sentVeh = -1;            // the VEHICLE node last sent: net << 8 | seat (-1: send again)
 uint64_t g_sentWeapon = ~0ull;     // weapon | aiming << 63
+aim::OwnAim g_ownAim;              // our aim flag as it is sent
+struct OwnShots { uint32_t sent = 0, sentNew = 0, capped = 0; } g_ownShots;  // our SHOOT events (syncreport.h)
 int32_t g_sentHealth = INT32_MIN;  // health | dead << 16
 uint64_t g_lastHealthSent = 0, g_lastShotSent = 0;
 uint8_t g_lastLocalFlags = 0;
@@ -1530,7 +1555,20 @@ void onItem(const Item& it, uint64_t now) {
         auto f = g_remotes.find(it.net);
         if (f == g_remotes.end()) break;
         f->second.events.push_back({it.t, it.event, it.data});
-        while (f->second.events.size() > 32) f->second.events.pop_front();
+        if (it.event == EVENT_SHOOT) {
+            ++f->second.sync.got;
+            ++f->second.sync.gotNew;
+        }
+        while (f->second.events.size() > 32) {
+            // More than its copy plays (no copy here, or it is not driven): the oldest goes, counted if it is a shot.
+            if (f->second.events.front().kind == EVENT_SHOOT) {
+                SyncCounts& sc = f->second.sync;
+                ++sc.skipped;
+                ++sc.skippedNew;
+                ++sc.skipWhy[SKIP_NO_COPY];
+            }
+            f->second.events.pop_front();
+        }
         break;
     }
     default:
@@ -3003,17 +3041,6 @@ void mirrorReport(uint64_t now) {
     m.since = now;
 }
 
-// TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD, guarded: this build's arguments after the two points are read from its
-// native table (float, float, int, int, hash, entity), not tried in a game yet; GTA V's order (move blend ratio,
-// shoot, target radius, ...) is assumed. false: it threw, and is not called again.
-bool guardedAimGo(Ped ped, const float to[3], const float at[3], float blend) {
-    __try {
-        vh::invoke<void>(0xC7A4753FEECEA54Cull, ped, vec(to[0], to[1], to[2]), vec(at[0], at[1], at[2]), blend, 0.5f, 0, 0,
-                         static_cast<Hash>(0), Entity{});
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
 
 uint64_t currentWeapon(Ped me);
 void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
@@ -3027,7 +3054,9 @@ namespace {
 #include "vehsync.h"
 #include "weaponsync.h"
 #include "outfitsync.h"
+#include "aimsync.h"
 #include "combatsync.h"
+#include "syncreport.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -3137,7 +3166,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     while (!rm.events.empty() && tdiff(rt, rm.events.front().t) >= 0) {
         auto ev = rm.events.front();
         rm.events.pop_front();
-        if (tdiff(rt, ev.t) > 2000) continue;
+        if (tdiff(rt, ev.t) > 2000) {
+            if (ev.kind == EVENT_SHOOT) csync::shotSkipped(id, rm, SKIP_LATE);
+            continue;
+        }
         ++rm.eventsPlayed;
         if (ev.kind == EVENT_JUMP) jumpNow = true;
         if (ev.kind == anim::EVENT_MELEE) meleeEvent(id, rm, ev.data, now);
@@ -3146,7 +3178,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             if (ev.data.size() >= 12) {
                 float at[3];
                 std::memcpy(at, ev.data.data(), 12);
+                rm.sync.shotT = ev.t;
                 csync::shotPlay(id, rm, at, now);  // shot_sync: a bullet of 0 damage from the copy
+            } else if (id != kMirrorId && rm.kind == ENTITY_PLAYER) {
+                csync::shotSkipped(id, rm, SKIP_BAD);
             }
             if (id == kMirrorId || (g_cfg.observe && rm.kind == ENTITY_PLAYER)) ++g_mtotal.shotsIn;
             if (rm.shotsLogged++ < 20 && ev.data.size() >= 12) {
@@ -3333,36 +3368,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             rm.follow.lastIssued = 0;  // the next frame gives the real order
         }
     }
-    // aim_task: aiming (and aim_hold_ms after), the walk or stand order is one that aims at the aim point.
-    if (g_cfg.aimTask && rm.kind == ENTITY_PLAYER) {
-        static bool aimBroken = false;
-        if (rm.weapon && rm.aiming && now - rm.aimAtWhen < 1000) rm.aimHoldUntil = now + static_cast<uint64_t>(g_cfg.aimHoldMs);
-        bool aimOn = !aimBroken && rm.weapon && now < rm.aimHoldUntil && !rm.vehNet && rm.aimAtWhen;
-        if (aimOn) {
-            float sp = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
-            float to[3] = {p.pos[0], p.pos[1], p.pos[2]};
-            if (o.task) std::memcpy(to, o.goal, sizeof to);
-            else if (sp > 0.3f) to[0] += p.vel[0] * 0.5f, to[1] += p.vel[1] * 0.5f;
-            if (!rm.aimTasked || o.task || o.stand || now - rm.aimTaskAt >= 250) {
-                if (guardedAimGo(rm.ped, to, rm.aimAt, sp > 3.5f ? 2.0f : 1.0f)) {
-                    if (!rm.aimTasked)
-                        logf("aim: player %u (%s) aims: its copy walks with its weapon up (aim_task)", id, rm.name.c_str());
-                    rm.aimTasked = true;
-                    rm.aimTaskAt = now;
-                } else {
-                    aimBroken = true;
-                    logf("aim: TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD failed (guarded): aim_task off");
-                }
-            }
-            o.task = o.stand = false;  // the aiming order walks it there
-        } else if (rm.aimTasked) {
-            rm.aimTasked = false;
-            rm.follow.lastIssued = 0;  // the next frame gives the walk or stand order again
-            rm.follow.standing = false;
-            logf("aim: player %u (%s) stops aiming: its copy lowers its weapon", id, rm.name.c_str());
-        }
-    }
-    if (o.task) {
+    // aim_sync: an aiming copy keeps its weapon up; its walk and stand orders become aim orders.
+    bool aimHolds = aimsync::frame(id, rm, o, curA, p.pos[2], now);
+    if (o.task && !aimHolds) {
         // blend_as=speed: give the walk order the speed itself (m/s, a little more while behind), in case
         // this build reads that argument as a speed; gait (default): 1 walk, 2 run, 3 sprint as in GTA V.
         float b = o.blend;
@@ -3373,7 +3381,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         bb(id, "goto", o.goal, b);
         TASK::TASK_GO_TO_COORD_ANY_MEANS(rm.ped, vec(o.goal[0], o.goal[1], o.goal[2]), b, Entity{}, FALSE, 0, g_cfg.anyMeansRange);
     }
-    if (o.stand) {
+    if (o.stand && !aimHolds) {
         bb(id, "stand");
         TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
         TASK::TASK_STAND_STILL(rm.ped, -1);
@@ -4166,7 +4174,10 @@ void sendStage2(Ped me, uint64_t now) {
     // Weapon in hand, aiming.
     uint64_t weapon = wsync::sendable(me, currentWeapon(me));  // its item hash (weapon_give), 0 for none
     int player = vh::invoke<int>(0x26A8372BB81C7A4Full);                   // GET_PLAYER_INDEX
-    bool aiming = weapon && vh::invoke<BOOL>(0xB41E31626C906982ull, player);  // IS_PLAYER_FREE_AIMING
+    // IS_PLAYER_FREE_AIMING, held through its drops of a frame or two (aim.h, OwnAim).
+    bool aiming = false;
+    if (weapon) aiming = g_ownAim.step(vh::invoke<BOOL>(0xB41E31626C906982ull, player) != 0, now);
+    else g_ownAim.drop();
     uint64_t packedW = (weapon & ~(1ull << 63)) | (aiming ? 1ull << 63 : 0);
     // While aiming, the aim point goes too (21 bytes), 5 times a second: the copy turns to face it.
     static uint64_t lastAimSent = 0;
@@ -4199,16 +4210,29 @@ void sendStage2(Ped me, uint64_t now) {
     }
 
     // Shots: where they went, at most 8 a second. Nothing is hit: the others show them.
-    if (PED::IS_PED_SHOOTING(me) && now - g_lastShotSent >= 120) {
+    static bool wasShooting = false;
+    bool shooting = PED::IS_PED_SHOOTING(me) != 0;
+    if (shooting && !wasShooting && now - g_lastShotSent < 120 && connected) ++g_ownShots.capped;  // faster than 8 a second: not sent
+    wasShooting = shooting;
+    if (shooting && now - g_lastShotSent >= 120) {
         float at[3];
         aimPoint(at);
         std::vector<uint8_t> d(12);
         std::memcpy(d.data(), at, 12);
         if (connected) pushEvent(EVENT_SHOOT, d, now);
+        if (connected) {
+            ++g_ownShots.sent;
+            ++g_ownShots.sentNew;
+        }
+        static uint32_t sent = 0;
+        if (connected && (++sent <= 8 || (sent & (sent - 1)) == 0))
+            logf("shot: ours sent, at %.1f %.1f %.1f (%u so far)", at[0], at[1], at[2], sent);
         if (mirror) mirror->events.push_back({static_cast<uint32_t>(now), EVENT_SHOOT, d});
         g_lastShotSent = now;
         ++g_mtotal.shotsOut;
     }
+
+    syncrep::frame(now, connected);  // what we sent and drew, to the server every 5 s and to the log
 
     // Health, at most 4 times a second.
     int hp = ENTITY::GET_ENTITY_HEALTH(me);

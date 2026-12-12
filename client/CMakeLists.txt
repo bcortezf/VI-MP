@@ -137,6 +137,10 @@ target_compile_options(arm_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(outfit_test outfit_test.cpp)
 target_compile_options(outfit_test PRIVATE /W4 /EHsc /utf-8)
 
+# aim_test: a copy that aims and fires like its player (aim.h: the weapon task's block, when it is given), no game.
+add_executable(aim_test aim_test.cpp)
+target_compile_options(aim_test PRIVATE /W4 /EHsc /utf-8)
+
 # combat_test: PvP decisions with no game (combat.h: whose damage a copy's drop is, health that follows, HURTs).
 add_executable(combat_test combat_test.cpp)
 target_compile_options(combat_test PRIVATE /W4 /EHsc /utf-8)

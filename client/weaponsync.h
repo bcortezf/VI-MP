@@ -59,7 +59,7 @@ constexpr uint64_t kHidePedWeapons = 0x21C39C1303337791ull;
 int g_on = -1;  // -1 not checked, 0 off, 1 on
 uintptr_t g_base = 0;
 bool g_hide = false;
-int g_given = 0, g_drawn = 0, g_away = 0, g_unknown = 0, g_gaveUp = 0, g_redrawn = 0;
+int g_given = 0, g_drawn = 0, g_away = 0, g_unknown = 0, g_gaveUp = 0, g_redrawn = 0, g_retried = 0, g_lostHand = 0, g_lostItem = 0;
 
 // At most 30 event lines a minute; the rest are counted and said once the minute is over.
 struct RateLog {
@@ -342,11 +342,39 @@ bool apply(uint16_t id, Remote& rm, uint64_t now) {
                 logf("weapon: player %u (%s) holds 0x%08X%s after the draw, not 0x%08X: drawn again (%s)", id, rm.name.c_str(), held,
                      mapped ? " (mapped)" : "", shown, how == 1 ? "equip request" : how == 2 ? "equip function" : "no item");
         } else if (!rm.arm.checkDue(now) && rm.arm.redraws > 0 && held != shown && g_rate.ok(now, "weapon:")) {
-            logf("weapon: player %u (%s) still holds 0x%08X, not 0x%08X, after %d draws: left so", id, rm.name.c_str(), held, shown,
+            logf("weapon: player %u (%s) still holds 0x%08X, not 0x%08X, after %d draws: left so (WRONG weapon in its copy's hand)", id, rm.name.c_str(), held, shown,
                  rm.arm.redraws + 1);
         } else if (held == shown && g_rate.ok(now, "weapon:")) {
             logf("weapon: player %u (%s) holds 0x%08X: ok", id, rm.name.c_str(), held);
         }
+    }
+    // An armed copy's hand, every 5 s: the game may have put its weapon away, or taken it.
+    if (!rm.dead && rm.arm.verifyDue(now)) {
+        bool mapped = false;
+        uint32_t held = heldItem(rm.ped, &mapped), shown = rm.arm.shown;
+        if (rm.arm.verify(held, now)) {
+            uint64_t inv = inventoryOf(pedId(rm.ped)), item = inv ? findItem(inv, shown) : 0;
+            if (!item) {
+                rm.arm.lost();
+                ++g_lostItem;
+                if (g_rate.ok(now, "weapon:"))
+                    logf("weapon: player %u (%s): 0x%08X is gone from its copy's inventory (the copy holds 0x%08X): given again", id,
+                         rm.name.c_str(), shown, held);
+            } else {
+                int how = drawItem(resolveEntity(&rm.ped), pedId(rm.ped), item);
+                guardedSetWeapon(rm.ped, shown);
+                ++g_lostHand;
+                if (g_rate.ok(now, "weapon:"))
+                    logf("weapon: player %u (%s): its copy held 0x%08X%s, not 0x%08X, though it was drawn: drawn again (%s; %d so far)", id,
+                         rm.name.c_str(), held, mapped ? " (mapped)" : "", shown, how == 1 ? "equip request" : how == 2 ? "equip function" : "SET_CURRENT_PED_WEAPON only",
+                         g_lostHand);
+            }
+        }
+    }
+    if (rm.arm.retry(want, now)) {
+        ++g_retried;
+        if (g_rate.ok(now, "weapon:"))
+            logf("weapon: player %u (%s): 0x%08X given up on before: trying again (try %d)", id, rm.name.c_str(), want, rm.arm.retries + 1);
     }
     if (!rm.arm.busy(want)) return true;
     uint32_t pid = pedId(rm.ped);
@@ -366,11 +394,16 @@ bool apply(uint16_t id, Remote& rm, uint64_t now) {
         if (g_rate.ok(now, "weapon:")) logf("weapon: player %u (%s) holds nothing: put away", id, rm.name.c_str());
         break;
     case arm::GIVE: {
-        bool ok = addWeaponItem(inv, want, arm::kAmmo);
+        // With its rounds; an item that has no ammo (a flashlight, binoculars, a bat) is refused so: then with none.
+        static const char* const kAsked[3] = {"with its rounds", "with no ammo (-1), refused with rounds", "with 0 rounds, refused with rounds and with -1"};
+        int took = -1;
+        for (int i = 0; i < 3 && took < 0; ++i)
+            if (addWeaponItem(inv, want, arm::kGiveAmmo[i])) took = i;
         ++g_given;
         if (g_rate.ok(now, "weapon:"))
-            logf("weapon: player %u (%s) holds 0x%08X: given to its copy (%s)", id, rm.name.c_str(), want,
-                 ok ? "the inventory took it" : "the inventory refused it: waiting 5 s anyway");
+            logf("weapon: player %u (%s) holds 0x%08X: given to its copy (%s%s)", id, rm.name.c_str(), want,
+                 took >= 0 ? "the inventory took it " : "the inventory refused it with rounds, with -1 and with 0: waiting 5 s anyway",
+                 took >= 0 ? kAsked[took] : "");
         break;
     }
     case arm::DRAW: {
@@ -393,8 +426,8 @@ bool apply(uint16_t id, Remote& rm, uint64_t now) {
     case arm::GAVE_UP:
         ++g_gaveUp;
         if (g_rate.ok(now, "weapon:"))
-            logf("weapon: player %u (%s): 0x%08X never showed up in its copy's inventory in 5 s: given up until it changes", id,
-                 rm.name.c_str(), want);
+            logf("weapon: player %u (%s): 0x%08X never showed up in its copy's inventory in 5 s: its copy holds NOTHING; tried again in %d s",
+                 id, rm.name.c_str(), want, static_cast<int>((rm.arm.retries < arm::kQuickRetries ? arm::kRetryEvery : arm::kSlowRetry) / 1000));
         break;
     default:
         break;

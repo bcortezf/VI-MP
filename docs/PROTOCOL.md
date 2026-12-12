@@ -75,7 +75,7 @@ Nodes:
 | 9, 10, 11 | OUTFIT | u8 format (1), u8 parts (1 to 3), u8 items in all (at most 64), u8 0, u32 fold of the whole list; then up to 24 items of u32 hash, u32 variant: node 9 has items 0-23, 10 items 24-47, 11 items 48-63 | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
-SHOOT f32 x, y, z (where the shot went: the copy fires a bullet of 0 damage there, `shot_sync`; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
+SHOOT f32 x, y, z (where the shot went: the copy fires a bullet of 0 damage there, `shot_sync`, and keeps its weapon up at it for a moment, `aim_sync`; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
 target, 0 stops), u16 the target's net id (0: no one), u64 weapon, f32 x, y, z (where the fighter is).
 
 MOTION (animation sync, client/anim.h) is one state, beside the pose flags (which stay as they were): 0 idle,
@@ -171,6 +171,7 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 16 | HELLO_COMBAT | client: (none). Server: u8 PvP rule (0 off, 1 opt-in, 2 on, 3 teams) | both ways: I report hits and take hurts (PvP, below) |
 | 17 | HIT | u16 player hit, u16 damage, u64 weapon | client: our shot or blow took that much health from their copy here |
 | 18 | HURT | u16 player who did it, u16 damage, u64 weapon | server: take that much health off your own player |
+| 19 | SYNC_REPORT | u8 version (1), u32 own SHOOT events sent, u16 count, then per other player: u16 id, u16 its shots arrived, u16 shown, u16 not shown, u32 the weapon its copy holds, u8 flags (1 copy exists, 2 hand compared, 4 weapon could not be given, 8 its player aims, 16 copy has an aim order, 32 copy was not aiming with an order), u8 aim orders refused | client, every 5 s: counts since its last report. The server compares them with what it relayed and with each player's WEAPON node and writes what does not match to its console as `sync:` lines (a shot lost on the way, a shot that arrived and was not shown, a copy holding another weapon than its player, a copy not aiming while its player does), and a count per shooter once a minute. An older server ignores it; a client that sends none is listed as such |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server

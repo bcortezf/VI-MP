@@ -20,6 +20,7 @@ pub mod pvp;
 pub mod ratelimit;
 pub mod resources;
 pub mod script;
+pub mod sync;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -29,7 +30,7 @@ use vimp_proto::{blob, latent};
 use vimp_proto::{
     newer16, read_info_request, read_shot, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
     DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
-    NODE_VEHICLE, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
+    NODE_VEHICLE, NODE_WEAPON, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
 pub const TICK_HZ: u16 = DEFAULT_TICK_HZ;
@@ -340,6 +341,8 @@ pub struct Core {
     /// The combat counters last logged.
     combat_logged: (combat::CombatStats, pvp::PvpStats),
     combat_log_at: u64,
+    /// What was relayed against what each client says it drew (`sync`).
+    pub sync: sync::Audit,
 }
 
 impl Core {
@@ -371,6 +374,7 @@ impl Core {
             script_commands: HashSet::new(),
             combat_logged: Default::default(),
             combat_log_at: 0,
+            sync: sync::Audit::default(),
         }
     }
 
@@ -979,7 +983,18 @@ impl Core {
                 if e.nodes.get(&node).is_some_and(|(v, _)| !newer16(version, *v)) {
                     return;
                 }
+                // A player's weapon, when it changes (not its aim flag): one console line, for the sync audit's reader.
+                let weapon_change = if node == NODE_WEAPON && net == id && e.kind == ENTITY_PLAYER {
+                    let was = e.nodes.get(&node).and_then(|(_, d)| sync::read_weapon_node(d)).map(|h| h.weapon);
+                    sync::read_weapon_node(&data).map(|h| h.weapon).filter(|w| Some(*w) != was)
+                } else {
+                    None
+                };
                 e.nodes.insert(node, (version, data.clone()));
+                if let Some(w) = weapon_change {
+                    let name = self.players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                    self.log.push(if w == 0 { format!("weapon: {name} (id {id}) holds nothing") } else { format!("weapon: {name} (id {id}) holds 0x{w:08X}") });
+                }
                 let player_vehicle = node == NODE_VEHICLE && net == id && e.kind == ENTITY_PLAYER;
                 if player_vehicle {
                     self.on_vehicle_node(id, &data);
@@ -988,8 +1003,14 @@ impl Core {
             }
             Item::Event { net, t, event, data } => {
                 if self.entities.get(&net).is_some_and(|e| e.owner == id) {
-                    if event == EVENT_SHOOT && net == id && !self.shot_passes(id, &data) {
-                        return;
+                    if event == EVENT_SHOOT && net == id {
+                        let taken = self.shot_passes(id, &data);
+                        let seers: Vec<u16> =
+                            if taken { self.players.iter().filter(|(_, p)| p.sees.contains(&net)).map(|(k, _)| *k).collect() } else { Vec::new() };
+                        self.sync.shot(id, taken, seers.into_iter());
+                        if !taken {
+                            return;
+                        }
                     }
                     self.to_seers(net, Item::Event { net, t, event, data });
                 }
@@ -1068,6 +1089,11 @@ impl Core {
                             self.on_hit(id, target, damage, weapon);
                         }
                     }
+                    blob::KIND_SYNC_REPORT => {
+                        if let Some(r) = blob::read_sync_report(&body) {
+                            self.on_sync_report(id, &r);
+                        }
+                    }
                     blob::KIND_STATE => {
                         if let Some((bag, key, value)) = blob::read_state(&body) {
                             self.script_in.push(ScriptIn::State { from: id, bag, key, value });
@@ -1089,6 +1115,33 @@ impl Core {
             },
             None => String::new(),
         }
+    }
+
+    /// A client's report of what it sent and drew: compared with what was relayed, the differences to the console.
+    fn on_sync_report(&mut self, id: u16, r: &blob::SyncReport) {
+        // At most one entry per player there is: a longer report is not a client's.
+        if r.entries.len() > self.players.len() + 8 {
+            return;
+        }
+        let names: HashMap<u16, String> = self.players.iter().map(|(k, p)| (*k, format!("{} (id {k})", p.name))).collect();
+        let held: HashMap<u16, sync::Held> = self
+            .players
+            .keys()
+            .map(|k| {
+                let h = self.entities.get(k).and_then(|e| e.nodes.get(&NODE_WEAPON)).and_then(|(_, d)| sync::read_weapon_node(d));
+                (*k, h.unwrap_or_default())
+            })
+            .collect();
+        let name = |k: u16| names.get(&k).cloned().unwrap_or_else(|| format!("id {k}"));
+        let lines = self.sync.report(id, r, &name, &|k| held.get(&k).copied());
+        self.log.extend(lines);
+    }
+
+    /// The audit's summary, when it has one.
+    fn sync_log(&mut self, now: u64) {
+        let names: HashMap<u16, String> = self.players.iter().map(|(k, p)| (*k, p.name.clone())).collect();
+        let lines = self.sync.summary(now, &|k| names.get(&k).cloned().unwrap_or_else(|| format!("id {k}")));
+        self.log.extend(lines);
     }
 
     /// A player's own SHOOT: within the caps of `combat` (rate, a finite target near the shooter).
@@ -1266,6 +1319,7 @@ impl Core {
         self.pvp.leave(&key, self.now);
         self.by_addr.remove(&p.addr);
         self.limits.forget(id);
+        self.sync.forget(id);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
         if why != RECONNECTED {
             self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
@@ -1613,6 +1667,7 @@ impl Core {
         self.connecting_step(now);
         self.vehicles_step(now);
         self.combat_log(now);
+        self.sync_log(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);
         let ids: Vec<u16> = self.players.keys().copied().collect();

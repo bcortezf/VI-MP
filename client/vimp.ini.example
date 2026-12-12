@@ -198,13 +198,17 @@ damage_sync=1
 ; hurt_apply=1: a hit on us is given with the game's own damage (APPLY_DAMAGE_TO_PED), and our health set if it did not
 ; take within 0.3 s. 0: our health is set at once.
 hurt_apply=1
-; shot_sync=1: another player's shot fires a bullet of 0 damage from their copy's gun hand to where theirs went (flash,
-; sound, tracer, impacts here; the copy turns to it). It hurts nobody: their hits come as damage_sync. 0: only logged.
+; shot_sync=1: another player's shot fires a bullet of 0 damage from the muzzle of their copy's weapon (the gun hand
+; if it has none) to where theirs went (flash, sound, tracer, impacts here). It hurts nobody: their hits come as
+; damage_sync. 0: only logged.
 shot_sync=1
-; aim_task=1: a player who aims has their copy walk (or stand) with its weapon up toward where they aim, and keep
-; it up aim_hold_ms after the last aim (shots no longer drop it). 0: the copy only turns to the aim point. [aim:]
-aim_task=1
-aim_hold_ms=700
+; aim_sync=1: while another player aims, and for a moment after each of their shots, their copy raises its weapon at
+; that point: the game's weapon task while it stands, the walk-while-aiming task (in place of the walk order, toward
+; the same goal) while it walks. 0: the copy is only turned to the aim and its weapon stays down.
+aim_sync=1
+; shot_task=1: an aiming, standing copy fires its own weapon with the weapon task (the game's firing animation and
+; recoil) instead of our bullet. Its bullet is the game's, so it may hurt here on top of damage_sync. 0 (default).
+shot_task=0
 ; death_sync=1: when a player dies, their copy here is killed and lies where it fell (no orders, not moved); when they
 ; are alive again, or their copy died here of something else (a car, an explosion) while they live, it is made again
 ; 1.5 s later where they are. 0: copies are left to the game.

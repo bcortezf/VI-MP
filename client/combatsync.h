@@ -335,31 +335,58 @@ void step(Ped me, uint64_t now) {
 constexpr Hash kDefaultGun = 0x2F824957;  // gecko-vimp's default when the copy's weapon is not known
 struct ShotCounts { uint32_t played = 0, skipped = 0; } g_shots;
 
+// A shot that is not shown: counted per copy with its reason (rm.sync), said in the summary and to the server.
+void shotSkipped(uint16_t id, Remote& rm, ShotSkip why) {
+    ++rm.sync.skipped;
+    ++rm.sync.skippedNew;
+    ++rm.sync.skipWhy[why];
+    if (often(++g_shots.skipped))
+        logf("shot: player %u (%s): a shot NOT shown: %s (%u not shown so far)", id, rm.name.c_str(), kShotSkipName[why], g_shots.skipped);
+}
+
 void shotPlay(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
-    if (!g_cfg.shotSync || id == kMirrorId || rm.kind != ENTITY_PLAYER || !rm.spawned) return;
+    if (id == kMirrorId || rm.kind != ENTITY_PLAYER) return;
+    if (!g_cfg.shotSync) return shotSkipped(id, rm, SKIP_OFF);
+    if (!rm.spawned) return shotSkipped(id, rm, SKIP_NO_COPY);
     static bool said = false;
     if (!said) {
         said = true;
         logf("shot: on (shot_sync=1): the others' shots fire a bullet of 0 damage from their copy");
     }
     Track& t = track(id, rm.ped);
-    if (!ENTITY::DOES_ENTITY_EXIST(rm.ped) || ENTITY::IS_ENTITY_DEAD(rm.ped) || PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE) ||
-        !std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2]) || now - t.lastShot < 100) {
-        if (often(++g_shots.skipped)) logf("shot: player %u (%s): a shot not shown (copy dead, in a vehicle, or too soon; %u so far)", id, rm.name.c_str(), g_shots.skipped);
-        return;
-    }
+    // A shot under 40 ms after the last is a flood (a client sends at most 8 a second); two shots that fall due in
+    // the same slow frame are 120 ms apart on their player's clock and both shown.
+    if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) return shotSkipped(id, rm, SKIP_NO_COPY);
+    if (ENTITY::IS_ENTITY_DEAD(rm.ped)) return shotSkipped(id, rm, SKIP_DEAD);
+    if (PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE)) return shotSkipped(id, rm, SKIP_VEHICLE);
+    if (!std::isfinite(at[0]) || !std::isfinite(at[1]) || !std::isfinite(at[2])) return shotSkipped(id, rm, SKIP_BAD);
+    if (rm.sync.lastShotT && tdiff(rm.sync.shotT, rm.sync.lastShotT) < 40) return shotSkipped(id, rm, SKIP_TOO_SOON);
+    rm.sync.lastShotT = rm.sync.shotT ? rm.sync.shotT : 1;
     t.lastShot = now;
+    ++rm.sync.shown;
+    ++rm.sync.shownNew;
     Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float copy[3] = {c.x, c.y, c.z}, hand[3], h = 0;
     combat::gunHand(copy, at, hand, h);
-    if (!rm.aimTasked) ENTITY::SET_ENTITY_HEADING(rm.ped, h);  // aiming (aim_task), its aim order turns it
-    Vector3 from = vec(hand[0], hand[1], hand[2]);
+    // aim_sync: the copy keeps its weapon up at the shot; with shot_task=1 an aiming copy fires its own weapon.
+    bool wasAiming = rm.aimState.on && rm.aimPed == rm.ped;
     Hash w = static_cast<Hash>(rm.weapon & 0xFFFFFFFFull);
+    if (aimsync::shot(id, rm, at, now)) {
+        if (often(++g_shots.played))
+            logf("shot: player %u (%s) fires at %.1f %.1f %.1f with its own weapon (%u shown so far)", id, rm.name.c_str(), at[0], at[1], at[2], g_shots.played);
+        return;
+    }
+    if (!wasAiming) ENTITY::SET_ENTITY_HEADING(rm.ped, h);  // an aiming copy is turned by its aim order
+    // From the muzzle of the weapon in its hand, passing that weapon (gecko-vimp's copy_bullet); else the gun hand.
+    Entity gun{};
+    bool fromMuzzle = aimsync::muzzle(rm.ped, copy, at, hand, gun);
+    if (!fromMuzzle) ++rm.sync.fromHand;
+    Vector3 from = vec(hand[0], hand[1], hand[2]);
     MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(from, vec(at[0], at[1], at[2]), 0, TRUE, w ? w : kDefaultGun, Entity{}, TRUE,
-                                                          -1.0f, FALSE, Entity{}, Entity{});
+                                                          -1.0f, FALSE, gun, Entity{});
     if (often(++g_shots.played))
-        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X (%u shown so far)", id, rm.name.c_str(), at[0], at[1],
-             at[2], w ? w : kDefaultGun, g_shots.played);
+        logf("shot: player %u (%s) fires at %.1f %.1f %.1f, weapon 0x%08X, from %s %.1f %.1f %.1f (%u shown so far)", id, rm.name.c_str(),
+             at[0], at[1], at[2], w ? w : kDefaultGun, fromMuzzle ? "the muzzle" : "the gun hand", hand[0], hand[1], hand[2], g_shots.played);
 }
 
 // ---- D4: a dead player's copy stays down --------------------------------------------------------------------------
