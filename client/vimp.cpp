@@ -1963,8 +1963,8 @@ void delayStep(Remote& rm, uint64_t now) {
     rm.delay.step(target, now, k);
 }
 
-// The pose at timeline time `t`: between the samples around it, or the last one carried
-// forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs.
+// The pose at timeline time `t`: between the samples around it (on a Hermite curve with interp=hermite, interp.h), or
+// the last one carried forward by its velocity (at most 250 ms). Same as proto/src/timeline.rs with interp=linear.
 bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
     if (rm.samples.empty()) return false;
     const auto& last = rm.samples.back();
@@ -1986,10 +1986,14 @@ bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
             int32_t span = tdiff(b.first, a.first);
             float f = static_cast<float>(tdiff(t, a.first)) / static_cast<float>(span > 0 ? span : 1);
             out = b.second;
-            for (int k = 0; k < 3; ++k) {
-                out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
-                out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
-            }
+            // interp=hermite: a curve through both poses with their velocities (interp.h); a span it does not trust,
+            // and interp=linear, straight.
+            if (!g_cfg.interpHermite || !interp::hermite(a.second.pos, a.second.vel, b.second.pos, b.second.vel,
+                                                         static_cast<float>(span) / 1000.0f, f, out.pos, out.vel))
+                for (int k = 0; k < 3; ++k) {
+                    out.pos[k] = a.second.pos[k] + (b.second.pos[k] - a.second.pos[k]) * f;
+                    out.vel[k] = a.second.vel[k] + (b.second.vel[k] - a.second.vel[k]) * f;
+                }
             out.heading = angleLerp(a.second.heading, b.second.heading, f);
             out.rot[0] = angleLerp(a.second.rot[0], b.second.rot[0], f);
             out.rot[1] = angleLerp(a.second.rot[1], b.second.rot[1], f);
@@ -5358,6 +5362,34 @@ void tick() {
     if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
 }
 
+// conn_lost: the countdown ran out. A BYE (the server would drop us anyway), the other players' copies taken away, our
+// lanes reset; no more HELLOs (g_lost.dropped). conn_lost_quit=1: the game closes, as elaaabozak's VI-MP does.
+void netDisconnect(uint64_t now) {
+    logf("net: the server sent nothing for %llu s: disconnected%s", (unsigned long long)((now - g_lastHeard) / 1000),
+         g_cfg.connLostQuit ? "; the game closes (conn_lost_quit=1)" : " (join again from the launcher)");
+    sendMsg(Writer(BYE));
+    for (auto it = g_remotes.begin(); it != g_remotes.end();) {
+        if (it->first == kMirrorId) { ++it; continue; }
+        deletePed(it->second);
+        it = g_remotes.erase(it);
+    }
+    g_myId = -1;
+    g_lastFromServer = 0;
+    g_everJoined = false;
+    g_lateness.clear();
+    g_relSend = RelSend{};
+    g_relRecv = RelRecv{};
+    vsync::reset();
+    g_controlsVersion.clear();
+    scripts::reset();
+    drops::reset();
+    g_lostAt = now;
+    if (g_cfg.connLostQuit) {
+        logf("net: closing the game");
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
 void tickBody() {
     uint64_t now = nowMs();
     Ped me = PLAYER::PLAYER_PED_ID();
@@ -5641,6 +5673,11 @@ void scriptMain() {
         };
         // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
         env.nuiHost = iniString("nui_host", "");
+        // Convars the client sets for its resources (vimp_client_*): what it already does itself.
+        env.clientConvar = [](const std::string& name) -> std::string {
+            if (name == "vimp_client_player_blips") return g_cfg.playerBlips ? "1" : "0";
+            return std::string();
+        };
         env.enabled = g_cfg.scripts;
         scripts::init(env, g_dir);
     }
