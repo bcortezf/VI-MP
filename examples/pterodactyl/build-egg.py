@@ -1,6 +1,6 @@
 """Writes egg-vi-mp.json from start.sh: run it after changing start.sh or the egg's variables.
 
-    python packaging/pterodactyl/build-egg.py
+    python examples/pterodactyl/build-egg.py
 
 The install script writes start.sh beside the server (outside the clone), so a server following an older
 release still has the current start.sh. Update a panel's egg with Admin -> Nests -> the egg -> Update
@@ -46,8 +46,8 @@ def var(name, desc, env, default, rules):
 
 
 EGG = {
-    "_comment": "VI:MP (GTA VI multiplayer) server egg, made by packaging/pterodactyl/build-egg.py. "
-    "Needs the image from packaging/pterodactyl/Dockerfile on each node.",
+    "_comment": "VI:MP (GTA VI multiplayer) server egg, made by examples/pterodactyl/build-egg.py. "
+    "Needs the image from examples/pterodactyl/Dockerfile on each node.",
     "meta": {"version": "PTDL_v2", "update_url": None},
     "exported_at": "2026-12-11T21:30:00+00:00",
     "name": "VI:MP",
@@ -55,9 +55,9 @@ EGG = {
     "description": "VI:MP server (GTA VI multiplayer; UDP, and its info.json on TCP, same port). Built from "
     "source at the first start. With Auto update on, every start moves to the newest commit of the branch, "
     "or the newest stable or beta release (Update from), and rebuilds when the code changed; "
-    "packaging/pterodactyl/vimp-autoupdate.sh on the node restarts it when there is something new. The "
+    "examples/pterodactyl/vimp-autoupdate.sh on the node restarts it when there is something new. The "
     "first build needs about 2 GB of RAM; the server itself uses a few MB. Build the image on the node "
-    "first: docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest packaging/pterodactyl",
+    "first: docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest examples/pterodactyl",
     "features": None,
     "docker_images": {"VI:MP (Rust + g++)": "ghcr.io/bcortezf/vimp-pterodactyl:latest"},
     "file_denylist": [],

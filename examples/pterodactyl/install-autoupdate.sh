@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs vimp-autoupdate on a Wings node (as root, from a checkout of this repository):
-#   sudo bash packaging/pterodactyl/install-autoupdate.sh
+#   sudo bash examples/pterodactyl/install-autoupdate.sh
 # Run it again after pulling a newer start.sh or vimp-autoupdate.sh. Logs: journalctl -u vimp-autoupdate
 set -e
 here=$(cd "$(dirname "$0")" && pwd)

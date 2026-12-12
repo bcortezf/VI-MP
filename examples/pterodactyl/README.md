@@ -15,8 +15,8 @@ this repository's source on the node, following a branch or the stable or beta r
 
 ```
 git clone https://github.com/bcortezf/VI-MP.git
-docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest VI-MP/packaging/pterodactyl
-bash VI-MP/packaging/pterodactyl/install-autoupdate.sh
+docker build -t ghcr.io/bcortezf/vimp-pterodactyl:latest VI-MP/examples/pterodactyl
+bash VI-MP/examples/pterodactyl/install-autoupdate.sh
 ```
 
 The image name is not published yet: Wings cannot pull it and uses the copy built on the node.
