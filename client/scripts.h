@@ -38,6 +38,9 @@ struct Env {
     int (*giveWeapon)(Entity ped, uint32_t item, uint32_t ammo) = nullptr;
     // The vimp.exe that shows resource pages (nui.h); empty: none.
     std::string nuiHost;
+    // A convar the client itself sets (vimp_client_*, what it does on its own, e.g. player blips); "": not one.
+    // GetConvar reads it before the server's.
+    std::string (*clientConvar)(const std::string& name) = nullptr;
     // scripts=0 in vimp.ini: onBlob takes nothing.
     bool enabled = true;
 };

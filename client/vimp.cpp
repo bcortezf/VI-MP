@@ -187,6 +187,8 @@ struct Settings {
     // Copies that aim (aimsync.h).
     bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
     bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
+    // Players on the map (blips.h).
+    bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -499,6 +501,7 @@ void loadSettings() {
     // take nothing from us, only its player's real hits (HURT) do.
     g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
+    g_cfg.playerBlips = iniString("player_blips", "1") != "0";
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -759,6 +762,9 @@ struct Remote {
     jitter::Delay delay;
     bool stale = false;                // no news for 5 s: its copy is gone, its record kept until news comes again
     uint64_t staleSince = 0;
+    // player_blips (blips.h): the map blip on its copy, and the copy it is on.
+    int blip = 0;
+    Ped blipPed;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -2160,7 +2166,24 @@ void feedMirror(uint64_t now, Pose p, uint64_t model) {
 }
 
 // ---- remote peds --------------------------------------------------------------------------------
+// REMOVE_BLIP takes the address of the variable that holds the blip, and clears it (a cell of our own).
+bool guardedRemoveBlip(int blip) {
+    alignas(16) int64_t cell[8] = {blip};
+    __try {
+        vh::invoke<void>(0xB8555AB50D3C3625ull, reinterpret_cast<Any>(cell));  // REMOVE_BLIP
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// The map blip on a copy (blips.h), taken off before the copy goes.
+void dropBlip(Remote& rm) {
+    if (rm.blip) guardedRemoveBlip(rm.blip);
+    rm.blip = 0;
+    rm.blipPed = Ped{};
+}
+
 void deletePed(Remote& rm) {
+    dropBlip(rm);
     if (!rm.spawned) return;
     if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(rm.ped, TRUE, TRUE);
@@ -3085,6 +3108,7 @@ namespace {
 #include "outfitsync.h"
 #include "aimsync.h"
 #include "combatsync.h"
+#include "blips.h"
 #include "syncreport.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
@@ -5414,6 +5438,7 @@ void tickBody() {
         }
     }
 
+    pblips::step(now);
     newcars::step(now);
     vsync::step(me, now);
     osync::step(me, now);
@@ -5513,6 +5538,11 @@ void scriptMain() {
         };
         // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
         env.nuiHost = iniString("nui_host", "");
+        // Convars the client sets for its resources (vimp_client_*): what it already does itself.
+        env.clientConvar = [](const std::string& name) -> std::string {
+            if (name == "vimp_client_player_blips") return g_cfg.playerBlips ? "1" : "0";
+            return std::string();
+        };
         env.enabled = g_cfg.scripts;
         scripts::init(env, g_dir);
     }

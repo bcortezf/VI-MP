@@ -4,7 +4,8 @@
 -- resources/[gameplay]/playerblips/client.lua. Copyright (c) the vimp contributors, GPL-3.0-or-later.
 -- Changed for VI:MP: the natives by VI:MP's names; REMOVE_BLIP's pointer is a buffer of our own (VI:MP has no
 -- Citizen.PointerValueIntInitialized); a blip also goes when its ped is gone; the /blips command is left out
--- (a client command cannot be typed in VI:MP's chat yet).
+-- (a client command cannot be typed in VI:MP's chat yet); nothing added while the client does it itself
+-- (vimp_client_player_blips).
 --
 -- The blip is the game's own companion blip, attached to the player's ped, so it follows them by itself. A copy
 -- made again (death, model change, coming back in range) is another ped and gets a new blip. A player has no
@@ -58,10 +59,20 @@ local function update()
   end
 end
 
+-- VI:MP's client puts the same blips on by itself (player_blips=1 in vimp.ini, the default): then this adds none,
+-- so a player never has two. An older client says nothing and this runs as before.
+local function clientDoesIt() return GetConvar('vimp_client_player_blips', '0') == '1' end
+
 CreateThread(function()
+  local said = false
   while true do
     Wait(1000)
-    update()
+    if clientDoesIt() then
+      for id in pairs(blips) do drop(id) end
+      if not said then print('playerblips: the client shows the blips itself (player_blips=1): nothing to do'); said = true end
+    else
+      update()
+    end
   end
 end)
 

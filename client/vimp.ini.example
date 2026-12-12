@@ -239,6 +239,12 @@ shot_task=0
 ; 1.5 s later where they are. 0: copies are left to the game.
 death_sync=1
 
+; player_blips=1: every other player near enough to have a copy here (vimp_range, 300 m by default) has a blip on the
+; minimap and the pause map, on their copy (it follows them and goes when they leave). The blip has no name (this game
+; names blips after its own players only); the tag over the copy does. The playerblips resource adds none while this
+; is on. 0: none of our own (the playerblips resource, if the server runs it, adds them). [blips:]
+player_blips=1
+
 ; Voice chat (docs/VOICE.md). voice=0 turns it off. voice_key: push to talk (a letter, F1..F12,
 ; CAPSLOCK, LALT or a virtual-key number). voice_mode=open talks whenever the microphone is louder
 ; than voice_vad (0..1). voice_range: metres you are heard at, until a resource (pma-voice) says.
