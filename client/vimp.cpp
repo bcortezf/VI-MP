@@ -31,6 +31,8 @@
 #include "natives.h"
 #include "wire.h"
 #include "follow.h"
+#include "interp.h"
+#include "netlost.h"
 #include "anim.h"
 #include "jitter.h"
 #include "ui_kit.h"
@@ -43,6 +45,7 @@
 #include "arm.h"
 #include "outfit.h"
 #include "combat.h"
+#include "speclists.h"
 #include "aim.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -190,6 +193,24 @@ struct Settings {
     // Copies that aim (aimsync.h).
     bool aimSync = true;                     // aim_sync=0: an aiming copy is only turned to the aim, its weapon stays down
     bool shotTask = false;                   // shot_task=1: an aiming copy fires its own weapon (weapon task), not our bullet
+    // Players on the map (blips.h).
+    bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
+    // Where a copy is drawn between its poses (interp.h).
+    bool interpHermite = true;               // interp=hermite (default): a curve through the poses and their speeds; linear: as before
+    // A world with no one but players (population.h).
+    bool emptyWorld = true;                  // empty_world=0: no population sphere, the vehicle generators left on
+    // The server going quiet (netlost.h).
+    int connLostAfterMs = 3000;              // conn_lost_after: seconds of silence before the box shows (0: never)
+    int connLostSeconds = 15;                // conn_lost_countdown: seconds the box counts down before we disconnect
+    bool connLostQuit = false;               // conn_lost_quit=1: the game closes at 0, as elaaabozak's VI-MP does
+    // Blows that hurt (combat.h, combatsync.h).
+    bool meleeBlame = true;                  // melee_blame=0: a punch needs the game's damage record, as before
+    int meleeReact = 1;                      // melee_react=1: a blow taken is felt (a cry, a small push); 0 nothing
+    // Weapons on the ground (drops.h).
+    bool weaponDropSync = true;              // weapon_drop_sync=0: no weapons dropped or picked up between players
+    bool weaponDropOnDeath = true;           // weapon_drop_on_death=0: dying drops nothing
+    int weaponDropKey = 0;                   // weapon_drop_key: lets the weapon in hand go (none by default)
+    int weaponPickupKey = 'E';               // weapon_pickup_key: picks up the weapon at our feet (none: off)
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -227,6 +248,13 @@ int keyByName(std::string k) {
     return 0;
 }
 namespace phone { bool command(const std::string& line); }
+bool gameInFront();
+namespace drops {  // drops.h
+void hello();
+void reset();
+bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
+void step(Ped me, uint64_t now);
+}
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
 namespace newcars {  // pendingguard.h
@@ -502,6 +530,18 @@ void loadSettings() {
     // take nothing from us, only its player's real hits (HURT) do.
     g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
+    g_cfg.playerBlips = iniString("player_blips", "1") != "0";
+    g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
+    g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
+    g_cfg.connLostAfterMs = std::max(0, std::min(60, std::atoi(iniString("conn_lost_after", "3").c_str()))) * 1000;
+    g_cfg.connLostSeconds = std::max(1, std::min(300, std::atoi(iniString("conn_lost_countdown", "15").c_str())));
+    g_cfg.connLostQuit = iniString("conn_lost_quit", "0") == "1";
+    g_cfg.meleeBlame = iniString("melee_blame", "1") != "0";
+    g_cfg.meleeReact = iniString("melee_react", "1") == "0" ? 0 : 1;
+    g_cfg.weaponDropSync = iniString("weapon_drop_sync", "1") != "0";
+    g_cfg.weaponDropOnDeath = iniString("weapon_drop_on_death", "1") != "0";
+    g_cfg.weaponDropKey = keyByName(iniString("weapon_drop_key", "none"));
+    g_cfg.weaponPickupKey = keyByName(iniString("weapon_pickup_key", "E"));
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -767,6 +807,9 @@ struct Remote {
     jitter::Delay delay;
     bool stale = false;                // no news for 5 s: its copy is gone, its record kept until news comes again
     uint64_t staleSince = 0;
+    // player_blips (blips.h): the map blip on its copy, and the copy it is on.
+    int blip = 0;
+    Ped blipPed;
 };
 
 // Our own vehicles: one we drive (or drove) gets a network id from the server and we send its pose.
@@ -827,6 +870,12 @@ std::string gaitMatrix(const MirrorStats& m, const MirrorStats* base = nullptr, 
 int g_myId = -1;
 // When the server last sent us something of the game (a welcome, a snapshot, a player's details).
 uint64_t g_lastFromServer = 0;
+// The connection-lost box (netlost.h): when the server last sent anything at all (a pong too), whether it ever let us
+// in since we started (or since we last left), and the countdown.
+uint64_t g_lastHeard = 0;
+bool g_everJoined = false;
+netlost::Watch g_lost;
+uint64_t g_lostAt = 0;  // when we left at the end of the countdown (the box stays a while)
 std::atomic<bool> g_keepAlive{true};
 std::string g_refused;
 std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
@@ -1572,6 +1621,8 @@ void onItem(const Item& it, uint64_t now) {
             }
             else if (csync::onBlob(it.blobKind, body, now)) {
             }
+            else if (drops::onBlob(it.blobKind, body, now)) {
+            }
             else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
@@ -1711,6 +1762,7 @@ void voiceFrame(Ped me, uint64_t now, bool focused) {
 
 void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
     if (n < 3 || b[0] != 'V' || b[1] != 'M') return;
+    g_lastHeard = now;
     if (b[2] == 13 /* INFO_REPLY */) return freeroam::onInfo(b, n);
     if (b[2] == voice::kVoiceFrom) {
         Reader v{b + 3, n - 3};
@@ -1742,6 +1794,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             }
         }
         g_lastFromServer = now;
+        g_everJoined = true;
         g_connecting.clear();
         if (g_myId != id) {
             g_myId = id;
@@ -1758,6 +1811,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_vehInfo.clear();
             sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
             csync::hello();                      // KIND_HELLO_COMBAT: we report hits and take hurts
+            drops::hello();                      // KIND_HELLO_DROPS: weapons on the ground
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -2168,7 +2222,24 @@ void feedMirror(uint64_t now, Pose p, uint64_t model) {
 }
 
 // ---- remote peds --------------------------------------------------------------------------------
+// REMOVE_BLIP takes the address of the variable that holds the blip, and clears it (a cell of our own).
+bool guardedRemoveBlip(int blip) {
+    alignas(16) int64_t cell[8] = {blip};
+    __try {
+        vh::invoke<void>(0xB8555AB50D3C3625ull, reinterpret_cast<Any>(cell));  // REMOVE_BLIP
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// The map blip on a copy (blips.h), taken off before the copy goes.
+void dropBlip(Remote& rm) {
+    if (rm.blip) guardedRemoveBlip(rm.blip);
+    rm.blip = 0;
+    rm.blipPed = Ped{};
+}
+
 void deletePed(Remote& rm) {
+    dropBlip(rm);
     if (!rm.spawned) return;
     if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(rm.ped, TRUE, TRUE);
@@ -3093,8 +3164,8 @@ namespace {
 #include "outfitsync.h"
 #include "aimsync.h"
 #include "combatsync.h"
+#include "blips.h"
 #include "syncreport.h"
-#include "outfitdiag.h"
 
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
@@ -3614,6 +3685,7 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
+#include "drops.h"
 #include "settings.h"
 #include "voice_ui.h"
 
@@ -5248,6 +5320,34 @@ void observeStep(Ped me, uint64_t now) {
 #include "actionprobe.h"
 #include "phone.h"
 
+// conn_lost: the countdown ran out. A BYE (the server would drop us anyway), the other players' copies taken away, our
+// lanes reset; no more HELLOs (g_lost.dropped). conn_lost_quit=1: the game closes, as elaaabozak's VI-MP does.
+void netDisconnect(uint64_t now) {
+    logf("net: the server sent nothing for %llu s: disconnected%s", (unsigned long long)((now - g_lastHeard) / 1000),
+         g_cfg.connLostQuit ? "; the game closes (conn_lost_quit=1)" : " (join again from the launcher)");
+    sendMsg(Writer(BYE));
+    for (auto it = g_remotes.begin(); it != g_remotes.end();) {
+        if (it->first == kMirrorId) { ++it; continue; }
+        deletePed(it->second);
+        it = g_remotes.erase(it);
+    }
+    g_myId = -1;
+    g_lastFromServer = 0;
+    g_everJoined = false;
+    g_lateness.clear();
+    g_relSend = RelSend{};
+    g_relRecv = RelRecv{};
+    vsync::reset();
+    g_controlsVersion.clear();
+    scripts::reset();
+    drops::reset();
+    g_lostAt = now;
+    if (g_cfg.connLostQuit) {
+        logf("net: closing the game");
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
 void tickBody();
 // A pass of ours over 500 ms: the game stood still for it (a copy being made waits up to 300 ticks).
 void tick() {
@@ -5292,7 +5392,24 @@ void tickBody() {
         vsync::reset();
         g_controlsVersion.clear();
     }
-    if (g_myId < 0 && g_refused.empty() && now - g_lastHello >= 1000) {
+    // The server going quiet: the box, its countdown, and leaving at 0 (netlost.h).
+    switch (g_lost.step(now, g_lastHeard, g_everJoined, static_cast<uint64_t>(g_cfg.connLostAfterMs),
+                        static_cast<uint64_t>(g_cfg.connLostSeconds) * 1000)) {
+    case netlost::SHOW:
+        if (g_lost.lostSince == now)
+            logf("net: nothing from the server for %d s: the connection-lost box counts down %d s", g_cfg.connLostAfterMs / 1000,
+                 g_cfg.connLostSeconds);
+        break;
+    case netlost::BACK:
+        logf("net: the server answers again: the connection-lost box goes");
+        break;
+    case netlost::DISCONNECT:
+        netDisconnect(now);
+        break;
+    default:
+        break;
+    }
+    if (g_myId < 0 && g_refused.empty() && !g_lost.dropped && now - g_lastHello >= 1000) {
         Writer w(HELLO);
         w.put<uint16_t>(kVersion);
         w.str(g_cfg.name);
@@ -5423,10 +5540,12 @@ void tickBody() {
         }
     }
 
+    pblips::step(now);
     newcars::step(now);
     vsync::step(me, now);
     osync::step(me, now);
     csync::step(me, now);
+    drops::step(me, now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;

@@ -173,7 +173,6 @@ bool on() {
     else logf("outfit: body step on: the copy's body first, then only items with a slot%s", g_body == 2 ? " that fit it" : "");
     if (g_cfg.outfitMode == 1 || g_cfg.outfitMode == 2) (void)ometa::ready();
     logf("outfit: mode %s (outfit_mode=%d)", g_cfg.outfitMode == 1 ? "metaped" : g_cfg.outfitMode == 2 ? "auto" : "pool", g_cfg.outfitMode);
-    if (g_cfg.dev) outfitdiag::run();
     return true;
 }
 
