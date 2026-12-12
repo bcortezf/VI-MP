@@ -5125,6 +5125,16 @@ void scriptMain() {
         };
         env.askVehicle = askScriptCar;
         env.vehicleResult = scriptCarResult;
+        // GiveWeaponToPed: our own ped only, with the function that arms the copies (weaponsync.h).
+        env.giveWeapon = [](Entity ped, uint32_t item, uint32_t ammo) {
+            Ped me = PLAYER::PLAYER_PED_ID();
+            if (!me.valid() || ped.a != me.a || ped.b != me.b || !wsync::on()) return -2;
+            if (!wsync::weaponExists(item)) return -1;
+            uint64_t inv = wsync::inventoryOf(pedId(me));
+            bool ok = inv && wsync::addWeaponItem(inv, item, ammo);
+            logf("weapon: a resource gave us 0x%08X with %u rounds: %s", item, ammo, ok ? "asked" : inv ? "refused" : "no inventory");
+            return ok ? 1 : 0;
+        };
         // Resource pages (nui.h): the vimp.exe that started the game says where it is (VIMP_NUI_HOST).
         env.nuiHost = iniString("nui_host", "");
         env.enabled = g_cfg.scripts;
