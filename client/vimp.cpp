@@ -69,6 +69,7 @@ struct Settings {
     int delayMs = 70;                        // interpolation delay (with adaptive_delay: the least); 120 before 0.2.7-beta.5
     bool adaptiveDelay = true;               // adaptive_delay=1: each sender drawn as far behind as its poses need (jitter.h)
     int delayMaxMs = 400;                    // delay_max_ms: the most adaptive_delay goes to
+    int delayStallMs = 150;                  // delay_stall_ms: poses read after a pause of ours this long are not lateness
     float teleportM = 8.0f;
     bool sendRealModel = true;               // model=auto (default): the others are asked for our own ped's model
     bool probe = false;                      // probe=1: natives probe in the log (tests)
@@ -171,6 +172,7 @@ struct Settings {
     bool duckMoving = false;                 // duck_moving=slide: a crouched copy stays ducked moving too, slid along
     bool copyHitGuard = true;
     bool meleeAtUs = false;
+    int copyHealthFloor = 100;               // copy_health_floor: with death_sync, a living player's copy has this much at least
     int respawnMs = 400;                     // respawn_ms: a respawned player's dead copy is made again this soon                  // melee_at_us=1: a copy fighting us gets the game's fighting AI (it killed)
     bool shotVehicle = true;                 // shot_vehicle: a remote's shots from a car are shown (0: skipped, as before)                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
@@ -554,6 +556,7 @@ void loadSettings() {
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
     g_cfg.meleeAtUs = iniString("melee_at_us", "0") == "1";
     g_cfg.respawnMs = std::clamp(std::atoi(iniString("respawn_ms", "400").c_str()), 0, 1500);
+    g_cfg.copyHealthFloor = std::clamp(std::atoi(iniString("copy_health_floor", "100").c_str()), 0, 200);
     g_cfg.playerBlips = iniString("player_blips", "1") != "0";
     g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
     g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
@@ -612,6 +615,7 @@ void loadSettings() {
     g_cfg.delayMs = std::atoi(iniString("delay_ms", "70").c_str());
     g_cfg.adaptiveDelay = iniString("adaptive_delay", "1") != "0";
     g_cfg.delayMaxMs = std::max(g_cfg.delayMs, std::atoi(iniString("delay_max_ms", "400").c_str()));
+    g_cfg.delayStallMs = std::max(0, std::atoi(iniString("delay_stall_ms", "150").c_str()));
     g_cfg.teleportM = static_cast<float>(std::atof(iniString("teleport_m", "8").c_str()));
     // The test bench (the mirror, the probe, the autotest...) only with dev=1 (or VIMP_DEV=1): an old vimp.ini
     // from the tests must not put a copy of us in a normal game.
@@ -976,10 +980,13 @@ jitter::ClockSlew g_shownClock;
 uint32_t sharedNow(uint64_t now) { return g_shownClock.have ? g_shownClock.serverNow(now) : g_clock.serverNow(now); }
 // How late each sender's newest poses come, by the player whose game drives the entity (its car shares it).
 std::map<uint16_t, jitter::Lateness> g_lateness;
+// How long after the pass before this one began (ms): poses read after a pause of ours waited for us (delay_stall_ms).
+uint64_t g_passGap = 0;
 jitter::Params jitterParams() {
     jitter::Params k;
     k.minMs = g_cfg.delayMs;
     k.maxMs = std::max(g_cfg.delayMs, g_cfg.delayMaxMs);
+    k.stallMs = g_cfg.delayStallMs;
     return k;
 }
 
@@ -1946,7 +1953,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
         }
         // How late each sender's newest pose came (adaptive_delay): once per snapshot, the newest only (the ones
         // before it in the same snapshot waited at the server for its tick, which the next pose will not).
-        if (g_clock.have) {
+        if (g_clock.have && !jitter::ownStall(g_passGap, jitterParams())) {
             uint32_t sn = sharedNow(now);
             jitter::Params k = jitterParams();
             for (int i = 0; i < newerN; ++i) {
@@ -5436,6 +5443,9 @@ void tickBody();
 // A pass of ours over 500 ms: the game stood still for it (a copy being made waits up to 300 ticks).
 void tick() {
     uint64_t t0 = nowMs();
+    static uint64_t lastStart = 0;
+    g_passGap = lastStart ? t0 - lastStart : 0;
+    lastStart = t0;
     g_step = "";
     tickBody();
     uint64_t took = nowMs() - t0;
