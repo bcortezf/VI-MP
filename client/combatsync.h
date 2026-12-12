@@ -281,6 +281,9 @@ void copyHitGuard(Ped me, uint64_t now) {
             break;
         }
     }
+    // A server's HURT names the copy as the attacker (APPLY_DAMAGE_TO_PED): that record is cleared, or any later loss
+    // (a fall, the police) would read as the copy's and be given back.
+    if (real > 0) ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(me);
     lastHp = dead ? -1 : hp;
     (void)now;
 }
