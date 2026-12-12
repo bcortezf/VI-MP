@@ -12,10 +12,20 @@
 // - Also every frame the ambient traffic's range at 0, and once DISABLE_AMBIENT_ROAD_POPULATION (VI's own
 //   natives; guarded, their arguments are a guess). The density natives alone did not lower anything in the test
 //   of 2026-12-10 (52 people and 42 vehicles in the pools at the start, 191 and 278 an hour later).
+// - empty_world=1 (default), with players_only=1: once the world is up, a population sphere over the whole map with
+//   no people and no traffic (_INSERT_POP_MULTIPLIER_SPHERE, radius 30 km) and the vehicle generators (the cars
+//   parked along the streets) off over the whole map (SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA), the generators
+//   again with every clear. Both are GTA V's signatures: each is looked up in this game's native table first and
+//   called under a guard; one that faults is not called again. From elaaabozak's VI-MP (see below).
 // - The measure: "population: N people, M vehicles within 150 m (pools P, V)" in vimp.log: the game's entity
 //   pools walked, each entity's position read where our own ped's is (found once by looking for our coordinates
 //   in it), so it counts what the player can see; players and our copies included. Before the first clear, 10 s
 //   after it, and every 60 s.
+//
+// The population sphere and the generators (StopPopulationGuarded) are taken from elaaabozak's VI-MP
+// (https://github.com/elaaabozak/VI-MP, commit 6a80b04, plugin/vimp_sync.cpp), GPL-3.0-or-later, Copyright (c)
+// elaaabozak and the VI-MP contributors. Changed: each native is checked with nativeExists first, the two are guarded
+// apart, and the sphere is removed again if empty_world is turned off while playing (players_only=0 never adds it).
 #pragma once
 
 namespace population {
@@ -109,6 +119,74 @@ bool guardedRoadsOff() {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+// empty_world: the population sphere (its id, -1 none) and the vehicle generators.
+constexpr uint64_t kInsertPopSphere = 0x2E89A454BD6A8373ull;  // _INSERT_POP_MULTIPLIER_SPHERE(pos, radius, peds, cars, bool, bool) -> id
+constexpr uint64_t kRemovePopSphere = 0xE6869BECDD8F2403ull;  // _REMOVE_POP_MULTIPLIER_SPHERE(id, bool)
+constexpr uint64_t kGeneratorsInArea = 0x62AF3F33444ECB04ull;  // SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA(min, max, bool, bool)
+struct Empty {
+    int sphere = -1;
+    bool sphereBroken = false, generatorsBroken = false, said = false;
+} g_empty;
+
+bool guardedPopSphere(int& id) {
+    __try {
+        id = vh::invoke<int>(kInsertPopSphere, Vector3{}, 30000.0f, 0.0f, 0.0f, FALSE, FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedRemovePopSphere(int id) {
+    __try {
+        vh::invoke<void>(kRemovePopSphere, id, FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedGenerators(bool on) {
+    Vector3 lo{}, hi{};
+    lo.x = lo.y = -30000.0f, lo.z = -2000.0f;
+    hi.x = hi.y = 30000.0f, hi.z = 5000.0f;
+    __try {
+        vh::invoke<void>(kGeneratorsInArea, lo, hi, on ? TRUE : FALSE, FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Once the world is up, and again with every clear (the generators; the sphere stays).
+void emptyWorld() {
+    if (!g_cfg.emptyWorld) {
+        if (g_empty.sphere >= 0) {
+            bool ok = nativeExists(kRemovePopSphere) && guardedRemovePopSphere(g_empty.sphere);
+            logf("population: empty_world off: the population sphere %d %s", g_empty.sphere, ok ? "removed" : "could not be removed");
+            g_empty.sphere = -1;
+        }
+        return;
+    }
+    if (g_empty.sphere < 0 && !g_empty.sphereBroken) {
+        int id = -1;
+        if (!nativeExists(kInsertPopSphere)) {
+            g_empty.sphereBroken = true;
+            logf("population: _INSERT_POP_MULTIPLIER_SPHERE is not in this game: no population sphere");
+        } else if (!guardedPopSphere(id)) {
+            g_empty.sphereBroken = true;
+            logf("population: _INSERT_POP_MULTIPLIER_SPHERE faulted (guarded): not called again");
+        } else {
+            g_empty.sphere = id;
+            logf("population: a population sphere over the whole map, no people and no traffic (id %d)", id);
+        }
+    }
+    if (!g_empty.generatorsBroken) {
+        if (!nativeExists(kGeneratorsInArea)) {
+            g_empty.generatorsBroken = true;
+            logf("population: SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA is not in this game: parked cars stay");
+        } else if (!guardedGenerators(false)) {
+            g_empty.generatorsBroken = true;
+            logf("population: SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA faulted (guarded): not called again");
+        } else if (!g_empty.said) {
+            g_empty.said = true;
+            logf("population: the vehicle generators (parked cars) are off over the whole map (again with every clear)");
+        }
+    }
+}
+
 bool guardedVehicleRange() {
     __try {
         vh::invoke<void>(0xFA3FF61B2CBDA50Cull, 0.0f);  // SET_AMBIENT_VEHICLE_RANGE_MULTIPLIER_THIS_FRAME
@@ -132,7 +210,15 @@ void clearAround(Ped me) {
 
 // Every frame, from tick().
 void step(Ped me, uint64_t now) {
-    if (!g_cfg.playersOnly) return;
+    if (!g_cfg.playersOnly) {
+        if (g_empty.sphere >= 0) {  // players_only turned off while playing: the game's own people come back
+            bool was = g_cfg.emptyWorld;
+            g_cfg.emptyWorld = false;
+            emptyWorld();
+            g_cfg.emptyWorld = was;
+        }
+        return;
+    }
     bool ourPeds = !(freeroam::g.on && freeroam::g.peds >= 0);
     bool ourCars = !(freeroam::g.on && freeroam::g.cars >= 0);
     if (ourPeds) {
@@ -172,6 +258,7 @@ void step(Ped me, uint64_t now) {
     if (now - g.upSince < 3000) return;
     if (!g.lastClear || now - g.lastClear >= 60000) {
         count(me, g.lastClear ? "before clearing again" : "world up, before clearing");
+        emptyWorld();
         clearAround(me);
         g.lastClear = g.lastCount = now;
         g.afterLogged = false;

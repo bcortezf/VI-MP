@@ -86,6 +86,11 @@ freeroam_cars=
 ; players_only=1 (default): none of the game's own people or traffic (each game has its own, so the others
 ; never see them); what moves is players. 0: the game's world as it is.
 players_only=1
+; empty_world=1 (with players_only=1): also a population sphere over the whole map with no people and no traffic, and
+; the vehicle generators (cars parked along the streets) off over the whole map, so nothing of the game's own appears
+; even far off. Each native is looked up in this game first and called under a guard. 0: only what players_only
+; does. [population:]
+empty_world=1
 ; kill_scripts=<hash or name>,...: the game's own scripts to end whenever they run (the FiveM way: no story or
 ; phone scripts in a multiplayer world). vimp.log lists the running ones ("game scripts:"); "scripts" in the chat
 ; lists them too. Empty (default): none are ended.

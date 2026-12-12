@@ -192,6 +192,8 @@ struct Settings {
     bool playerBlips = true;                 // player_blips=0: no blip of our own on other players (a resource may add them)
     // Where a copy is drawn between its poses (interp.h).
     bool interpHermite = true;               // interp=hermite (default): a curve through the poses and their speeds; linear: as before
+    // A world with no one but players (population.h).
+    bool emptyWorld = true;                  // empty_world=0: no population sphere, the vehicle generators left on
 } g_cfg;
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
@@ -506,6 +508,7 @@ void loadSettings() {
     g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
     g_cfg.playerBlips = iniString("player_blips", "1") != "0";
     g_cfg.interpHermite = iniString("interp", "hermite") != "linear";
+    g_cfg.emptyWorld = iniString("empty_world", "1") != "0";
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
