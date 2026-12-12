@@ -93,6 +93,7 @@ struct Settings {
     float carPull = 3.0f;                    // car_pull: how hard a remote car is steered toward its pose (1/s)
     int carLeadMs = 80;                      // car_lead_ms: a remote car aims this far past the shown time (0: as before)
     int carLeadPastMs = 60;                  // car_lead_past_ms: but at most this far past its newest pose
+    bool carAirPose = true;                  // car_air=pose: off its wheels over 0.5 s, or a boat: height as the pose's
     float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
     float carSnapLiftMoving = 0.05f;         // car_snap_lift_moving: and moving (over 2 m/s); 0.3 as before lifted it off its wheels
     bool placeOffset = false;                // place_offset=1: remote peds placed with SET_ENTITY_COORDS (~1 m higher), as before
@@ -425,6 +426,7 @@ void loadSettings() {
     g_cfg.carSnap = std::max(1.0f, static_cast<float>(std::atof(iniString("car_snap", "6").c_str())));
     g_cfg.carPull = std::clamp(static_cast<float>(std::atof(iniString("car_pull", "3").c_str())), 0.5f, 10.0f);
     g_cfg.carLeadMs = std::clamp(std::atoi(iniString("car_lead_ms", "80").c_str()), 0, 250);
+    g_cfg.carAirPose = iniString("car_air", "pose") != "gravity";
     g_cfg.carLeadPastMs = std::clamp(std::atoi(iniString("car_lead_past_ms", "60").c_str()), 0, 250);
     g_cfg.carSnapLift = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift", "0.3").c_str())), 0.0f, 1.0f);
     g_cfg.carSnapLiftMoving = std::clamp(static_cast<float>(std::atof(iniString("car_snap_lift_moving", "0.05").c_str())), 0.0f, 1.0f);
@@ -733,6 +735,9 @@ struct Remote {
     uint64_t diagLast = 0;
     uint64_t carSince = 0, carPrevT = 0;
     float carPrevZ = 0;
+    uint64_t carAirSince = 0;             // car_air: off its wheels since (0: on them)
+    int carBoat = -1;                     // car_air: its model is a boat (-1 not asked)
+    int carAirN = 0;                      // frames its height followed its pose (for the log)
     bool carPlaced = false;
     bool carStill = false;  // at rest at its pose: left to its own physics (driveVehicle; hysteresis)
     // Animation sync (animsync.h).
@@ -1193,6 +1198,8 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
         rm.firstSeen = rm.lastSeen = now;
         rm.carPlaced = true;  // it is where it is: steered from here, not put back at once
         rm.carPrevT = 0;
+        rm.carBoat = -1;
+        rm.carAirSince = 0;
         setState(net, rm, "made (was ours, now #" + std::to_string(owner) + "'s)", now);
         logf("owner: our vehicle %u (entity %u) is driven by %s now: we draw it from the network", mineLocal, net,
              owner ? ("#" + std::to_string(owner)).c_str() : "no one (the server keeps it still)");
@@ -2459,6 +2466,8 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     }
     rm.carPlaced = false;  // put at its pose at once on the first frame (driveVehicle)
     rm.carPrevT = 0;
+    rm.carBoat = -1;
+    rm.carAirSince = 0;
     rm.spawnFails = 0;
     newcars::made(v);
     setState(id, rm, "made", after);
@@ -2570,6 +2579,18 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         // Its own fall or climb, from its height last frame (this build has no GET_ENTITY_VELOCITY in our table).
         float own = rm.carPrevT && now > rm.carPrevT ? (cur.z - rm.carPrevZ) * 1000.f / static_cast<float>(now - rm.carPrevT) : 0.f;
         vz = std::fabs(dz) > 1.0f ? p.vel[2] + dz * pull : wheels ? own : own - 9.8f * 0.033f;  // near: its wheels, else gravity
+        // car_air=pose: a helicopter, a plane or a boat is never on its wheels, and our gravity each frame sank its
+        // copy until a metre off, then pulled it back up: it bobbed a metre under its driver's. Off its wheels over
+        // 0.5 s (no car's jump is cut short by that), or a boat: its height follows the pose's. gravity: as before.
+        if (g_cfg.carAirPose) {
+            if (rm.carBoat < 0) rm.carBoat = vh::invoke<BOOL>(0xA48BC4EA86630383ull, static_cast<uint32_t>(modelOf(rm.ped))) ? 1 : 0;  // IS_THIS_MODEL_A_BOAT
+            if (wheels) rm.carAirSince = 0;
+            else if (!rm.carAirSince) rm.carAirSince = now;
+            if (rm.carBoat == 1 || (rm.carAirSince && now - rm.carAirSince > 500)) {
+                vz = p.vel[2] + std::clamp(dz * pull, -6.0f, 6.0f);
+                ++rm.carAirN;
+            }
+        }
         // Beta 4c: moving, the copy rode about 8 cm lower than its driver's car (a wheel sunk in the road): on its
         // wheels nothing took it to its pose's height. Now a gentle pull there, 2/s and 1 m/s at most, past 5 cm.
         if (std::fabs(dz) <= 1.0f && wheels && std::fabs(dz) > 0.05f) vz += std::clamp(dz * g_cfg.carLift, -1.0f, 1.0f);
@@ -2604,6 +2625,9 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
              "%d put back at once; %.1f m/s; on all wheels %d%%, left alone (still) %d%%, rotation written %d%%",
              id, cs.errSum / cs.n, cs.errMax, cs.aglSum / cs.n, cs.aglMax, cs.poseAglSum / cs.n, cs.snaps, speed,
              cs.wheels * 100 / cs.n, cs.still * 100 / cs.n, cs.rotSet * 100 / cs.n);
+        if (rm.carAirN)
+            logf("car %u: height as its pose's %d frames (car_air=pose: %s)", id, rm.carAirN, rm.carBoat == 1 ? "a boat" : "off its wheels");
+        rm.carAirN = 0;
         cs = {};
         rm.carSince = now;
     }

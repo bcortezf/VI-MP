@@ -39,6 +39,10 @@ car_snap_lift_moving=0.05
 ; really is, LAN 1.14 -> 0.37 m, near 2.33 -> 0.90 m, internet 3.34 -> 1.90 m. 0: as before 0.2.7-beta.5.
 car_lead_ms=80
 car_lead_past_ms=60
+; car_air=pose: a remote vehicle off its wheels over 0.5 s (a helicopter, a plane, a car on its roof) or a boat
+; keeps its driver's height; with our gravity added each frame its copy sank up to a metre and bobbed. gravity: as
+; before 0.2.7-beta.5. [car N: height as its pose's]
+car_air=pose
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0
