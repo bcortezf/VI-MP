@@ -11,11 +11,16 @@ model=auto
 fallback_model=32EDCFD0174003E8
 ; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
 move=lead
+; nudge (lead): each frame the copy slides this part of its gap per second toward where its player is, a few cm, the walk
+; animation still playing. The faster walk animation gave the copy no ground in the game (1.3 m behind at its player's
+; speed); 1.5 halves the gap in follow_test. 0: off, as before 0.2.7-beta.5. [moving: ... nudged N]
+nudge=1.5
 ; Name tags over remote players (1/0) and how high above their position.
 tags=1
 tag_height=1.0
-; How far behind real time remote players are shown, to smooth them out.
-delay_ms=120
+; How far behind real time remote players are shown, to smooth them out (with adaptive_delay: the least). 70 since
+; 0.2.7-beta.5, with servers that send poses on as they come (vimp_relay instant); 120 before.
+delay_ms=70
 ; adaptive_delay=1: each player (and the car they drive) is shown as far behind as their poses need to arrive in time
 ; over your network and theirs (from delay_ms up to delay_max_ms; on a LAN it stays at delay_ms). 0: always delay_ms.
 adaptive_delay=1
@@ -29,6 +34,11 @@ place_offset=0
 ; car_snap_lift_moving m when moving (0.3 lifted a moving car off its wheels: a bounce each time).
 car_snap_lift=0.3
 car_snap_lift_moving=0.05
+; car_lead_ms: a remote car aims this far past the time players are shown at (its velocity and physics keep it smooth),
+; never more than car_lead_past_ms past its newest pose. A car simulated through turns and brakes: off where its driver
+; really is, LAN 1.14 -> 0.37 m, near 2.33 -> 0.90 m, internet 3.34 -> 1.90 m. 0: as before 0.2.7-beta.5.
+car_lead_ms=80
+car_lead_past_ms=60
 
 ; debug=1: debug panel and world marks (pose crosses, a YO tag over you); off for normal play
 debug=0
@@ -128,9 +138,15 @@ stance_sync=0
 ; of all three goes to the log either way, to see which one works in this build. [crouch:]
 duck_detect=ducking
 duck_height=0.70
-; melee_sync=1: a remote player punching a player is played with the game's own fighting (TASK_COMBAT_PED, real AI:
-; it may hurt). Your punches are always sent. [melee:]
-melee_sync=0
+; duck_moving=slide: a crouched player moving (under 3 m/s) is shown ducked too, slid along its way (this build names
+; no native for a crouched walk). 0 (default): ducked only while still, walking upright as before.
+duck_moving=0
+; melee_sync=1 (default since 0.2.7-beta.5): a remote player punching a player is played with the game's own fighting
+; (TASK_COMBAT_PED, real AI). Your punches are always sent. 0: not played (as before). [melee:]
+melee_sync=1
+; copy_hit_guard=1: health that a copy's own blows or car take from you here is given back; only the real hits, which
+; their player's game reports, count. 0: off. [combat: ... given back]
+copy_hit_guard=1
 ; car_controls: what is done here with the steering and pedals of the other players' cars. 1: all of them are
 ; written into the car's copy (the game's own controls store, under its script lock; each function is checked
 ; against the dump first). bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: nothing. [car controls:]

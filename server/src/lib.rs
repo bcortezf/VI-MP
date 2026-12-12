@@ -107,6 +107,9 @@ pub struct Config {
     /// vimp_jacking: a player may take a seat from another player (blob::SEAT_REQUEST_JACK). Off: such a request
     /// is refused as taken, as before.
     pub jacking: bool,
+    /// vimp_relay instant (default): a pose goes on to the players who see its entity as it comes, and a reliable item
+    /// (an event, a node) as soon as it is queued, not at the next tick (up to 50 ms later at 20 Hz). tick: as before.
+    pub relay_instant: bool,
 }
 
 impl Default for Config {
@@ -121,6 +124,7 @@ impl Default for Config {
             password: None,
             pvp: pvp::Rule::default(),
             jacking: true,
+            relay_instant: true,
         }
     }
 }
@@ -251,6 +255,8 @@ struct Entity {
     fresh: Vec<(u32, Pose)>,
     /// `pose` came after the last tick (it has not been in a snapshot yet).
     fresh_since_tick: bool,
+    /// relay_instant: `pose` already went on to the players who saw the entity when it came (the tick skips it for them).
+    relayed: bool,
     seq: u32,
     /// A MOVE from the owner came since it got the entity: `seq` is its own count.
     seq_known: bool,
@@ -279,6 +285,7 @@ impl Entity {
             pose: None,
             fresh: Vec::new(),
             fresh_since_tick: false,
+            relayed: false,
             seq: 0,
             seq_known: false,
             nodes,
@@ -758,15 +765,19 @@ impl Core {
                 let reported = e.handed_at.take().is_some();
                 e.seq = seq;
                 e.seq_known = true;
-                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next.
-                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick) {
+                let instant = self.cfg.relay_instant;
+                // The pose it replaces was not in a snapshot yet when it came after the last tick: kept for the next
+                // (relay_instant: it already went on as it came).
+                if let Some(prev) = e.pose.filter(|_| e.fresh_since_tick && !e.relayed) {
                     e.fresh.push(prev);
                     if e.fresh.len() > FRESH_KEPT {
                         e.fresh.remove(0);
                     }
                 }
                 e.fresh_since_tick = true;
+                e.relayed = instant;
                 e.pose = Some((t, pose));
+
                 if reported {
                     e.skipped.clear();
                     let name = self.players[&id].name.clone();
@@ -776,6 +787,15 @@ impl Core {
                     let name = self.players[&id].name.clone();
                     self.log.push(format!("{name} (id {id}) first pose {:.1} {:.1} {:.1}", pose.pos[0], pose.pos[1], pose.pos[2]));
                 }
+                if instant {
+                    // On at once to everyone who sees it (a player who does not yet gets it, with the entity, at the tick).
+                    let to: Vec<SocketAddr> =
+                        self.players.iter().filter(|(&i, p)| i != id && p.sees.contains(&net)).map(|(_, p)| p.addr).collect();
+                    let m = Msg::Snapshot { tick: self.tick, moved: vec![Moved { net, t, pose }] };
+                    for a in to {
+                        self.send(a, &m);
+                    }
+                }
             }
             (Msg::Rel { seq, item }, Some(id)) => {
                 let items = self.players.get_mut(&id).unwrap().rx.on_rel(seq, item);
@@ -783,7 +803,7 @@ impl Core {
                     self.on_item(id, it);
                 }
             }
-            (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack(upto, mask),
+            (Msg::Ack { upto, mask }, Some(id)) => self.players.get_mut(&id).unwrap().tx.on_ack_at(upto, mask, now),
             (Msg::Bye, Some(id)) => self.drop_player(id, "left"),
             (Msg::VoiceState { channel, listens }, Some(id)) => {
                 let p = self.players.get_mut(&id).unwrap();
@@ -794,6 +814,28 @@ impl Core {
                 self.voice(id, now, seq, flags, range, &channels, &players, data)
             }
             _ => {}
+        }
+        if self.cfg.relay_instant {
+            self.flush_reliable(now, id);
+        }
+    }
+
+    /// relay_instant: the reliable items queued by this datagram (events, nodes, seats) go now, not at the next tick,
+    /// and its sender gets its ack now (its resend wait follows the round trip it measures).
+    fn flush_reliable(&mut self, now: u64, from: Option<u16>) {
+        let mut sends: Vec<(SocketAddr, Msg)> = Vec::new();
+        for (&i, p) in self.players.iter_mut() {
+            for m in p.tx.due(now, 64) {
+                sends.push((p.addr, m));
+            }
+            if Some(i) == from {
+                if let Some(a) = p.rx.take_ack() {
+                    sends.push((p.addr, a));
+                }
+            }
+        }
+        for (a, m) in sends {
+            self.send(a, &m);
         }
     }
 
@@ -1687,12 +1729,16 @@ impl Core {
                     continue;
                 }
                 sees.insert(net);
+                // relay_instant: this tick's newest pose already reached the players who saw the entity.
+                let relayed = e.relayed && e.fresh_since_tick && p.sees.contains(&net);
                 // The poses that came since the last tick before the newest, oldest first (the receiver puts each in
                 // time order and ignores a repeat; an older client does the same).
-                for &(ft, fpose) in &e.fresh {
-                    moved.push(Moved { net, t: ft, pose: fpose });
+                if !relayed {
+                    for &(ft, fpose) in &e.fresh {
+                        moved.push(Moved { net, t: ft, pose: fpose });
+                    }
+                    moved.push(Moved { net, t, pose });
                 }
-                moved.push(Moved { net, t, pose });
                 if !p.sees.contains(&net) {
                     // Coming into range: the entity and everything known of it, in that order.
                     p.tx.push(Item::Entity { net, owner: e.owner, kind: e.kind, local: 0 });
@@ -1740,6 +1786,7 @@ impl Core {
         for e in self.entities.values_mut() {
             e.fresh.clear();
             e.fresh_since_tick = false;
+            e.relayed = false;
         }
     }
 }

@@ -83,10 +83,13 @@ static void slewTests() {
 
 // The network: `oneWayMs` each way plus up to `jitterMs`, the server's 20 Hz tick in between (it forwards each pose
 // at its next tick), `lossPct` lost. Frames at 60 fps; the share of frames past the newest pose.
-static double starvedShare(bool adaptive, int oneWayMs, int jitterMs, int lossPct, unsigned seed, float* meanDelay = nullptr) {
+// instant: the server sends each pose on as it comes (vimp_relay instant), not at its next tick. minMs: delay_ms.
+static double starvedShare(bool adaptive, int oneWayMs, int jitterMs, int lossPct, unsigned seed, float* meanDelay = nullptr,
+                           bool instant = false, int minMs = 120) {
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> jit(0, jitterMs), loss(0, 99);
     Params k;
+    k.minMs = minMs;
     std::deque<std::pair<uint64_t, uint32_t>> inFlight;  // (arrives at, pose time), in send order
     Lateness late;
     Delay d;
@@ -97,7 +100,7 @@ static double starvedShare(bool adaptive, int oneWayMs, int jitterMs, int lossPc
     for (uint64_t now = 0; now < 30000; ++now) {
         if (now % 50 == 17) {  // the sender: not in step with the tick
             uint64_t atServer = now + static_cast<uint64_t>(oneWayMs + jit(rng));
-            uint64_t tick = (atServer / 50 + 1) * 50;
+            uint64_t tick = instant ? atServer : (atServer / 50 + 1) * 50;
             uint64_t arrive = tick + static_cast<uint64_t>(oneWayMs + jit(rng));
             if (loss(rng) >= lossPct) inFlight.push_back({arrive, static_cast<uint32_t>(now)});
         }
@@ -148,6 +151,19 @@ static void networkTests() {
     CHECK(netFixed > 0.30);
     CHECK(netAdaptive < 0.05);
     CHECK(netDelay < 300.f);
+    // vimp_relay instant (no wait for the server's tick) and delay_ms=70 (the new default): the copy is drawn closer to
+    // now, and adaptive_delay still keeps it fed.
+    struct Net { const char* name; int oneWay, jitter, loss; unsigned seed; } nets[] = {
+        {"lan", 5, 5, 0, 1}, {"near", 25, 20, 1, 3}, {"internet", 45, 30, 3, 2}};
+    for (auto& n : nets) {
+        float before = 0, after = 0;
+        double sBefore = starvedShare(true, n.oneWay, n.jitter, n.loss, n.seed, &before);
+        double sAfter = starvedShare(true, n.oneWay, n.jitter, n.loss, n.seed, &after, true, 70);
+        std::printf("%s, adaptive: tick + delay_ms 120: delay %.0f ms, %.1f %% past the newest pose; instant + 70: %.0f ms, %.1f %%\n",
+                    n.name, before, sBefore * 100, after, sAfter * 100);
+        CHECK(after + 15.f < before);
+        CHECK(sAfter < 0.05);
+    }
 }
 
 int main() {

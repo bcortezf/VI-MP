@@ -144,7 +144,7 @@ impl Client {
                     }
                 }
             }
-            Msg::Ack { upto, mask } => self.tx.on_ack(upto, mask),
+            Msg::Ack { upto, mask } => self.tx.on_ack_at(upto, mask, now),
             Msg::Rel { seq, item } => {
                 for it in self.rx.on_rel(seq, item) {
                     self.on_item(it);

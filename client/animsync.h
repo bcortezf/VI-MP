@@ -417,7 +417,9 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
     }
     rm.prevMotion = m;
     // Ducking while still: TASK_DUCK 2.6 s, renewed every 2 s; cleared when it stands up or moves.
-    bool duckStill = ducking && speed < 0.3f && m <= anim::M_WALK;
+    // duck_moving=slide: crouched and moving too, the copy stays ducked and is slid along its pose (this build names no
+    // native for a crouched walk). Default: only while still, as before.
+    bool duckStill = ducking && m <= anim::M_WALK && (speed < 0.3f || (g_cfg.duckMoving && speed < 3.0f));
     if (rm.stance == 2) {
         if (!duckStill) {
             if (pedOrdersOk(rm.ped)) {
@@ -430,6 +432,10 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
         if (now >= rm.duckRenew && pedOrdersOk(rm.ped)) {
             TASK::TASK_DUCK(rm.ped, 2600);
             rm.duckRenew = now + 2000;
+        }
+        if (g_cfg.duckMoving && speed >= 0.3f) {
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, -1.0f);
+            ENTITY::SET_ENTITY_HEADING(rm.ped, p.heading);
         }
         return true;
     }
