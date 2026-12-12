@@ -47,6 +47,7 @@
 #include "combat.h"
 #include "speclists.h"
 #include "aim.h"
+#include "logup.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -224,6 +225,7 @@ struct Settings {
     bool meleeBlame = true;                  // melee_blame=0: a punch needs the game's damage record, as before
     int meleeReact = 1;                      // melee_react=1: a blow taken is felt (a cry, a small push); 0 nothing
     // Weapons on the ground (drops.h).
+    bool logUpload = true;                   // log_upload=0: our log is not offered to servers that keep them
     bool weaponDropSync = true;              // weapon_drop_sync=0: no weapons dropped or picked up between players
     bool weaponDropOnDeath = true;           // weapon_drop_on_death=0: dying drops nothing
     int weaponDropKey = 0;                   // weapon_drop_key: lets the weapon in hand go (none by default)
@@ -271,6 +273,12 @@ void hello();
 void reset();
 bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
 void step(Ped me, uint64_t now);
+}
+namespace logsend {  // below, after drops.h
+void hello();
+void reset();
+bool onBlob(uint8_t kind, uint64_t now);
+void step(uint64_t now);
 }
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
@@ -566,6 +574,7 @@ void loadSettings() {
     g_cfg.meleeBlame = iniString("melee_blame", "1") != "0";
     g_cfg.meleeReact = iniString("melee_react", "1") == "0" ? 0 : 1;
     g_cfg.weaponDropSync = iniString("weapon_drop_sync", "1") != "0";
+    g_cfg.logUpload = iniString("log_upload", "1") != "0";
     g_cfg.weaponDropOnDeath = iniString("weapon_drop_on_death", "1") != "0";
     g_cfg.weaponDropKey = keyByName(iniString("weapon_drop_key", "none"));
     g_cfg.weaponPickupKey = keyByName(iniString("weapon_pickup_key", "E"));
@@ -1680,6 +1689,8 @@ void onItem(const Item& it, uint64_t now) {
             }
             else if (drops::onBlob(it.blobKind, body, now)) {
             }
+            else if (logsend::onBlob(it.blobKind, now)) {
+            }
             else if (g_cfg.scripts) scripts::onBlob(it.blobKind, body);  // scripts=0: none of their blobs
         }
         break;
@@ -1869,6 +1880,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             sendBlob(10, {});                    // KIND_HELLO_VEHICLES: we take vehicles handed over
             csync::hello();                      // KIND_HELLO_COMBAT: we report hits and take hurts
             drops::hello();                      // KIND_HELLO_DROPS: weapons on the ground
+            logsend::hello();                    // KIND_HELLO_LOGS: we can send our log
             if (!g_clock.have) {
                 g_clock.offset = static_cast<int64_t>(serverMs) - static_cast<int64_t>(now);
                 g_clock.have = true;
@@ -3771,6 +3783,54 @@ void drawDebug(Ped me, uint64_t now) {
 
 #include "ui.h"
 #include "drops.h"
+
+// Our log to a server that keeps its players' logs (logup.h).
+namespace logsend {
+logup::Sender g_up;
+FILE* g_read = nullptr;  // our own log, read from where it was sent up to
+
+void hello() {
+    g_up = logup::Sender{};
+    if (g_cfg.logUpload) sendBlob(logup::KIND_HELLO_LOGS, {});
+}
+
+void reset() {
+    g_up = logup::Sender{};
+    if (g_read) fclose(g_read);
+    g_read = nullptr;
+}
+
+bool onBlob(uint8_t kind, uint64_t now) {
+    if (kind != logup::KIND_HELLO_LOGS) return false;
+    if (!g_cfg.logUpload || g_up.asked) return true;
+    reset();
+    g_read = _fsopen((g_dir + g_logName).c_str(), "rb", _SH_DENYNO);
+    if (!g_read) {
+        logf("log: this server keeps its players' logs, but %s cannot be read: none sent", g_logName.c_str());
+        return true;
+    }
+    g_up.start(now);
+    logf("log: this server keeps its players' logs: %s is sent to it from its first line (log_upload=0: not)",
+         g_logName.c_str());
+    return true;
+}
+
+void step(uint64_t now) {
+    if (!g_up.asked || !g_read) return;
+    if (g_up.wantsMore()) {
+        char buf[logup::kReadAhead];
+        _fseeki64(g_read, static_cast<int64_t>(g_up.readTo), SEEK_SET);
+        size_t n = fread(buf, 1, sizeof buf, g_read);
+        if (n) g_up.feed(buf, n);
+        clearerr(g_read);  // at its end now; more is written later
+    }
+    // The game's own items first: pieces go only while little waits on the reliable channel.
+    size_t room = g_relSend.pending.size() < 32 ? 4 : 0;
+    g_up.pump(now, room, [](const std::string& piece) {
+        sendBlob(logup::KIND_LOG, std::vector<uint8_t>(piece.begin(), piece.end()));
+    });
+}
+}  // namespace logsend
 #include "settings.h"
 #include "voice_ui.h"
 
@@ -5432,6 +5492,7 @@ void netDisconnect(uint64_t now) {
     g_controlsVersion.clear();
     scripts::reset();
     drops::reset();
+    logsend::reset();
     g_lostAt = now;
     if (g_cfg.connLostQuit) {
         logf("net: closing the game");
@@ -5641,6 +5702,7 @@ void tickBody() {
     osync::step(me, now);
     csync::step(me, now);
     drops::step(me, now);
+    logsend::step(now);
     // pad=: a minute in, whether the game asks XInput at all (if it reads pads another way, the filter does nothing).
     static uint64_t padsSince = 0;
     static bool padsSaid = false;

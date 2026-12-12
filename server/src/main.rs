@@ -36,7 +36,7 @@ fn usage() -> ! {
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
-         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_weapon_drops, vimp_relay, vimp_relay_batch_ms, vimp_death_messages and vimp_resources); resources come from
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp, vimp_jacking, vimp_weapon_drops, vimp_relay, vimp_relay_batch_ms, vimp_death_messages, vimp_client_logs and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
          Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
          (sv_masterUrl changes where to).
@@ -142,6 +142,24 @@ fn config() -> (String, Config, Opts) {
                         "on" | "1" | "true" | "yes" => c.jacking = true,
                         "off" | "0" | "false" | "no" => c.jacking = false,
                         _ => log(&format!("server.cfg: vimp_jacking {j} is not on or off: keeping {}", if c.jacking { "on" } else { "off" })),
+                    }
+                }
+                if let Some(d) = cfg.var("vimp_client_logs").filter(|s| !s.trim().is_empty()) {
+                    match d.trim().to_ascii_lowercase().as_str() {
+                        "on" | "1" | "true" | "yes" => c.client_logs = true,
+                        "off" | "0" | "false" | "no" => c.client_logs = false,
+                        _ => log(&format!("server.cfg: vimp_client_logs {d} is not on or off: keeping {}", if c.client_logs { "on" } else { "off" })),
+                    }
+                }
+                if let Some(d) = cfg.var("vimp_client_logs_dir").filter(|s| !s.trim().is_empty()) {
+                    c.client_logs_dir = d.trim().to_string();
+                }
+                for (key, slot) in [("vimp_client_log_max_mb", &mut c.client_log_max_mb), ("vimp_client_logs_total_mb", &mut c.client_logs_total_mb)] {
+                    if let Some(v) = cfg.var(key).filter(|s| !s.trim().is_empty()) {
+                        match v.trim().parse::<u64>() {
+                            Ok(n) if n >= 1 => *slot = n,
+                            _ => log(&format!("server.cfg: {key} {v} is not a number of MB: keeping {slot}")),
+                        }
                     }
                 }
                 if let Some(d) = cfg.var("vimp_weapon_drops").filter(|s| !s.trim().is_empty()) {
@@ -424,6 +442,72 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
     }
 }
 
+/// vimp_client_logs: appends the players' logs to their files, within the size limits.
+struct ClientLogs {
+    dir: std::path::PathBuf,
+    max_file: u64,
+    max_total: u64,
+    total: u64,
+    sizes: std::collections::HashMap<String, u64>,
+    full_said: bool,
+}
+
+impl ClientLogs {
+    fn new(dir: std::path::PathBuf, max_file: u64, max_total: u64) -> Self {
+        fn walk(d: &std::path::Path) -> u64 {
+            std::fs::read_dir(d)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| match e.file_type() {
+                            Ok(t) if t.is_dir() => walk(&e.path()),
+                            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+                            Err(_) => 0,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        let total = walk(&dir);
+        ClientLogs { dir, max_file, max_total, total, sizes: Default::default(), full_said: false }
+    }
+
+    /// Appends `text` to `file`; a console line when something went wrong or a limit was reached (once).
+    fn append(&mut self, file: &str, text: &[u8]) -> Option<String> {
+        use std::io::Write;
+        if self.total + text.len() as u64 > self.max_total {
+            if !self.full_said {
+                self.full_said = true;
+                return Some(format!("client logs: {} holds {} MB, vimp_client_logs_total_mb: no more is written", self.dir.display(), self.total >> 20));
+            }
+            return None;
+        }
+        let size = self.sizes.entry(file.to_string()).or_insert(0);
+        if *size >= self.max_file {
+            return None;
+        }
+        let path = self.dir.join(file);
+        if let Some(d) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(d) {
+                return Some(format!("client logs: cannot make {}: {e}", d.display()));
+            }
+        }
+        let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(f) => f,
+            Err(e) => return Some(format!("client logs: cannot open {}: {e}", path.display())),
+        };
+        let mut out = text.to_vec();
+        if *size + out.len() as u64 >= self.max_file {
+            out.extend_from_slice(b"\n# server: this file reached vimp_client_log_max_mb; the rest of this visit is not kept\n");
+        }
+        if let Err(e) = f.write_all(&out) {
+            return Some(format!("client logs: cannot write {}: {e}", path.display()));
+        }
+        *size += out.len() as u64;
+        self.total += out.len() as u64;
+        None
+    }
+}
+
 fn log(s: &str) {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     println!("[{:02}:{:02}:{:02}] {s}", (t / 3600) % 24, (t / 60) % 60, t % 60);
@@ -460,6 +544,19 @@ fn main() {
     let locked = cfg.password.is_some();
     let port = bind.parse::<std::net::SocketAddr>().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let tick_hz = cfg.tick_hz;
+    // vimp_client_logs: the players' log files, beside server.cfg unless the path is absolute.
+    let mut client_logs = cfg.client_logs.then(|| {
+        let base = opts.cfg_path.as_ref().and_then(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf())).unwrap_or_default();
+        let w = ClientLogs::new(base.join(&cfg.client_logs_dir), cfg.client_log_max_mb << 20, cfg.client_logs_total_mb << 20);
+        log(&format!(
+            "client logs: on: players' games send their log to {} ({} MB a file, {} MB in all; {} MB there now)",
+            w.dir.display(),
+            cfg.client_log_max_mb,
+            cfg.client_logs_total_mb,
+            w.total >> 20
+        ));
+        w
+    });
     let mut core = Core::new(cfg);
     core.set_unix_time(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
     // bans.json beside server.cfg. One that cannot be read stops the server: an empty list written
@@ -604,6 +701,14 @@ fn main() {
                 bytes_out += b.len() as u64;
             }
         }
+        let logs = core.take_client_logs();
+        if let Some(w) = client_logs.as_mut() {
+            for (file, text) in logs {
+                if let Some(l) = w.append(&file, &text) {
+                    log(&l);
+                }
+            }
+        }
         for line in core.log.drain(..) {
             log(&line);
         }
@@ -622,5 +727,36 @@ fn main() {
             (pkts_in, pkts_out, bytes_out) = (0, 0, 0);
             next_stats = now + STATS_EVERY;
         }
+    }
+}
+
+#[cfg(test)]
+mod client_logs_tests {
+    use super::ClientLogs;
+
+    #[test]
+    fn appends_per_file_and_keeps_to_the_limits() {
+        let dir = std::env::temp_dir().join(format!("vimp-client-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = ClientLogs::new(dir.clone(), 100, 250);
+        assert_eq!(w.total, 0);
+        assert!(w.append("2026-12-12/10-00-00-Ana-id1.log", b"# head\n").is_none());
+        assert!(w.append("2026-12-12/10-00-00-Ana-id1.log", b"one\n").is_none());
+        assert!(w.append("2026-12-12/10-00-05-Bruno-id2.log", b"two\n").is_none());
+        let a = std::fs::read_to_string(dir.join("2026-12-12/10-00-00-Ana-id1.log")).unwrap();
+        assert_eq!(a, "# head\none\n");
+        // A file stops at its size, and says so once.
+        assert!(w.append("2026-12-12/10-00-00-Ana-id1.log", &[b'x'; 120]).is_none());
+        assert!(w.append("2026-12-12/10-00-00-Ana-id1.log", b"more\n").is_none());
+        let a = std::fs::read_to_string(dir.join("2026-12-12/10-00-00-Ana-id1.log")).unwrap();
+        assert!(a.ends_with("the rest of this visit is not kept\n") && !a.contains("more"), "{a}");
+        // The folder stops at its total, said once on the console; the count was read back on a new start.
+        let w2 = ClientLogs::new(dir.clone(), 100, 250);
+        assert_eq!(w2.total, w.total);
+        let said = w.append("2026-12-12/10-00-05-Bruno-id2.log", &[b'y'; 90]);
+        assert!(said.is_some_and(|l| l.contains("vimp_client_logs_total_mb")));
+        assert!(w.append("2026-12-12/10-00-05-Bruno-id2.log", &[b'y'; 90]).is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("2026-12-12/10-00-05-Bruno-id2.log")).unwrap(), "two\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

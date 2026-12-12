@@ -179,6 +179,8 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 22 | DROPPED | u32 drop id, u16 player who dropped it, then a DROP's body | server: a weapon lies here |
 | 23 | PICKUP | u32 drop id | client: give us this one |
 | 24 | PICKED | u32 drop id, u16 player who got it (0: gone, nobody) | server: it is no longer on the ground |
+| 25 | HELLO_LOGS | (none) | both ways: client, I can send my log (`log_upload=1`); server, keep sending it (`vimp_client_logs on`) |
+| 26 | LOG | the next whole lines of the client's log, UTF-8, at most 1024 bytes | client: appended to its file on the server (below) |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
@@ -242,6 +244,24 @@ ground, so a player who joins late sees them. An older client or server ignores 
   gone gets a PICKED with 0. A weapon nobody takes goes after 5 minutes (PICKED with 0); a player's drops stay
   when they leave.
 - The server writes `drops:` lines (each drop and pick-up, and a count once a minute while any lie).
+
+## Client logs
+
+A server's owner can keep its players' logs to find what went wrong in their games (`client/logup.h`,
+`Core::take_client_logs` and `ClientLogs` in `server/src/main.rs`). Off by default.
+
+- After WELCOME a client with `log_upload=1` (the default) sends HELLO_LOGS. A server with `vimp_client_logs on`
+  answers the same, says in the chat to that player alone that it keeps their log, and writes a `client log:` line.
+  The client then sends its log (`vimp.log`, or the file `log=` names) from its first line, and each line written
+  after, as LOG pieces of whole lines (a line over 1024 bytes is cut), about 16 KB a second and only while little
+  waits on its reliable channel. A server that keeps none never answers, and nothing is sent.
+- The server appends them to `<vimp_client_logs_dir>/<UTC date>/<UTC time>-<name>-id<id>.log` (default
+  `client-logs` beside `server.cfg`), one file per visit, which starts with a `#` line: the player's name, id,
+  `license:` identifier, and the server's name and version. In a name only letters, digits, `-` and `_` stay.
+- Limits: 32 KB a second from one player (past that it is dropped, and the file says how much),
+  `vimp_client_log_max_mb` a file (50) and `vimp_client_logs_total_mb` for the folder (2000; past that nothing is
+  written and the console says so once). Control characters but tab and new line become `?`.
+- The client's log holds no password or key. Old files are not removed by the server.
 
 ## Limits on a client's events
 

@@ -265,6 +265,10 @@ melee_react=1
 ; weapon_drop_sync=1: weapons dropped by players lie on the ground for everyone (5 minutes) and the first to pick one up
 ; gets it (a server with vimp_weapon_drops on, the default). Each shows as a tag where it lies (no 3D weapon); 0: off.
 weapon_drop_sync=1
+; log_upload=1: a server that keeps its players' logs (vimp_client_logs on) is sent this game's log (vimp.log) while
+; you play there, for its owner to fix problems; it tells you so in the chat. The log has no password or key in it.
+; 0: it is never sent. [log: ...]
+log_upload=1
 ; weapon_drop_on_death=1: when you die, the weapon you last held (not fists or a melee weapon) is dropped where you
 ; fell. The game gives no way to take it out of your own inventory, so you keep it too. 0: dying drops nothing.
 weapon_drop_on_death=1

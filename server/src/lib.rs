@@ -112,6 +112,16 @@ pub struct Config {
     /// vimp_weapon_drops (on by default): weapons players drop lie on the ground for everyone and can be picked up
     /// (`drops`). Off: the server answers no HELLO_DROPS, so clients drop nothing.
     pub weapon_drops: bool,
+    /// vimp_client_logs (off by default): players' games that offer their log (HELLO_LOGS) are asked for it and send
+    /// it as KIND_LOG; it goes to `client_logs_dir`/<date>/<time>-<name>-id<id>.log (UTC), one file per visit, for the
+    /// server's owner to read when something went wrong. Each player is told so in the chat.
+    pub client_logs: bool,
+    /// vimp_client_logs_dir: where those files go (default client-logs, beside the server).
+    pub client_logs_dir: String,
+    /// vimp_client_log_max_mb: one file stops growing at this size (default 50).
+    pub client_log_max_mb: u64,
+    /// vimp_client_logs_total_mb: no more is written once the folder holds this much (default 2000).
+    pub client_logs_total_mb: u64,
     /// vimp_relay instant (default): a pose goes on to the players who see its entity as it comes, and a reliable item
     /// (an event, a node) as soon as it is queued, not at the next tick (up to 50 ms later at 20 Hz). tick: as before.
     pub relay_instant: bool,
@@ -141,6 +151,10 @@ impl Default for Config {
             pvp: pvp::Rule::default(),
             jacking: true,
             weapon_drops: true,
+            client_logs: false,
+            client_logs_dir: "client-logs".into(),
+            client_log_max_mb: 50,
+            client_logs_total_mb: 2000,
             relay_instant: true,
             relay_batch_ms: 10,
             death_messages: true,
@@ -219,6 +233,11 @@ struct Player {
     bucket: i32,
     /// Dead, as its HEALTH node last said (`death_messages`).
     dead: bool,
+    /// vimp_client_logs: the file its log goes to (relative to client_logs_dir), once it offered it and was asked.
+    log_file: Option<String>,
+    /// Its log, rate limited: the second it counts and the bytes in it; bytes dropped for the rate since the last note.
+    log_window: (u64, usize),
+    log_dropped: usize,
     /// The last player whose hit reached it: who, when, with what (0: their car).
     last_hurt: Option<(u16, u64, u64)>,
 }
@@ -391,6 +410,34 @@ pub struct Core {
     pub drops: drops::Drops,
     drops_logged: drops::DropStats,
     drops_log_at: u64,
+    /// vimp_client_logs: text for the players' log files (path under client_logs_dir, bytes), for the caller to append.
+    client_log_out: Vec<(String, Vec<u8>)>,
+}
+
+/// vimp_client_logs: the most of a player's log taken in one second (its game sends ~4 KB a second at most).
+pub const CLIENT_LOG_RATE: usize = 32 * 1024;
+
+/// A unix time as (year, month, day, hour, minute, second), UTC.
+pub fn utc(t: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let (days, s) = (t / 86_400, t % 86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y as u64, m as u64, d as u64, s / 3600, (s / 60) % 60, s % 60)
+}
+
+/// A player's name as a piece of a file name: letters, digits, - and _ (others become _), 32 at most.
+pub fn file_safe(name: &str) -> String {
+    let s: String =
+        name.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    if s.is_empty() { "player".into() } else { s }
 }
 
 impl Core {
@@ -429,6 +476,7 @@ impl Core {
             drops: drops::Drops::new(),
             drops_logged: Default::default(),
             drops_log_at: 0,
+            client_log_out: Vec::new(),
         }
     }
 
@@ -569,6 +617,12 @@ impl Core {
     /// The datagrams to send, for the caller to take.
     pub fn take_out(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
         std::mem::take(&mut self.out)
+    }
+
+    /// vimp_client_logs: what came of the players' logs since the last call, (file under client_logs_dir, text to
+    /// append), in order.
+    pub fn take_client_logs(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.client_log_out)
     }
 
     pub fn player_names(&self) -> Vec<String> {
@@ -1127,6 +1181,9 @@ impl Core {
                 bucket: entities::DEFAULT_BUCKET,
                 dead: false,
                 last_hurt: None,
+                log_file: None,
+                log_window: (0, 0),
+                log_dropped: 0,
             },
         );
         let key = self.pvp_key(id);
@@ -1273,6 +1330,43 @@ impl Core {
                         if let Some((target, damage, weapon)) = blob::read_hit(&body) {
                             self.on_hit(id, target, damage, weapon);
                         }
+                    }
+                    blob::KIND_HELLO_LOGS if p.log_file.is_none() && self.cfg.client_logs => {
+                        let (y, mo, d, h, mi, s) = utc(self.unix_at_zero + self.now / 1000);
+                        let file = format!("{y:04}-{mo:02}-{d:02}/{h:02}-{mi:02}-{s:02}-{}-id{id}.log", file_safe(&p.name));
+                        let head = format!(
+                            "# VI:MP client log of {} (id {id}{}), server \"{}\" v{}, from {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC\n",
+                            p.name,
+                            p.license.as_ref().map(|l| format!(", license:{l}")).unwrap_or_default(),
+                            self.cfg.name,
+                            env!("CARGO_PKG_VERSION"),
+                        );
+                        p.log_file = Some(file.clone());
+                        let name = p.name.clone();
+                        self.client_log_out.push((file.clone(), head.into_bytes()));
+                        self.blob_to(id, blob::KIND_HELLO_LOGS, &[]);
+                        self.log.push(format!("client log: {name} (id {id}) sends its log to {file}"));
+                        self.chat_to(id, 0, "", "This server keeps your game's log (vimp.log) to fix problems. log_upload=0 in vimp.ini stops it.");
+                    }
+                    blob::KIND_LOG => {
+                        let Some(file) = p.log_file.clone() else { return };
+                        let second = self.now / 1000;
+                        if p.log_window.0 != second {
+                            p.log_window = (second, 0);
+                        }
+                        if p.log_window.1 + body.len() > CLIENT_LOG_RATE {
+                            p.log_dropped += body.len();
+                            return;
+                        }
+                        p.log_window.1 += body.len();
+                        let mut text = Vec::with_capacity(body.len() + 64);
+                        if p.log_dropped > 0 {
+                            text.extend_from_slice(format!("# server: {} bytes of this log dropped (over {} a second)\n", p.log_dropped, CLIENT_LOG_RATE).as_bytes());
+                            p.log_dropped = 0;
+                        }
+                        // Text only: control characters other than tab and newline become '?'.
+                        text.extend(body.iter().map(|&b| if b < 0x20 && b != b'\n' && b != b'\t' { b'?' } else { b }));
+                        self.client_log_out.push((file, text));
                     }
                     blob::KIND_HELLO_DROPS if !p.drops && self.cfg.weapon_drops => {
                         p.drops = true;
