@@ -235,6 +235,9 @@ if IS_SERVER then
 				table.insert(ids, 1, 'license2:' .. lic)
 				table.insert(ids, 1, 'license:' .. lic)
 			end
+			-- "1.2.3.4:5000" or "[::1]:5000": the address, as FiveM's ip: identifier.
+			local ip = (GetPlayerEndpoint(id) or ''):match('^%[?(.-)%]?:%d+$')
+			if ip then table.insert(ids, 'ip:' .. ip) end
 			return ids
 		end
 		function GetPlayerIdentifier(id, i) return GetPlayerIdentifiers(id)[(tonumber(i) or 0) + 1] end
@@ -257,7 +260,8 @@ if IS_SERVER then
 	GetPlayerEP = GetPlayerEndpoint
 	RconPrint = Citizen.Trace
 	function RconLog() end
-	function TempBanPlayer(id, reason) DropPlayer(id, reason) end
+	-- Banned for 10 minutes: FiveM does not say how long its temporary ban lasts.
+	function TempBanPlayer(id, reason) host.temp_ban(tonumber(id) or 0, tostring(reason or '')) end
 	-- Cfx.re's shop (Tebex): not in VI:MP. Nobody owns anything.
 	function CanPlayerStartCommerceSession() return false end
 	function DoesPlayerOwnSku() return false end

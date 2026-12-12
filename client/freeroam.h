@@ -6,7 +6,10 @@
 //   freeroam_spawn=x,y,z[,heading] in vimp.ini wins over the server's.
 // - No police: wanted level capped at 0 and cleared every second (freeroam_wanted=1 leaves it alone).
 // - Lists the game's script threads (hash of each) in vimp.log at start and whenever the list changes, so
-//   the story's scripts can be named; freeroam_kill=hash,hash,... ends those threads whenever they run.
+//   the story's scripts can be named; freeroam_kill=hash,hash,... ends those threads whenever they run. The story
+//   starts its prologue again about once a second; looked for once a second (as before 0.2.7), each new one ran up
+//   to a second before it was ended, and in that time it took the player's tasks away: getting into a car was
+//   cancelled 5 times in 6. Now they are looked for every frame (freeroam_kill_ms=0; 1000 is the old way).
 // - freeroam_peds / freeroam_cars (0..1): how many people and cars the game puts around (default: as is).
 #pragma once
 
@@ -31,6 +34,10 @@ struct State {
     uint64_t lastScan = 0;
     std::vector<std::pair<int, uint32_t>> threads;
     int killed = 0;
+    int killMs = 0;                    // freeroam_kill_ms: how often the scripts to end are looked for (0: every frame)
+    uint64_t lastKillPass = 0, lastKill = 0;
+    uint64_t intruderSince = 0;        // a script to end is running since then (0: none)
+    uint64_t lastIntruderStart = 0, lastIntruderRan = 0;  // the last one: when it started, how long it ran
     bool release = false;              // a story script was ended: give the player back (cameras, tasks)
     bool released = false;             // done once: the story starts its script again every second or so
 } g;
@@ -68,13 +75,14 @@ void load() {
         p = end;
         while (*p == ',' || *p == ' ') ++p;
     }
+    g.killMs = std::clamp(std::atoi(iniString("freeroam_kill_ms", "0").c_str()), 0, 5000);
     auto sp = floats(iniString("freeroam_spawn", ""));
     if (sp.size() >= 3) {
         g.haveLocalSpawn = true;
         for (size_t k = 0; k < 4; ++k) g.spawn[k] = k < sp.size() ? sp[k] : 0.0f;
     }
-    logf("freeroam: on (police %s, peds %.2f, cars %.2f, %zu scripts to end, spawn %s)", g.wanted ? "on" : "off", g.peds,
-         g.cars, g.kill.size(), g.haveLocalSpawn ? "from vimp.ini" : "from the server");
+    logf("freeroam: on (police %s, peds %.2f, cars %.2f, %zu scripts to end, looked for every %d ms, spawn %s)",
+         g.wanted ? "on" : "off", g.peds, g.cars, g.kill.size(), g.killMs, g.haveLocalSpawn ? "from vimp.ini" : "from the server");
 }
 
 // INFO_REPLY (type 13): u64 t, u16 version, string name, u8 players, u8 max, u8 has spawn, [4 × f32].
@@ -111,9 +119,17 @@ void scanScripts(uint64_t now) {
         if (id == 0) break;
         now_list.emplace_back(id, static_cast<uint32_t>(SCRIPT::_GET_HASH_OF_THREAD(id)));
     }
+    bool pass = g.killMs <= 0 || now - g.lastKillPass >= static_cast<uint64_t>(g.killMs);
+    if (pass) g.lastKillPass = now;
+    bool intruder = false;
     for (auto& [id, h] : now_list) {
         if (std::find(g.kill.begin(), g.kill.end(), h) != g.kill.end()) {
+            intruder = true;
+            if (!g.intruderSince) g.intruderSince = g.lastIntruderStart = now;
+            if (!pass) continue;
             SCRIPT::TERMINATE_THREAD(id);
+            g.lastKill = now;
+            g.lastIntruderRan = now - g.intruderSince;
             // The story starts it again about once a second: log the first time, then every 100.
             if (g.killed % 100 == 0) logf("freeroam: ended script %08X (thread %d), %d times so far", h, id, g.killed + 1);
             ++g.killed;
@@ -125,6 +141,7 @@ void scanScripts(uint64_t now) {
         v.erase(std::remove_if(v.begin(), v.end(), [](auto& t) { return std::find(g.kill.begin(), g.kill.end(), t.second) != g.kill.end(); }), v.end());
         return v;
     };
+    if (!intruder || pass) g.intruderSince = 0;
     if (quiet(now_list) != quiet(g.threads)) {
         std::string added, gone;
         char one[24];
@@ -201,15 +218,15 @@ void step(Ped me, uint64_t now) {
     }
     if (!g.readySince) g.readySince = now;
     if (now - g.readySince < 3000) return;
-    if (now - g.lastScan >= 1000) {
-        scanScripts(now);
-        if (!g.wanted) {
-            PLAYER::SET_MAX_WANTED_LEVEL(0);
-            PLAYER::CLEAR_PLAYER_WANTED_LEVEL(me);
-        }
+    static uint64_t lastWanted = 0;
+    scanScripts(now);
+    if (!g.wanted && now - lastWanted >= 1000) {
+        lastWanted = now;
+        PLAYER::SET_MAX_WANTED_LEVEL(0);
+        PLAYER::CLEAR_PLAYER_WANTED_LEVEL(me);
     }
     // A story script we ended may leave its cameras on and the player held: drop them, then place us again.
-    if (g.release && now - g.lastScan < 50) {
+    if (g.release) {
         g.release = false;
         g.released = true;
         CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0);
@@ -221,5 +238,18 @@ void step(Ped me, uint64_t now) {
     }
     if (!g.placed && (g.haveLocalSpawn || g.serverSpawn)) place(me, now);
 }
+
+// For the log of a cancelled enter (vimp.cpp enterWatch): what the story's script did around then.
+std::string intruderText(uint64_t now) {
+    if (!g.on || g.kill.empty()) return "none to end";
+    if (!g.lastIntruderStart) return "none seen yet";
+    char b[160];
+    snprintf(b, sizeof b, "last started %llu ms ago, ran %llu ms%s; looked for every %d ms",
+             (unsigned long long)(now - g.lastIntruderStart), (unsigned long long)g.lastIntruderRan,
+             g.intruderSince ? " (one is running now)" : "", g.killMs);
+    return b;
+}
+
+void setKillMs(int ms) { g.killMs = ms; }
 
 }  // namespace freeroam

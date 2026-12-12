@@ -32,12 +32,13 @@ A v1 client (HELLO with version 1) is answered REFUSE "protocol 1, server speaks
 | Type | Name | Body | Direction, when |
 |---|---|---|---|
 | 1 | HELLO | u16 version (2), string name; then (each optional, in this order) u8 + install key, u8 + password, u64 session number | client: every 1 s until WELCOME or REFUSE |
+| 16 | CONNECTING | u64 the HELLO's session number (0: it had none), u16 + text (UTF-8, at most 512 bytes) | server: not let in yet (below); an older client ignores it |
 | 2 | MOVE | u16 net, u32 seq, u32 t, pose | client: 20 Hz, for each entity it owns; the server drops a seq not newer than the last |
 | 3 | BYE | (none) | client, on leaving |
 | 4 | PING | u64 client time (ms) | client: every 1 s (from its own thread: also keeps it alive) |
 | 5 | PONG | u64 the PING's time, u64 server ms | server, answer to PING |
 | 10 | WELCOME | u16 player id, u16 tick rate, u64 server ms; u64 session number, when the HELLO had one | server, answer to HELLO (again if HELLO repeats) |
-| 11 | REFUSE | string reason | server: wrong version, server full |
+| 11 | REFUSE | string reason; then, optionally, u16 + the whole reason (UTF-8, at most 512 bytes) | server: wrong version, server full, banned, kicked |
 | 12 | SNAPSHOT | u32 tick, u8 count, count × (u16 net, u32 t, pose) | server: 20 Hz, the entities in your range, at most 27 per datagram. An entity may come more than once: the poses that arrived since the last tick (at most 3), oldest first, then its newest |
 | 6 | INFO | u64 asker's time | anyone, no HELLO needed: the server list (`vimp servers`) and freeroam |
 | 13 | INFO_REPLY | u64 the INFO's time, u16 version, string server name, u8 players, u8 max, u8 has spawn, then if 1: f32 x, y, z, heading | server, answer to INFO |
@@ -65,14 +66,16 @@ Nodes:
 |---|---|---|---|
 | 1 | IDENTITY | the name (UTF-8) | the server, from HELLO (a client cannot change it) |
 | 2 | APPEARANCE | u64 model key, u64 outfit (0: unknown) | the owner, when it changes |
-| 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming) | the owner, when it changes |
+| 3 | WEAPON | u64 weapon (0: unarmed), u8 flags (bit 0 aiming); while aiming also f32 x, y, z (where it aims) | the owner, when it changes; the weapon is the game's item hash (low 32 bits; `weapon_give` maps an info hash back to its item and sends empty hands as 0) |
 | 4 | VEHICLE | u16 vehicle net (0: on foot), i8 seat (-1 driver) | the owner, when it changes |
 | 5 | HEALTH | i16 health, u8 dead | the owner, when it changes (at most 4 times a second) |
 | 6 | MOTION | u8 motion, u8 bits, u16 vehicle net, i8 seat | the owner, when it changes (at most 10 times a second) |
-| 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second; `car_controls`) |
+| 7 | CONTROLS | i8 steering (-127..127), u8 throttle, u8 brake, u8 handbrake (0..255) | a vehicle's owner while driving it, when they change (at most 10 times a second) and once a second besides; versioned per vehicle (`car_controls_send`; what a receiver does with them: `car_controls`) |
+| 8 | VEHSTATE | u8 doors open, u8 doors broken, u8 tyres burst, u8 windows gone (bit = index), u8 body health x 250, u8 engine health x 250, u8 flags (see below), u32 preset (0: not known) | a vehicle's owner, when it changes (`veh_state`) |
+| 9, 10, 11 | OUTFIT | u8 format (1), u8 parts (1 to 3), u8 items in all (at most 64), u8 0, u32 fold of the whole list; then up to 24 items of u32 hash, u32 variant: node 9 has items 0-23, 10 items 24-47, 11 items 48-63 | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 
 Event data: JUMP none; ENTER_VEHICLE u16 vehicle net, i8 seat; LEAVE_VEHICLE u16 vehicle net;
-SHOOT f32 x, y, z (where the shot went: it is shown, nothing is hit); MELEE u8 phase (1 fights or changes
+SHOOT f32 x, y, z (where the shot went: the copy fires a bullet of 0 damage there, `shot_sync`; damage goes as HIT and HURT, see PvP); MELEE u8 phase (1 fights or changes
 target, 0 stops), u16 the target's net id (0: no one), u64 weapon, f32 x, y, z (where the fighter is).
 
 MOTION (animation sync, client/anim.h) is one state, beside the pose flags (which stay as they were): 0 idle,
@@ -81,6 +84,38 @@ never sent yet), 10 in a vehicle, 11 dead. Bits: 0 ducking, 1 getting into vehic
 seat `seat`. A copy walks into that vehicle with the animation when it is near (`enter_anim`).
 Nodes 6-7 and event 5 are new in 0.2.5: the server passes every node and event kind on as it is, and an older
 client ignores the kinds it does not know, so 0.2.x servers and clients keep working with them.
+
+VEHSTATE (client/vehsync.h) is a vehicle's look and state, from whoever drives it: the others' copies take it, and
+the server keeps the newest one for whoever starts to see the vehicle, as any node. The preset is the game's hash of
+a vehicle's variant, paint and fitted parts; a car handed over keeps the one it came with. Its versions count per
+vehicle: the next one sent is the last one seen plus 1, so a new owner's is newer than the old one's. Longer data
+is read as far as it is known. A 0.2.x client ignores the node and a 0.2.x server passes it on.
+The owner reads the car it is in, and its own cars within 30 m, four times a second, and sends when something
+changes (health only by 8 or more), and again every 15 s while the car is not whole. A copy applies only what
+differs from what it last applied; a broken part that is whole again is the game's own repair; its doors are left
+alone while someone gets in or out and for 3 s after.
+
+A copy is given the weapon in WEAPON (`weapon_give`, client/weaponsync.h): into its inventory with 120 rounds, drawn once it is
+there (or given up after 5 s), and put away for 0 or WEAPON_UNARMED; a weapon the receiver's game does not define is
+logged and left alone. Nothing changes on the wire: an older client still only calls SET_CURRENT_PED_WEAPON with it.
+
+OUTFIT (client/outfit.h, client/outfitsync.h) is what a player wears: the item and variant pairs of the game's outfit
+capture of its ped, read once a second and sent when they change. A node holds 200 bytes, so the list goes in up to
+three nodes, each a part with the same header; the fold (FNV-1a of the count and the pairs) ties the parts of one list
+together. A receiver takes a list once part 0 and every part it names carry the same fold and add up to the count; a
+part of an older, longer list that is still stored (a shorter list sends fewer parts) has another fold and is set
+apart. The server keeps each part as any node and gives them to whoever starts to see the player, so a later joiner
+gets the list; nothing on the server changed for it, and a 0.2.x server passes and keeps the parts the same way. A
+0.2.x client ignores the nodes. A copy is dressed in the list only if its model is its player's (a copy made as
+`fallback_model` is not), one copy at a time: an outfit is made, given the copy's own body and filled with the items
+that have a slot (`outfit_body`), their bodies added to the game's list of allowed bodies (`outfit_allow`), requested,
+applied once
+loaded (given up after 10 s, 3 attempts 2 s apart), kept 8 s and released; 1.5 s after the apply what the copy wears
+is read back and the copy is dressed again while items are missing and each pass helps (at most 4 passes).
+
+VEHSTATE flags: bit 0 burnout, bit 1 headlights on, bit 2 high beams, bit 3 siren (reserved), bits 4 and 5 left and
+right indicators (reserved), bit 6 the sender could read the lights (without it bits 1 and 2 say nothing and a copy's
+lights are left alone). A copy compares them with its own reading and sets what differs (`veh_lights`).
 
 Vehicles: the player who drives a vehicle of its own game CLAIMs it, sends its APPEARANCE (model) and
 its MOVE while it keeps it (near it), and GONE when it leaves it behind. A passenger of someone
@@ -126,12 +161,81 @@ u16 length and UTF-8. A blob over 4 MB is dropped. Kinds:
 | 11 | OWNER | u16 vehicle, u16 owner, u16 epoch, u8 reason | server |
 | 12 | SEAT_REQUEST | u16 vehicle, i8 seat, u8 take | client |
 | 13 | SEAT | u16 vehicle, i8 seat, u16 player, u8 result | server |
+| 14 | HELLO_LATENT | (none) | both ways: I put latent events back together (below) |
+| 15 | LATENT | u32 transfer number, u32 total, u32 offset, bytes | both ways: a piece of a latent event |
+| 16 | HELLO_COMBAT | client: (none). Server: u8 PvP rule (0 off, 1 opt-in, 2 on, 3 teams) | both ways: I report hits and take hurts (PvP, below) |
+| 17 | HIT | u16 player hit, u16 damage, u64 weapon | client: our shot or blow took that much health from their copy here |
+| 18 | HURT | u16 player who did it, u16 damage, u64 weapon | server: take that much health off your own player |
 
 Chat: the server cleans each line (control characters and new lines become spaces, runs of spaces fold, at most
 150 characters), lets a player send at most 5 lines in 5 s (past that it answers that player alone with a server
 line), and hands every line to every player that sent HELLO_CHAT, the sender included: that copy is how the
 sender sees its line went through. Its own lines (from 0, no name) say who joined, left or lost connection, and
 say <text> typed into the server's console sends one.
+
+Latent events (`TriggerLatentClientEvent`, `TriggerLatentServerEvent`; `proto/src/latent.rs`,
+`client/latent.h`): a client sends HELLO_LATENT after WELCOME (before HELLO_SCRIPTS) and the server answers
+with the same. Between peers that said so, the EVENT body goes in LATENT pieces of at most 1000 bytes, at the
+bytes a second the script gave (25 000 when it gave none); the receiver appends them and treats the whole as
+an EVENT. No piece is queued while 128 reliable items wait to be acked, so later events and chat are not held
+back. A sender works on 8 transfers at once (8 MB between them) and keeps at most 32 MB waiting per peer; one
+event is at most 4 MB. A piece that does not follow the one before drops its transfer. A peer that never said
+HELLO_LATENT (0.2.x) gets the event as an ordinary EVENT at once, as it did before.
+
+## PvP
+
+Damage between players is decided by the shooter (ReVIved-MP's model; `server/src/combat.rs`, `server/src/pvp.rs`,
+`client/combat.h`, `client/combatsync.h`). A client sends HELLO_COMBAT after WELCOME; the server answers with its
+rule, and from then on takes this client's HITs and sends it HURTs. An older client or server ignores the three
+blobs: shots stay shown, nothing is hurt. Health and damage are in the game's own points (a player has about 200).
+
+- The shooter's game sees its bullet or blow take health from another player's copy, puts the copy's health back
+  (a copy only dies when its player does) and sends HIT: who, how much, the weapon (as NODE_WEAPON has it).
+- The server drops a HIT on oneself, on a player that did not say HELLO_COMBAT, with damage 0, between players
+  more than 1000 m apart, or past 20 a second (burst 30); damage over 250 is cut to 250. Then the PvP rule: with
+  `vimp_pvp off` no hit goes; a passive player can't hurt or be hurt; on a `teams` server teammates can't. With
+  resources running, the scripts' `weaponDamageEvent` (source the attacker; arguments the sender and a table with
+  `hitGlobalId`, `hitGlobalIds`, `weaponType`, `weaponDamage`, `damageType` 3 and `willKill` false) can cancel
+  it with CancelEvent. What is left goes to the victim alone as HURT, and its game takes the health off its player.
+- The victim's HEALTH node then tells everyone; a copy whose player is dead is killed and stays down until its
+  player is alive again, and is then made again where they are (`death_sync`). A copy that died here of something
+  else while its player lives is made again too.
+- SHOOT events of a player's own ped are relayed only within 20 a second (burst 30), with a finite target no
+  farther than 1500 m from the shooter.
+
+The rule is the convar `vimp_pvp` in server.cfg: `on` (the default: everyone can hurt everyone), `opt-in` (players
+start passive), `teams` (as on, and `/team N`, 1 to 8, 0 for none, protects teammates) or `off`. Chat commands
+(answered by the server, not relayed): `/passive` (refused for 2 minutes after hurting a player), `/pvp` (back to
+PvP after 30 s, passive until then), `/pvp status`, `/team N`. A player's state is kept by its license (its name
+when it has none), so leaving and coming back does not clear the 2 minutes.
+
+## Limits on a client's events
+
+As FiveM's server (`server/src/ratelimit.rs`): each EVENT takes one token of `netEvent` (50 a second, burst 200);
+past it the event is ignored and takes one of `netEventFlood` (75, 300), past which the client is put out with
+"Reliable network event overflow.". Then its name and arguments take that many bytes of `netEventSize`
+(128 KB a second, burst 384 KB): past it, "Reliable network event size overflow: <name>". A latent event counts
+only once it is whole, against `netEvent` and `netEventFlood` ("Unreliable network event overflow.", FiveM's
+words). Convars `rateLimiter_<name>_rate` and `_burst` set them.
+
+## Waiting to be let in
+
+A server with resources asks them about every new player (`playerConnecting`, `server/src/deferral.rs`) before it
+answers WELCOME. Meanwhile the player is *connecting*: no entity, no slot, a temporary id from 65000. While the
+resources defer, the server sends CONNECTING (a line `resource: message` for each one still at work), at once and
+again for each repeated HELLO. It ends with WELCOME or with REFUSE and the reason. A connecting player is given
+up after 20 s without a HELLO, and refused ("connection timed out") after `vimp_deferral_timeout` seconds (120).
+At most 32 connect at once, 4 from one address; past that a HELLO is not answered yet. "server full" is said
+only once the resources have let the player in, so that they can keep a queue.
+
+## Putting players out
+
+A player kicked or banned (`kick`, `ban`, DropPlayer, TempBanPlayer) is sent REFUSE and dropped; for 30 s its
+PINGs, and a HELLO of the same session, are answered with that REFUSE again, in case the first was lost. A banned
+client's HELLO is answered with REFUSE. A client refused sends no more HELLOs. The short reason fits what an
+older client reads (32 bytes); the whole one follows it. A chat line that starts with `/kick`, `/ban`, `/unban`,
+`/banlist` or the name of a command a server script registered (`RegisterCommand`) is a command, not chat: it is
+not shown to anyone, and needs ACE `command.<name>` unless the command is not restricted.
 
 ## Rules
 

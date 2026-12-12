@@ -87,13 +87,21 @@ server here; the spawn point is where freeroam players start.
 
 A release of VI:MP updates itself from this repo's [GitHub releases](https://github.com/bcortezf/VI-MP/releases).
 When the window opens it asks for the latest release; if it is newer, it downloads its `*-windows-x64.zip`
-(checking GitHub's SHA-256), puts the new files beside `vimp.exe` and restarts. Your `config.ini`, the
+(checking its SHA-256 against GitHub's digest and the release's `SHA256SUMS.txt`), puts the new files beside `vimp.exe` and restarts. Your `config.ini`, the
 client's `vimp.ini` and the files already in the `server` folder (`server.cfg`, resources) are never
 replaced. Settings > Updates (or `vimp config auto_update auto|notify|off`) picks whether it installs on
 its own, only tells you, or never checks, and the channel: Stable (releases from `main`) or Beta (pre-releases
 from `develop`, for testers; see [docs/UPDATES.md](docs/UPDATES.md)). "Check for updates" in the footer asks at any time. From a terminal:
 `vimp update --check` says if there is a new one, `vimp update` installs it. A `vimp.exe` built from the
-repo (`target\release`) does not update itself. It uses Windows' own `curl.exe`, `tar.exe` and `certutil.exe`.
+repo (`target\release`) does not update itself. It downloads with Windows' own `curl.exe` (HTTPS, only from this
+repo's releases) and unzips with `tar.exe`; it checks the SHA-256 itself and installs nothing that does not match.
+
+## Security and trust
+
+What VI:MP does on your PC (files, network, processes, how it loads into the game, updates), what it never does
+(no administrator rights, drivers, registry changes or telemetry), why SmartScreen or an antivirus may warn, how to
+check a download (`SHA256SUMS.txt`, `gh attestation verify`) and how to report a vulnerability:
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ## Test on one PC
 
@@ -112,6 +120,37 @@ The host runs `vimp-server --bind 0.0.0.0:7788` and opens UDP 7788 in their fire
 
 To run it on a server or a hosting panel instead, see [`examples/`](examples/) (Pterodactyl so far).
 
+## Event limits
+
+A client's events (TriggerServerEvent) are limited as in FiveM: `netEvent` (50 a second, 200 at once: past it an
+event is thrown away), `netEventFlood` (75, 300: past it the player is put out) and `netEventSize` (128 KB a second,
+384 KB at once: past it the player is put out). Change them in `server.cfg`:
+
+```
+set rateLimiter_netEvent_rate 100
+set rateLimiter_netEvent_burst 400
+```
+
+## Kick and ban
+
+In the server's console: `kick <id> [reason]`, `ban <id|identifier> [minutes] [reason]` (no minutes, or 0: for
+good), `unban <identifier|#n>` and `banlist`. A player with ACE `command.kick`, `command.ban`... types the same
+in the chat with a slash. Give it in `server.cfg`:
+
+```
+add_ace group.admin command.kick allow
+add_ace group.admin command.ban allow
+add_principal identifier.license:<their license> group.admin
+```
+
+The default resource `admin` (docs/RESOURCES.md) adds `/players`, `/tp <id|name>`, `/bring <id|name>` and
+`/announce <text>`, each with its own ACE `command.<name>`.
+
+Bans are kept in `bans.json` beside `server.cfg` (without `--cfg`, until the server stops). `ban <id>` bans the
+player's install (`license:`) and network address (`ip:`, but never the server's own computer), so others behind
+the same address are kept out too. A player put out sees why on their screen; after a kick, they come back by
+starting the game again. A resource that registers `kick` or `ban` of its own takes the place of these.
+
 ## License
 
 Copyright (C) 2026 VI:MP contributors.
@@ -126,7 +165,14 @@ What it builds on (full notices in `THIRD_PARTY.md`):
 - ViceHook, MIT (Ethan Aldrich; `larp-support` branch by ACDevkit). Not included: build it yourself.
 - CfxLua (Lua 5.4 with FiveM's syntax, from citizenfx/lua) and GLM, MIT, in `third_party/cfxlua`.
 - Native names and ids: the GTA VI NativeDB of ScriptHook VI, CC BY 4.0, via ViceHook (`client/natives_fivem.inc`).
+- SixM, MIT: the ban list (`server/src/bans.rs`) is adapted from it.
 - Barlow, Barlow Condensed and Mr Dafoe typefaces, SIL Open Font License 1.1 (`assets/fonts`).
-- Ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
+- FiveM (LGPL v2, taken as GPL): the limits on events from clients (`server/src/ratelimit.rs`) are ported from it.
+- vimp (gecko-vimp), GPL-3.0-or-later: the vehicle table guard, one controller per game, how PvP hits are judged
+  and the default resources `playerblips`, `hardcap`, `sessionmanager` and `spawnmanager` are ported from it.
+- ReVIved-MP, GPL-3.0-or-later: the sync of a car's look and state, weapons and clothes on copies, and the PvP
+  rules and shots are ported from it.
+- viper, GPL-3.0-or-later: giving a copy its weapon and clothes is ported from it.
+- Other ideas, not code, come from FiveM/OneSync, alt:V and gta6-coop (MIT).
 
 No game files are included. Grand Theft Auto and Rockstar Games are trademarks of Take-Two Interactive.

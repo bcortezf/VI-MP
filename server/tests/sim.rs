@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use vimp_proto::client::Client;
 use vimp_proto::sim::{Conditions, SimNet};
-use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY};
+use vimp_proto::{rec, read_appearance, appearance, Msg, Pose, ENTITY_VEHICLE, EVENT_JUMP, NODE_APPEARANCE, NODE_IDENTITY, NODE_OUTFIT, NODE_VEHSTATE};
 use vimp_server::{Config, Core};
 
 const SERVER: usize = 0;
@@ -27,7 +27,11 @@ struct World {
 
 impl World {
     fn new(cond: Conditions, seed: u64) -> World {
-        World { core: Core::new(Config::default()), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
+        World::with(Config::default(), cond, seed)
+    }
+
+    fn with(cfg: Config, cond: Conditions, seed: u64) -> World {
+        World { core: Core::new(cfg), net: SimNet::new(cond, seed), cl: Vec::new(), skew: Vec::new(), dead: Vec::new(), now: 0 }
     }
 
     fn add(&mut self, name: &str) -> usize {
@@ -205,6 +209,74 @@ fn a_late_joiner_gets_the_name_and_model_with_30_percent_loss() {
         assert_eq!(read_appearance(&r.nodes[&NODE_APPEARANCE].1), Some((0xFBF1_DAE4_1545_B75D, 42)));
         assert!(!r.timeline.is_empty());
     }
+}
+
+#[test]
+fn a_vehicles_state_node_reaches_whoever_joins_later() {
+    let mut w = World::new(Conditions::bad(0.10), 7);
+    let a = w.add("A");
+    w.cl[a].claim(1, ENTITY_VEHICLE);
+    w.run(2000, |w| w.walk(a, at(0.0)));
+    let car = w.cl[a].mine[&1];
+    let first = vec![0u8, 0, 0, 0, 250, 250, 0, 1, 0, 0, 0];
+    let newest = vec![1u8, 0, 2, 0, 200, 250, 1, 0x34, 0x12, 0xFE, 0xCA];
+    w.cl[a].set_node(car, NODE_VEHSTATE, first);
+    w.run(500, |w| w.walk(a, at(0.0)));
+    w.cl[a].set_node(car, NODE_VEHSTATE, newest.clone());
+    let t = w.local(a);
+    w.cl[a].send_vehicle_move(car, at(1.0), t);
+    w.run(1000, |w| w.walk(a, at(0.0)));
+    let b = w.add("B");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    });
+    assert_eq!(w.cl[b].remotes[&car].nodes[&NODE_VEHSTATE].1, newest);
+}
+
+#[test]
+fn a_players_outfit_parts_reach_whoever_joins_later() {
+    // A list of 30 items goes in two parts (nodes 9 and 10); a later one of 5 in one part, whose fold tells the
+    // receiver the stored second part is stale. Every part is kept as any node.
+    let part = |parts: u8, total: u8, fold: u32, items: std::ops::Range<u32>| {
+        let mut d = vec![1u8, parts, total, 0];
+        d.extend_from_slice(&fold.to_le_bytes());
+        for i in items {
+            d.extend_from_slice(&(0x1000_0000 + i).to_le_bytes());
+            d.extend_from_slice(&(i % 3).to_le_bytes());
+        }
+        d
+    };
+    let mut w = World::new(Conditions::bad(0.10), 11);
+    let a = w.add("A");
+    w.run(2000, |w| w.walk(a, at(0.0)));
+    let ida = w.id(a);
+    let (p0, p1) = (part(2, 30, 0xAAAA_0001, 0..24), part(2, 30, 0xAAAA_0001, 24..30));
+    assert!(p0.len() <= 200 && p1.len() == 8 + 6 * 8);
+    w.cl[a].set_node(ida, NODE_OUTFIT, p0.clone());
+    w.cl[a].set_node(ida, NODE_OUTFIT + 1, p1.clone());
+    let b = w.add("B");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    });
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&NODE_OUTFIT].1, p0);
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&(NODE_OUTFIT + 1)].1, p1);
+    let newer = part(1, 5, 0xBBBB_0002, 0..5);
+    w.cl[a].set_node(ida, NODE_OUTFIT, newer.clone());
+    w.run(1000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    });
+    assert_eq!(w.cl[b].remotes[&ida].nodes[&NODE_OUTFIT].1, newer, "B is told the change");
+    let c = w.add("C");
+    w.run(3000, |w| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+        w.walk(c, at(-5.0));
+    });
+    assert_eq!(w.cl[c].remotes[&ida].nodes[&NODE_OUTFIT].1, newer, "C, who joined later, gets the newest first part");
+    assert_eq!(w.cl[c].remotes[&ida].nodes[&(NODE_OUTFIT + 1)].1, p1, "and the stale second part, which its fold sets apart");
 }
 
 #[test]
@@ -1365,4 +1437,604 @@ fn coming_back_from_a_new_address_drops_the_old_session_at_once() {
     core.on_datagram(addr(4), &plain, 2_000);
     assert!(matches!(core.take_out().iter().find_map(|o| Msg::decode(&o.1)), Some(Msg::Refuse { .. })));
     assert_eq!(core.player_names().len(), 2);
+}
+
+/// Latent events both ways, over a lossy network: whole, at their rate, and without holding back the
+/// ordinary events sent after them. A client that does not put pieces together gets them at once.
+#[test]
+fn latent_events_arrive_whole_at_their_rate_and_do_not_hold_back_the_others() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::bad(0.10), 31);
+    let a = w.add("Ana");
+    let old = w.add("Viejo");
+    w.cl[a].hello_latent();
+    w.cl[a].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.cl[old].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.run(2_000, |_| {});
+    assert!(w.cl[a].latent, "the server said it puts latent events together");
+    w.core.take_script_in();
+    w.cl[a].blobs.clear();
+    w.cl[old].blobs.clear();
+    let big: Vec<u8> = (0..60_000u32).map(|i| (i % 253) as u8).collect();
+    let whole = (blob::KIND_EVENT, blob::event("big", &big));
+    let quick = (blob::KIND_EVENT, blob::event("quick", &[0x90]));
+    let start = w.now;
+    w.core.trigger_client_latent(-1, "big", &big, 20_000);
+    w.core.trigger_client(-1, "quick", &[0x90]);
+    w.run(1_000, |_| {});
+    assert_eq!(w.cl[a].blobs, vec![quick.clone()], "the later event does not wait for the latent one");
+    let mut done = 0;
+    for _ in 0..2_000 {
+        w.run(10, |_| {});
+        if done == 0 && w.cl[a].blobs.len() == 2 {
+            done = w.now - start;
+        }
+    }
+    assert_eq!(w.cl[a].blobs, vec![quick.clone(), whole.clone()]);
+    assert!((2_900..6_000).contains(&done), "60 000 bytes at 20 000/s took {done} ms");
+    assert_eq!(w.cl[old].blobs, vec![whole, quick], "an older client gets both as ordinary events, in order");
+
+    // And from the client: one ScriptIn::Event, once it is whole.
+    let (ida, up) = (w.id(a), big[..40_000].to_vec());
+    assert!(w.cl[a].latent_event("up", &up, 20_000));
+    w.run(1_000, |_| {});
+    assert!(w.core.take_script_in().is_empty(), "40 000 bytes at 20 000/s are not in after a second");
+    w.run(6_000, |_| {});
+    assert_eq!(w.core.take_script_in(), vec![ScriptIn::Event { from: ida, name: "up".into(), args: up }]);
+}
+
+/// A banned player does not get in and is told why and until when; one whose ban is over does. A kick
+/// puts a player out with the reason on its screen, and a chat line "/ban" is a command, not chat.
+#[test]
+fn bans_keep_players_out_until_they_end_and_kicks_say_why() {
+    use vimp_server::{admin, ScriptIn};
+    let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let mut w = World::new(Conditions::bad(0.10), 41);
+    // 2026-12-11 12:00 UTC.
+    w.core.set_unix_time(1_796_990_400);
+    let ana = w.add_keyed("Ana", "aaaaaaaaaaaaaaaa0001");
+    let eva = w.add_keyed("Eva", "eeeeeeeeeeeeeeee0002");
+    let ida = w.id(ana);
+
+    // Ten minutes for Ana.
+    let said = admin::run(&mut w.core, &words(&format!("ban {ida} 10 rude words")), "console");
+    assert!(said[0].starts_with("banned Ana until 2026-12-11 12:10 UTC (#1)"), "{said:?}");
+    w.run(2_000, |_| {});
+    let why = w.cl[ana].refused.clone().expect("told");
+    assert_eq!(why, "Banned (until 2026-12-11 12:10 UTC): rude words");
+    assert_eq!(w.core.player_names().len(), 1, "only Eva is left");
+    // The same install again: refused at HELLO. This computer's own address was not banned.
+    let again = w.cl.len();
+    let mut c = Client::new("Ana");
+    c.key = Some("aaaaaaaaaaaaaaaa0001".into());
+    w.cl.push(c);
+    w.skew.push(5);
+    w.dead.push(false);
+    w.run(3_000, |_| {});
+    assert!(w.cl[again].id.is_none());
+    assert!(w.cl[again].refused.as_deref().is_some_and(|r| r.contains("rude words")), "{:?}", w.cl[again].refused);
+    let l = admin::run(&mut w.core, &words("banlist"), "console");
+    assert!(l[0].contains("#1 Ana [license:"), "{l:?}");
+
+    // Eleven minutes later the ban is over.
+    w.core.set_unix_time(1_796_990_400 + 11 * 60);
+    let later = w.add_keyed("Ana", "aaaaaaaaaaaaaaaa0001");
+    assert!(w.cl[later].id.is_some());
+    assert_eq!(admin::run(&mut w.core, &words("banlist"), "console"), vec!["no bans"]);
+
+    // A kick: out with the reason, but free to come back.
+    let ide = w.id(eva);
+    assert_eq!(admin::run(&mut w.core, &words(&format!("kick {ide} go away")), "console"), vec![format!("kicked Eva (id {ide})")]);
+    w.run(2_000, |_| {});
+    assert_eq!(w.cl[eva].refused.as_deref(), Some("Kicked: go away"));
+    assert_eq!(w.core.player_names().len(), 1);
+    assert!(w.add_keyed("Eva", "eeeeeeeeeeeeeeee0002") > 0);
+
+    // By identifier, with nobody on it, then lifted.
+    let said = admin::run(&mut w.core, &words("ban ip:127.0.0.9 0"), "console");
+    assert!(said[0].starts_with("banned ip:127.0.0.9 permanently"), "{said:?}");
+    assert_eq!(admin::run(&mut w.core, &words("unban ip:127.0.0.9"), "console"), vec!["lifted 1 ban(s)"]);
+    assert_eq!(admin::run(&mut w.core, &words("kick 999"), "console"), vec!["no player 999"]);
+
+    // "/kick 1" typed in the chat is a command for the scripts' access lists to judge; the others
+    // do not see it.
+    let bo = w.add("Bo");
+    let cy = w.add("Cy");
+    for i in [bo, cy] {
+        w.cl[i].send_blob(vimp_proto::blob::KIND_HELLO_CHAT, &[]);
+    }
+    w.run(2_000, |_| {});
+    w.core.take_script_in();
+    w.cl[cy].blobs.clear();
+    w.cl[bo].send_blob(vimp_proto::blob::KIND_CHAT, b"/kick 1 bye");
+    w.run(2_000, |_| {});
+    let from = w.id(bo);
+    assert_eq!(w.core.take_script_in(), vec![ScriptIn::Command { from, line: "/kick 1 bye".into() }]);
+    assert!(w.cl[cy].blobs.is_empty(), "not a chat line");
+}
+
+/// A client that sends events too fast has them thrown away, and one far past the limit is put out
+/// with FiveM's message; the others are not touched.
+#[test]
+fn a_flood_of_events_is_thrown_away_and_then_the_client_is_put_out() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::PERFECT, 7);
+    let a = w.add("Ana");
+    let b = w.add("Bo");
+    w.run(1_000, |_| {});
+    w.core.take_script_in();
+    let events = |ins: Vec<ScriptIn>| ins.into_iter().filter(|i| matches!(i, ScriptIn::Event { .. })).count();
+    for _ in 0..300 {
+        w.cl[a].send_blob(blob::KIND_EVENT, &blob::event("spam", &[0x90]));
+    }
+    w.cl[b].send_blob(blob::KIND_EVENT, &blob::event("fine", &[0x90]));
+    w.run(400, |_| {});
+    let got = events(w.core.take_script_in());
+    assert!((200..=230).contains(&got), "a burst of 200 and what it filled meanwhile, and Bo's: {got}");
+    assert!(w.cl[a].refused.is_none());
+    for _ in 0..600 {
+        w.cl[a].send_blob(blob::KIND_EVENT, &blob::event("spam", &[0x90]));
+    }
+    w.run(3_000, |_| {});
+    assert_eq!(w.cl[a].refused.as_deref(), Some("Reliable network event overflow."));
+    assert!(w.cl[b].refused.is_none());
+    assert_eq!(w.core.player_names().len(), 1);
+
+    // One event too big for the byte limit puts its sender out by itself.
+    w.cl[b].send_blob(blob::KIND_EVENT, &blob::event("huge", &vec![0x90; 400 * 1024]));
+    w.run(20_000, |_| {});
+    assert_eq!(w.cl[b].refused.as_deref(), Some("Reliable network event size overflow: huge"));
+}
+
+/// What main.rs does between the core and the scripts, as far as joining goes.
+fn pump(w: &mut World, rt: &mut vimp_server::script::Runtime, log: &mut Vec<String>) {
+    use vimp_server::script::Out;
+    use vimp_server::ScriptIn;
+    rt.tick();
+    for i in w.core.take_script_in() {
+        match i {
+            ScriptIn::Connecting { id, name, endpoint, license } => rt.player_connecting(id, &name, &endpoint, license.as_deref()),
+            ScriptIn::ConnectingGone { id } => rt.connecting_gone(id),
+            ScriptIn::Joined { id, name, old } => rt.player_joined_from(old, id, &name, "127.0.0.1:1", None),
+            ScriptIn::Dropped { id, reason } => rt.player_dropped(id, &reason),
+            ScriptIn::WeaponDamage { from, target, damage, weapon } => {
+                if rt.weapon_damage_event(from, target, damage, weapon) {
+                    w.core.hurt_canceled();
+                } else {
+                    w.core.deliver_hurt(from, target, damage, weapon);
+                }
+            }
+            _ => {}
+        }
+    }
+    for o in rt.take_out() {
+        match o {
+            Out::Connect { id, verdict } => w.core.connecting(id, verdict),
+            Out::Print(s) => log.push(s),
+            _ => {}
+        }
+    }
+}
+
+/// playerConnecting with deferrals: an allow list lets one in and not another, the screen shows what
+/// it says meanwhile, a canceled event gives the kick reason, and one nobody decides about times out.
+#[test]
+fn deferrals_keep_players_waiting_until_the_scripts_decide() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::Runtime;
+    let dir = std::env::temp_dir().join(format!("vimp-sim-defer-{}", std::process::id())).join("allow");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\nserver_script 'server.lua'\n").unwrap();
+    std::fs::write(
+        dir.join("server.lua"),
+        r#"
+        AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+            local src = source
+            if name == 'Rude' then setKickReason('rude name') CancelEvent() return end
+            deferrals.defer()
+            Wait(0)
+            deferrals.update('Hello ' .. GetPlayerName(src) .. ', ' .. GetPlayerIdentifiers(src)[1] .. ', ' .. #GetPlayers() .. ' in')
+            Wait(60)
+            if name == 'Slow' or name == 'Held' or name == 'Banned' then return end
+            if name == 'Eve' then deferrals.done('You are not on the list.') return end
+            if name == 'Carla' then deferrals.presentCard({ type = 'AdaptiveCard', body = { { type = 'TextBlock', text = 'Rules' } } }) Wait(60) end
+            deferrals.done()
+        end)
+        AddEventHandler('playerJoining', function(old)
+            print(('joined %s from %s %s'):format(GetPlayerName(source), tostring(tonumber(old) >= 65000), GetPlayerName(old) == nil))
+        end)
+        "#,
+    )
+    .unwrap();
+    let mut w = World::new(Conditions::PERFECT, 11);
+    w.core.ask_before_joining(true);
+    w.core.deferral_timeout_ms = 3_000;
+    let mut rt = Runtime::new(Default::default());
+    rt.start(&Resource::load("allow", &dir).unwrap()).unwrap();
+    let mut log = Vec::new();
+    let run = |w: &mut World, rt: &mut Runtime, log: &mut Vec<String>, ms: u64| {
+        for _ in 0..ms / 10 {
+            // The scripts' Wait is by the real clock.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            w.frame();
+            pump(w, rt, log);
+        }
+    };
+    let knock = |w: &mut World, name: &str| {
+        w.cl.push(Client::new(name));
+        w.skew.push(1_000_000 * w.cl.len() as u64 + 37);
+        w.dead.push(false);
+        w.cl.len() - 1
+    };
+
+    let (ana, eve, rude, slow) = (knock(&mut w, "Ana"), knock(&mut w, "Eve"), knock(&mut w, "Rude"), knock(&mut w, "Slow"));
+    run(&mut w, &mut rt, &mut log, 200);
+    assert_eq!(w.cl[ana].connecting.as_deref(), Some("allow: Hello Ana, vimp:Ana, 0 in"));
+    assert!(w.cl[ana].id.is_none() && w.cl[ana].refused.is_none());
+    assert_eq!(w.cl[rude].refused.as_deref(), Some("rude name"));
+    assert!(w.core.player_names().is_empty());
+
+    run(&mut w, &mut rt, &mut log, 800);
+    assert!(w.cl[ana].id.is_some(), "allowed: welcomed");
+    assert_eq!(w.cl[eve].refused.as_deref(), Some("You are not on the list."));
+    assert!(w.cl[slow].id.is_none() && w.cl[slow].refused.is_none());
+    assert!(log.iter().any(|l| l.ends_with("joined Ana from true true")), "{log:?}");
+
+    run(&mut w, &mut rt, &mut log, 3_000);
+    assert_eq!(w.cl[slow].refused.as_deref(), Some("connection timed out"));
+
+    // A card shows its text; a ban made meanwhile, and a resource stopped meanwhile, keep out.
+    let (carla, banned, held) = (knock(&mut w, "Carla"), knock(&mut w, "Banned"), knock(&mut w, "Held"));
+    run(&mut w, &mut rt, &mut log, 700);
+    assert_eq!(w.cl[carla].connecting.as_deref(), Some("allow: Rules"));
+    assert!(log.iter().any(|l| l.contains("presentCard")), "{log:?}");
+    w.core.ban_identifier("vimp:Banned", Some(5), "griefing", "console").unwrap().1.unwrap();
+    run(&mut w, &mut rt, &mut log, 600);
+    assert!(w.cl[carla].id.is_some());
+    assert!(w.cl[banned].refused.as_deref().is_some_and(|r| r.ends_with("griefing")), "{:?}", w.cl[banned].refused);
+    assert!(rt.stop("allow"));
+    run(&mut w, &mut rt, &mut log, 200);
+    assert_eq!(w.cl[held].refused.as_deref(), Some("allow stopped while you were connecting: try again"));
+    assert_eq!(w.core.connecting_count(), 0);
+
+    // With no one handling playerConnecting a player joins at once.
+    let dan = knock(&mut w, "Dan");
+    run(&mut w, &mut rt, &mut log, 200);
+    assert!(w.cl[dan].id.is_some());
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+// ---- PvP: HIT from the shooter, HURT to the victim (server/src/combat.rs, server/src/pvp.rs) --------------------
+
+mod pvp {
+    use super::*;
+    use vimp_proto::blob;
+
+    const PISTOL: u64 = 0x1B06_D571;
+
+    /// The HURTs client `i` was sent: (attacker, damage, weapon).
+    fn hurts(c: &Client) -> Vec<(u16, u16, u64)> {
+        c.blobs.iter().filter(|(k, _)| *k == blob::KIND_HURT).filter_map(|(_, b)| blob::read_hurt(b)).collect()
+    }
+
+    fn rule(c: &Client) -> Option<u8> {
+        c.blobs.iter().find(|(k, _)| *k == blob::KIND_HELLO_COMBAT).and_then(|(_, b)| b.first().copied())
+    }
+
+    fn chat(c: &Client) -> Vec<String> {
+        c.blobs.iter().filter(|(k, _)| *k == blob::KIND_CHAT).filter_map(|(_, b)| blob::read_chat(b)).map(|l| l.2).collect()
+    }
+
+    /// Two players who take hits and show chat, near each other.
+    fn two(cfg: Config, loss: f64, seed: u64) -> (World, usize, usize) {
+        let mut w = World::with(cfg, Conditions::bad(loss), seed);
+        let a = w.add_keyed("Ana", "ana-key");
+        let b = w.add_keyed("Beto", "beto-key");
+        for i in [a, b] {
+            w.cl[i].send_blob(blob::KIND_HELLO_COMBAT, &[]);
+            w.cl[i].send_blob(blob::KIND_HELLO_CHAT, &[]);
+        }
+        w.run(2_000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(5.0));
+        });
+        (w, a, b)
+    }
+
+    fn near(w: &mut World, a: usize, b: usize, ms: u64) {
+        w.run(ms, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(5.0));
+        });
+    }
+
+    /// A's hits on B reach B once each, in order, over 30 % loss; damage above the cap is cut; hits on oneself, on
+    /// a player who does not take hits, and from a client that never said it reports them go nowhere.
+    #[test]
+    fn a_hit_reaches_its_victim_and_only_it() {
+        for seed in 1..=3 {
+            let (mut w, a, b) = two(Config::default(), 0.30, seed);
+            let old = w.add("Viejo");
+            let (ida, idb, idold) = (w.id(a), w.id(b), w.id(old));
+            assert_eq!(rule(&w.cl[a]), Some(blob::PVP_ON), "seed {seed}: the rule is told");
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 34, PISTOL));
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 900, PISTOL));
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(ida, 10, PISTOL));
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idold, 10, PISTOL));
+            w.cl[old].send_blob(blob::KIND_HIT, &blob::hit(idb, 10, 0));
+            near(&mut w, a, b, 4_000);
+            assert_eq!(hurts(&w.cl[b]), vec![(ida, 34, PISTOL), (ida, 250, PISTOL)], "seed {seed}");
+            assert!(hurts(&w.cl[a]).is_empty());
+            assert!(w.cl[old].blobs.is_empty(), "an older client is sent none of this");
+            assert_eq!(w.core.combat.hits_delivered, 2);
+            assert_eq!(w.core.combat.damage_capped, 1);
+            assert_eq!(w.core.combat.hits_dropped, 2, "self and the player who takes no hits");
+        }
+    }
+
+    #[test]
+    fn with_vimp_pvp_off_no_hit_arrives() {
+        let cfg = Config { pvp: vimp_server::pvp::Rule::Off, ..Config::default() };
+        let (mut w, a, b) = two(cfg, 0.10, 4);
+        let idb = w.id(b);
+        assert_eq!(rule(&w.cl[a]), Some(blob::PVP_OFF));
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 34, PISTOL));
+        w.cl[b].send_blob(blob::KIND_CHAT, "/pvp".as_bytes());
+        near(&mut w, a, b, 3_000);
+        assert!(hurts(&w.cl[b]).is_empty());
+        assert_eq!(w.core.pvp.stats.refused_rule_off, 1);
+        assert!(chat(&w.cl[b]).iter().any(|l| l == "PvP is off on this server."), "{:?}", chat(&w.cl[b]));
+    }
+
+    /// More than the burst at once: the rest is dropped; later, at the rate, they pass again.
+    #[test]
+    fn hits_past_the_rate_are_dropped() {
+        let calm = Conditions { loss: 0.0, duplicate: 0.0, delay_ms: 20, jitter_ms: 0 };
+        let mut w = World::with(Config::default(), calm, 5);
+        let a = w.add("Ana");
+        let b = w.add("Beto");
+        for i in [a, b] {
+            w.cl[i].send_blob(blob::KIND_HELLO_COMBAT, &[]);
+        }
+        near(&mut w, a, b, 1_000);
+        let idb = w.id(b);
+        for _ in 0..80 {
+            w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 5, PISTOL));
+        }
+        near(&mut w, a, b, 300);
+        let got = hurts(&w.cl[b]).len();
+        assert!((30..=40).contains(&got), "the burst of 30 and a few more at 20/s: {got}");
+        assert_eq!(w.core.combat.hits_dropped as usize, 80 - got);
+        near(&mut w, a, b, 2_000);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 5, PISTOL));
+        near(&mut w, a, b, 500);
+        assert_eq!(hurts(&w.cl[b]).len(), got + 1, "refilled");
+    }
+
+    /// /passive: hits on or by a passive player are refused; the others are told; /pvp takes 30 s; after hurting
+    /// someone a player can't go passive. The state is kept by license: coming back keeps the lock.
+    #[test]
+    fn passive_mode_and_its_cooldowns() {
+        let (mut w, a, b) = two(Config::default(), 0.20, 6);
+        let (ida, idb) = (w.id(a), w.id(b));
+        w.cl[b].send_blob(blob::KIND_CHAT, "/passive".as_bytes());
+        near(&mut w, a, b, 2_000);
+        assert!(chat(&w.cl[b]).iter().any(|l| l.starts_with("Passive mode on")), "{:?}", chat(&w.cl[b]));
+        assert!(chat(&w.cl[a]).iter().any(|l| l == "Beto is in passive mode."), "{:?}", chat(&w.cl[a]));
+        assert!(!chat(&w.cl[a]).iter().any(|l| l.contains("/passive")), "the command is not relayed as chat");
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 20, PISTOL));
+        w.cl[b].send_blob(blob::KIND_HIT, &blob::hit(ida, 20, PISTOL));
+        near(&mut w, a, b, 2_000);
+        assert!(hurts(&w.cl[b]).is_empty() && hurts(&w.cl[a]).is_empty());
+        assert_eq!(w.core.pvp.stats.refused_passive, 2);
+        // Back to PvP: 30 s of countdown.
+        w.cl[b].send_blob(blob::KIND_CHAT, "/pvp".as_bytes());
+        near(&mut w, a, b, 10_000);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 20, PISTOL));
+        near(&mut w, a, b, 1_000);
+        assert!(hurts(&w.cl[b]).is_empty(), "still counting down");
+        near(&mut w, a, b, 21_000);
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 20, PISTOL));
+        near(&mut w, a, b, 1_000);
+        assert_eq!(hurts(&w.cl[b]), vec![(ida, 20, PISTOL)]);
+        // Ana hurt Beto: she can't go passive now.
+        w.cl[a].send_blob(blob::KIND_CHAT, "/passive".as_bytes());
+        near(&mut w, a, b, 2_000);
+        assert!(chat(&w.cl[a]).iter().any(|l| l.contains("passive mode unlocks in")), "{:?}", chat(&w.cl[a]));
+        w.cl[a].send_blob(blob::KIND_CHAT, "/pvp status".as_bytes());
+        near(&mut w, a, b, 2_000);
+        assert!(chat(&w.cl[a]).iter().any(|l| l.starts_with("Server PvP rule: on. PvP is on for you. Passive mode unlocks")));
+    }
+
+    /// weaponDamageEvent: a handler that cancels keeps the hit from its victim; one that does not lets it through.
+    #[test]
+    fn a_canceled_weapon_damage_event_is_not_delivered() {
+        use vimp_server::resources::Resource;
+        use vimp_server::script::Runtime;
+        let dir = std::env::temp_dir().join(format!("vimp-sim-wde-{}", std::process::id())).join("guard");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\nserver_script 'server.lua'\n").unwrap();
+        std::fs::write(
+            dir.join("server.lua"),
+            r#"
+            AddEventHandler('weaponDamageEvent', function(sender, data)
+                print(('damage %s -> %s %s %s'):format(source, data.hitGlobalId, data.weaponDamage, data.weaponType))
+                if data.weaponDamage >= 100 then CancelEvent() end
+            end)
+            "#,
+        )
+        .unwrap();
+        let m = std::fs::read_to_string(dir.join("fxmanifest.lua")).unwrap();
+        let res = Resource { name: "guard".into(), dir: dir.clone(), manifest: vimp_server::resources::parse_manifest(&m) };
+        let mut rt = Runtime::new(Default::default());
+        rt.start(&res).unwrap();
+        let (mut w, a, b) = two(Config::default(), 0.20, 7);
+        w.core.script_damage = true;
+        let (ida, idb) = (w.id(a), w.id(b));
+        let mut log = Vec::new();
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 40, PISTOL));
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 120, PISTOL));
+        w.cl[a].send_blob(blob::KIND_HIT, &blob::hit(idb, 60, PISTOL));
+        w.run(4_000, |w| {
+            w.walk(a, at(0.0));
+            w.walk(b, at(5.0));
+            pump(w, &mut rt, &mut log);
+        });
+        assert_eq!(hurts(&w.cl[b]), vec![(ida, 40, PISTOL), (ida, 60, PISTOL)], "{log:?}");
+        assert_eq!(w.core.combat.hits_canceled, 1);
+        assert!(log.iter().any(|l| l.contains(&format!("damage {ida} -> {idb} 120 {PISTOL}"))), "{log:?}");
+    }
+
+    /// SHOOT events past the caps (a target that is not a number, or farther than a sniper reaches) are not relayed.
+    #[test]
+    fn bad_shots_are_not_relayed() {
+        use vimp_proto::{read_shot, shot, EVENT_SHOOT};
+        let (mut w, a, b) = two(Config::default(), 0.0, 8);
+        let ida = w.id(a);
+        for t in [[1.0, 2.0, 3.0], [f32::NAN, 0.0, 0.0], [5000.0, 0.0, 0.0], [4.0, 5.0, 6.0]] {
+            let l = w.local(a);
+            w.cl[a].event(ida, EVENT_SHOOT, shot(t), l);
+            near(&mut w, a, b, 100);
+        }
+        near(&mut w, a, b, 2_000);
+        let got: Vec<[f32; 3]> =
+            w.cl[b].events.iter().filter(|e| e.0 == ida && e.2 == EVENT_SHOOT).filter_map(|e| read_shot(&e.3)).collect();
+        assert_eq!(got, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert_eq!(w.core.combat.shots_dropped, 2);
+    }
+}
+
+/// The default hardcap resource: with sv_maxclients 1 the second player is told the server is full.
+#[test]
+fn hardcap_refuses_past_sv_maxclients() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::Runtime;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/example/resources/hardcap");
+    let mut w = World::new(Conditions::PERFECT, 29);
+    w.core.ask_before_joining(true);
+    let mut rt = Runtime::new(std::collections::HashMap::from([("sv_maxclients".to_string(), ("1".to_string(), false))]));
+    rt.start(&Resource::load("hardcap", &dir).unwrap()).unwrap();
+    let mut log = Vec::new();
+    let knock = |w: &mut World, rt: &mut Runtime, log: &mut Vec<String>, name: &str| {
+        w.cl.push(Client::new(name));
+        w.skew.push(1_000_000 * w.cl.len() as u64 + 37);
+        w.dead.push(false);
+        let i = w.cl.len() - 1;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            w.frame();
+            pump(w, rt, log);
+        }
+        i
+    };
+    let ana = knock(&mut w, &mut rt, &mut log, "Ana");
+    let bo = knock(&mut w, &mut rt, &mut log, "Bo");
+    assert!(w.cl[ana].id.is_some(), "{:?}", w.cl[ana].refused);
+    assert!(w.cl[bo].id.is_none());
+    assert_eq!(w.cl[bo].refused.as_deref(), Some("This server is full (1 players)."), "{log:?}");
+}
+
+/// The default sessionmanager resource keeps the list of who is in.
+#[test]
+fn sessionmanager_lists_who_is_in() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::{Out, Runtime};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/example/resources/sessionmanager");
+    let mut rt = Runtime::new(Default::default());
+    rt.start(&Resource::load("sessionmanager", &dir).unwrap()).unwrap();
+    let said = |rt: &mut Runtime| {
+        assert!(rt.command("session", 0));
+        rt.tick();
+        let mut lines: Vec<String> =
+            rt.take_out().into_iter().filter_map(|o| if let Out::Print(s) = o { Some(s) } else { None }).collect();
+        lines.sort();
+        lines
+    };
+    rt.player_joined(1, "Ana", "127.0.0.1:1", None);
+    rt.player_joined(2, "Bo", "127.0.0.1:2", None);
+    assert_eq!(said(&mut rt), ["[sessionmanager] [1] Ana, 0 s", "[sessionmanager] [2] Bo, 0 s"]);
+    rt.player_dropped(1, "left");
+    assert_eq!(said(&mut rt), ["[sessionmanager] [2] Bo, 0 s"]);
+}
+
+/// The default admin resource: its commands need ACE, answer in the chat, and move players by an event.
+#[test]
+fn admin_commands_need_the_right_and_move_players() {
+    use vimp_server::resources::Resource;
+    use vimp_server::script::{Out, Runtime};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/example/resources/admin");
+    let mut rt = Runtime::new(Default::default());
+    rt.start(&Resource::load("admin", &dir).unwrap()).unwrap();
+    for line in ["players", "tp", "bring", "announce"] {
+        assert!(rt.command(&format!("add_ace group.admin command.{line} allow"), 0));
+    }
+    assert!(rt.command("add_principal identifier.license:aa group.admin", 0));
+    rt.player_joined(1, "Ana", "127.0.0.1:1", Some("aa"));
+    rt.player_joined(2, "Bo Peep", "127.0.0.1:2", Some("bb"));
+    rt.set_player_pos(1, Some([0.0, 0.0, 10.0]));
+    rt.set_player_pos(2, Some([30.0, 40.0, 10.0]));
+    rt.take_out();
+    // What a command said to whom, and whom it moved.
+    let run = |rt: &mut Runtime, line: &str, src: u16| {
+        assert!(rt.command(line, src), "{line}");
+        rt.tick();
+        let (mut said, mut moved) = (Vec::new(), Vec::new());
+        for o in rt.take_out() {
+            match o {
+                Out::Chat { target, line } => said.push((target, line)),
+                Out::ClientEvent { target, name, .. } if name == "admin:teleport" => moved.push(target),
+                _ => {}
+            }
+        }
+        said.sort_by_key(|s| s.0);
+        (said, moved)
+    };
+    let (said, _) = run(&mut rt, "/players", 1);
+    let lines: Vec<&str> = said.iter().map(|s| s.1.as_str()).collect();
+    assert_eq!(lines, ["admin: 2 player(s)", "admin: #1 Ana (you)", "admin: #2 Bo Peep, 50 m"]);
+    assert_eq!(run(&mut rt, "/tp bo", 1), (vec![(1, "admin: to Bo Peep".to_string())], vec![1]));
+    let (said, moved) = run(&mut rt, "/bring 2", 1);
+    assert_eq!((said.len(), moved), (2, vec![2]));
+    assert_eq!(run(&mut rt, "/announce hello all", 1), (vec![(-1, "ANNOUNCEMENT: hello all".to_string())], vec![]));
+    assert_eq!(run(&mut rt, "/tp nobody", 1), (vec![(1, "admin: no player nobody".to_string())], vec![]));
+    for line in ["/players", "/tp 1", "/bring 1", "/announce x"] {
+        let name = line.split_whitespace().next().unwrap().trim_start_matches('/');
+        let denied = format!("Access denied for command {name}.");
+        assert_eq!(run(&mut rt, line, 2), (vec![(2, denied)], vec![]), "{line}");
+    }
+    // The server window sees licenses.
+    assert!(rt.command("players", 0));
+    rt.tick();
+    let printed: Vec<Out> = rt.take_out();
+    assert!(printed.contains(&Out::Print("[admin] #2 Bo Peep, license:bb".into())), "{printed:?}");
+}
+
+/// A chat line "/name ..." of a command a resource registered goes to the scripts, not to the other
+/// players; any other line stays a chat line.
+#[test]
+fn a_resource_command_typed_in_the_chat_is_not_shown_to_the_others() {
+    use vimp_proto::blob;
+    use vimp_server::ScriptIn;
+    let mut w = World::new(Conditions::PERFECT, 23);
+    let a = w.add("Ana");
+    let b = w.add("Bo");
+    for i in [a, b] {
+        w.cl[i].send_blob(blob::KIND_HELLO_CHAT, &[]);
+    }
+    w.core.set_script_commands(["players".to_string()]);
+    w.run(2_000, |_| {});
+    w.core.take_script_in();
+    w.cl[b].blobs.clear();
+    w.cl[a].send_blob(blob::KIND_CHAT, b"/Players now");
+    w.run(2_000, |_| {});
+    let from = w.id(a);
+    assert_eq!(w.core.take_script_in(), vec![ScriptIn::Command { from, line: "/Players now".into() }]);
+    assert!(w.cl[b].blobs.is_empty(), "not a chat line");
+
+    w.cl[a].send_blob(blob::KIND_CHAT, b"/nothing");
+    w.run(2_000, |_| {});
+    assert!(w.core.take_script_in().is_empty());
+    assert!(w.cl[b].blobs.iter().any(|(kind, _)| *kind == blob::KIND_CHAT), "an unknown word is a chat line, as before");
 }

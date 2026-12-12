@@ -17,6 +17,7 @@
 mod audio;
 mod hostcfg;
 mod ini;
+mod masterlist;
 mod modguard;
 mod runtime;
 mod update;
@@ -1125,6 +1126,13 @@ fn cmd_play(ctx: &Ctx, a: &mut Args) -> ExitCode {
                     Ok(()) => {
                         ctrl::disarm();
                         guarded = true;
+                        // It runs with no window: say what it is and where it writes, so it is not a mystery
+                        // in Task Manager (docs/SECURITY.md).
+                        println!(
+                            "  vimp mods-guard (pid {}) takes the client out of the mods when the game closes, then exits; log: {}",
+                            g.pid,
+                            guard.manifest.with_file_name("mods-guard.log").display()
+                        );
                     }
                     Err(e) => println!("  {e}"),
                 },

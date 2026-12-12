@@ -21,6 +21,20 @@ if(VIMP_DIRTY)
 endif()
 add_compile_definitions(VIMP_COMMIT="${VIMP_COMMIT}")
 
+# vimp.asi's version resource (version.rc.in), from cli/Cargo.toml's version: the one the release is tagged with.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../cli/Cargo.toml" VIMP_VERSION_LINE REGEX "^version *= *\"[^\"]+\"" LIMIT_COUNT 1)
+string(REGEX REPLACE "^version *= *\"([^\"]+)\".*" "\\1" VIMP_VERSION "${VIMP_VERSION_LINE}")
+if(NOT VIMP_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+  message(FATAL_ERROR "no version in cli/Cargo.toml")
+endif()
+set(VIMP_VERSION_COMMA "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
+if(VIMP_VERSION MATCHES "-")
+  set(VIMP_VERSION_FLAGS "0x2L")  # VS_FF_PRERELEASE
+else()
+  set(VIMP_VERSION_FLAGS "0x0L")
+endif()
+configure_file(version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/gen/version.rc" @ONLY)
+
 set(VICEHOOK_DIR "" CACHE PATH "ViceHook source folder (with sdk/inc and build/Release/ViceHook.lib)")
 if(NOT EXISTS "${VICEHOOK_DIR}/sdk/inc/main.h")
   message(FATAL_ERROR "set -DVICEHOOK_DIR to the ViceHook source folder")
@@ -81,7 +95,8 @@ set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 add_subdirectory("${OPUS_DIR}" opus EXCLUDE_FROM_ALL)
 
-add_library(vimp SHARED vimp.cpp scripts.cpp nui.cpp native_prompts.cpp voice.cpp ui_fonts.rc)
+add_library(vimp SHARED vimp.cpp scripts.cpp script_sandbox.cpp nui.cpp native_prompts.cpp voice.cpp ui_fonts.rc
+            "${CMAKE_CURRENT_BINARY_DIR}/gen/version.rc")
 target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54 opus winmm)
 target_compile_options(vimp PRIVATE /W4 /EHsc /utf-8)
@@ -104,11 +119,32 @@ target_compile_options(anim_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(jitter_test jitter_test.cpp)
 target_compile_options(jitter_test PRIVATE /W4 /EHsc /utf-8)
 
+# pending_test: the game's pending vehicle table and reference pool as pending.h reads them, no game.
+add_executable(pending_test pending_test.cpp)
+target_compile_options(pending_test PRIVATE /W4 /EHsc /utf-8)
+
+# pads_test: the one-controller-per-game filter (pads.h) on this program's own XInput imports, no game.
+add_executable(pads_test pads_test.cpp)
+target_compile_options(pads_test PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(pads_test PRIVATE xinput)
+
+# arm_test: arming a copy of another player (arm.h: give, wait, draw, put away), no game.
+add_executable(arm_test arm_test.cpp)
+target_compile_options(arm_test PRIVATE /W4 /EHsc /utf-8)
+
+# outfit_test: what a player wears between games and the steps of dressing a copy (outfit.h), no game.
+add_executable(outfit_test outfit_test.cpp)
+target_compile_options(outfit_test PRIVATE /W4 /EHsc /utf-8)
+
+# combat_test: PvP decisions with no game (combat.h: whose damage a copy's drop is, health that follows, HURTs).
+add_executable(combat_test combat_test.cpp)
+target_compile_options(combat_test PRIVATE /W4 /EHsc /utf-8)
+
 # ui_preview: the in-game interface (ui_kit.h) drawn on a picture, no game (see ui_preview.cpp).
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)
 # scripts_test: the client scripts (scripts.cpp) against a real vimp-server, natives stubbed, no game.
-add_executable(scripts_test scripts_test.cpp scripts.cpp nui.cpp native_prompts.cpp voice.cpp)
+add_executable(scripts_test scripts_test.cpp scripts.cpp script_sandbox.cpp nui.cpp native_prompts.cpp voice.cpp)
 target_compile_definitions(scripts_test PRIVATE VICEHOOK_BUILDING)
 target_include_directories(scripts_test PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(scripts_test PRIVATE ws2_32 lua54 opus winmm)
@@ -118,3 +154,9 @@ target_compile_options(scripts_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(voice_test voice_test.cpp voice.cpp)
 target_link_libraries(voice_test PRIVATE ws2_32 opus winmm)
 target_compile_options(voice_test PRIVATE /W4 /EHsc /utf-8)
+
+# script_guard_test: the checks on resource names, file paths and script blobs (script_guard.h) and
+# the client scripts' Lua libraries (script_sandbox.cpp), no game, no server.
+add_executable(script_guard_test script_guard_test.cpp script_sandbox.cpp)
+target_link_libraries(script_guard_test PRIVATE lua54)
+target_compile_options(script_guard_test PRIVATE /W4 /EHsc /utf-8)

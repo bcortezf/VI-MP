@@ -1,8 +1,12 @@
-// Puts the VI:MP icon (vimp.rc, vimp.ico) into vimp.exe on Windows.
+// vimp.exe's Windows resources: icon (cli/vimp.ico, resource 1: also the window's and the taskbar's, see
+// cli/src/window.rs), application manifest (asInvoker) and VERSIONINFO. See packaging/winres.rs.
+include!("../packaging/winres.rs");
+
 fn main() {
-    println!("cargo:rerun-if-changed=vimp.rc");
-    println!("cargo:rerun-if-changed=vimp.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("vimp.rc", embed_resource::NONE).manifest_optional().unwrap();
-    }
+    winres::embed(winres::Exe {
+        file: "vimp.exe",
+        description: "VI:MP launcher (server list, host, updates)",
+        icon: Some("vimp.ico"),
+        gui: true,
+    });
 }

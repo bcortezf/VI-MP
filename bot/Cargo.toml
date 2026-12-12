@@ -1,8 +1,11 @@
 [package]
 name = "vimp-bot"
-version = "0.2.5"
+version = "0.2.7-beta.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
 vimp-proto = { path = "../proto" }
+
+[build-dependencies]
+embed-resource = "3"

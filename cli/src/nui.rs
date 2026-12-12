@@ -7,7 +7,9 @@
 //! `GetParentResourceName()` and turns `fetch`/`XMLHttpRequest` to `https://<resource>/<name>` into calls to
 //! that resource's `RegisterNUICallback`, answered over the socket.
 //!
-//! While no page holds the focus the window lets the mouse through and never takes the keyboard; when one
+//! While no page holds the focus the window lets the mouse through and never takes the keyboard (a layered
+//! window: Windows draws one only once its layer attributes are set, which tao leaves out; without them every
+//! page was invisible until one took the focus). When one
 //! does (SetNuiFocus), the window comes to the front and the page gets both; then the game gets the
 //! foreground back. It ends when the game's process does, or when the socket closes.
 //!
@@ -60,6 +62,17 @@ extern "system" {
     fn IsWindow(hwnd: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+}
+
+/// Whether the mouse goes through the window to the game. Through: tao makes the window layered
+/// (WS_EX_TRANSPARENT | WS_EX_LAYERED), and a layered window is not drawn until its attributes are set
+/// (LWA_ALPHA, opaque: the page's own transparency stays).
+fn click_through(window: &tao::window::Window, on: bool) {
+    let _ = window.set_ignore_cursor_events(on);
+    if on {
+        unsafe { SetLayeredWindowAttributes(window.hwnd() as isize, 0, 255, 2) };
+    }
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -102,7 +115,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         builder = builder.with_owner_window(game);
     }
     let window = builder.build(&event_loop).map_err(|e| format!("nui: cannot open the window: {e}"))?;
-    let _ = window.set_ignore_cursor_events(true);
+    click_through(&window, true);
 
     // The socket, read on a thread of its own.
     {
@@ -218,11 +231,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         if let (Some(res), Some(path), Some(bytes)) = (f.first(), f.get(1), f.get(2)) {
                             let res = String::from_utf8_lossy(res).to_string();
                             let path = String::from_utf8_lossy(path).replace('\\', "/");
-                            files.lock().unwrap().entry(res).or_default().insert(path, bytes.clone());
+                            if valid_resource_name(&res) && valid_file_path(&path) {
+                                files.lock().unwrap().entry(res).or_default().insert(path, bytes.clone());
+                            }
                         }
                     }
                     TO_PAGE => {
                         let (res, path) = (s(0), s(1).replace('\\', "/"));
+                        let path = path.trim_start_matches('/').to_string();
+                        if !valid_resource_name(&res) || !valid_file_path(&path) {
+                            return;
+                        }
                         pages += 1;
                         let _ = webview.evaluate_script(&format!(
                             "__vimpPage({},{})",
@@ -252,7 +271,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let _ = webview.evaluate_script(&format!("__vimpFocus({},{})", js_str(&res), on));
                         if on != focused {
                             focused = on;
-                            let _ = window.set_ignore_cursor_events(!on);
+                            click_through(&window, !on);
                             window.set_focusable(on);
                             if on {
                                 unsafe { SetForegroundWindow(window.hwnd()) };
@@ -282,6 +301,25 @@ fn send(w: &Arc<Mutex<TcpStream>>, kind: u8, fields: &[&[u8]]) {
     let mut out = (body.len() as u32).to_le_bytes().to_vec();
     out.extend_from_slice(&body);
     let _ = w.lock().unwrap().write_all(&out);
+}
+
+/// A resource name the game may send: 1 to 64 of A-Z a-z 0-9 _ - (client/script_guard.h).
+fn valid_resource_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The path of a file in a resource: relative, '/' between non-empty parts, none "." or "..", and no
+/// character a URL or Windows path could read another way (client/script_guard.h).
+fn valid_file_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 260
+        && !s.starts_with('/')
+        && s.split('/').all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && !p.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        })
 }
 
 /// A JavaScript string literal (JSON's rules, which JavaScript reads).
@@ -436,6 +474,22 @@ mod tests {
         assert_eq!(get("/menu/html/none.js").status(), 404);
         assert_eq!(get("/other/html/app.js").status(), 404);
         assert!(String::from_utf8(get("/").body().to_vec()).unwrap().contains("__vimpCall"));
+    }
+
+    #[test]
+    fn names_and_paths_from_the_game_are_checked() {
+        for ok in ["menu", "my-res_2", "A"] {
+            assert!(valid_resource_name(ok), "{ok}");
+        }
+        for bad in ["", "a.b", "../x", "a/b", "a\\b", "a:b", "a\0b", "evil.com", &"x".repeat(65)] {
+            assert!(!valid_resource_name(bad), "{bad}");
+        }
+        for ok in ["html/index.html", "__vimp_ui_page", "a b/c.js"] {
+            assert!(valid_file_path(ok), "{ok}");
+        }
+        for bad in ["", "/x", "../x", "a/../b", "a//b", "./a", "a\\b", "c:/x", "a:stream", "a\0b", "x?y"] {
+            assert!(!valid_file_path(bad), "{bad}");
+        }
     }
 
     #[test]

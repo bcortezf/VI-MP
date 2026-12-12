@@ -6,9 +6,11 @@
 //! place, and the `.old` files go at the next start. What the user made is never touched: config.ini,
 //! vimp.ini, and the server folder's files that are already there (server.cfg, resources).
 //!
-//! Std only: Windows' own curl.exe and tar.exe download and unzip, certutil.exe checks the SHA-256 that
-//! GitHub gives for the file. `auto_update` in config.ini: auto (default: install on opening the window),
-//! notify (only say so) or off.
+//! Std only: Windows' own curl.exe and tar.exe download and unzip (HTTPS only, and only release files of
+//! github.com/bcortezf/VI-MP). Nothing is installed unless its SHA-256 (worked out here, `Sha256`) matches what
+//! the release publishes: GitHub's digest of the asset and the release's SHA256SUMS.txt, which must agree
+//! when both are there; a release with neither is refused. `auto_update` in config.ini: auto (default: install
+//! on opening the window), notify (only say so) or off. See docs/SECURITY.md.
 //!
 //! Two channels (`update_channel` in config.ini, docs/UPDATES.md): stable (default) takes GitHub's latest
 //! release, which is never a pre-release (built from main); beta takes the newest release of all,
@@ -289,6 +291,8 @@ pub struct Release {
     pub size: u64,
     /// Lowercase hex, when GitHub gives it.
     pub sha256: Option<String>,
+    /// The release's SHA256SUMS.txt (tools/package-release.ps1), when it has one.
+    pub sums_url: Option<String>,
     /// A GitHub pre-release (the beta channel's).
     pub prerelease: bool,
 }
@@ -343,7 +347,12 @@ fn release_of(j: &Json) -> Result<Release, String> {
         .str("digest")
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(str::to_ascii_lowercase)
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        .filter(|h| is_hex64(h));
+    let sums_url = assets
+        .iter()
+        .find(|a| a.str("name").is_some_and(|n| n.eq_ignore_ascii_case(SUMS)))
+        .and_then(|a| a.str("browser_download_url"))
+        .map(str::to_string);
     Ok(Release {
         page: j.str("html_url").unwrap_or_default().to_string(),
         notes: j.str("body").unwrap_or_default().to_string(),
@@ -351,9 +360,67 @@ fn release_of(j: &Json) -> Result<Release, String> {
         url: zip.str("browser_download_url").ok_or("the zip has no download link")?.to_string(),
         size: zip.num("size").unwrap_or(0.0) as u64,
         sha256,
+        sums_url,
         prerelease: j.truthy("prerelease"),
         tag,
     })
+}
+
+/// The checksum list a release carries beside its zip.
+pub const SUMS: &str = "SHA256SUMS.txt";
+
+fn is_hex64(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// VIMP_UPDATE_URL is set: a test (docs/UPDATES.md), where file:// and other hosts are allowed.
+fn test_mode() -> bool {
+    std::env::var("VIMP_UPDATE_URL").is_ok_and(|u| !u.trim().is_empty())
+}
+
+/// Whether a release file may be downloaded from `url`: HTTPS from this repo's releases on github.com (GitHub
+/// then redirects to its own download host, HTTPS too: curl is told to refuse anything else). In a test
+/// (`test_mode`) any address is allowed.
+pub fn trusted_url(url: &str, test: bool) -> bool {
+    if test {
+        return true;
+    }
+    let prefix = format!("https://github.com/{REPO}/releases/download/");
+    url.len() > prefix.len() && url[..prefix.len()].eq_ignore_ascii_case(&prefix) && !url.contains("..") && !url.contains('@')
+}
+
+/// The SHA-256 for `asset` in a SHA256SUMS.txt (`<hex>  <name>`, or `<hex> *<name>`), lowercase.
+pub fn sum_for(sums: &str, asset: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, name) = l.trim().split_once(char::is_whitespace)?;
+        let name = name.trim_start().trim_start_matches('*');
+        (is_hex64(hash) && name == asset).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// The SHA-256 the download must have: GitHub's digest of the asset and the line for it in SHA256SUMS.txt.
+/// Both must agree when both are there; at least one must be. `sums` is the text of SHA256SUMS.txt if the
+/// release has one.
+pub fn expected_sha256(digest: Option<&str>, sums: Option<&str>, asset: &str) -> Result<String, String> {
+    let listed = match sums {
+        Some(text) => Some(sum_for(text, asset).ok_or_else(|| format!("{SUMS} does not list {asset}: not installed"))?),
+        None => None,
+    };
+    match (digest.map(str::to_ascii_lowercase), listed) {
+        (Some(d), Some(l)) if d != l => Err(format!("GitHub says {asset} has SHA-256 {d}, {SUMS} says {l}: not installed")),
+        (Some(d), _) => Ok(d),
+        (None, Some(l)) => Ok(l),
+        (None, None) => Err(format!("the release publishes no SHA-256 for {asset}, so it cannot be checked: not installed")),
+    }
+}
+
+/// Whether the downloaded file's SHA-256 (`have`) is the published one (`want`).
+pub fn verify(have: &str, want: &str, asset: &str) -> Result<(), String> {
+    if have.eq_ignore_ascii_case(want) {
+        Ok(())
+    } else {
+        Err(format!("the download's SHA-256 is {have}, the release says {want} for {asset}: not installed"))
+    }
 }
 
 /// Where to ask: VIMP_UPDATE_URL (another repo, or a file:// to test), else the repo's latest release
@@ -365,7 +432,7 @@ fn api_url(channel: &str) -> String {
     })
 }
 
-fn tool(name: &str) -> Command {
+pub(crate) fn tool(name: &str) -> Command {
     // System32's own, not one that happens to be first in PATH.
     let path = std::env::var_os("SystemRoot")
         .map(|r| PathBuf::from(r).join("System32").join(format!("{name}.exe")))
@@ -381,9 +448,11 @@ fn tool(name: &str) -> Command {
     c
 }
 
+/// curl.exe for one address: HTTPS only (redirects too), unless a test points elsewhere.
 fn curl(url: &str) -> Command {
+    let proto = if test_mode() { "=https,file" } else { "=https" };
     let mut c = tool("curl");
-    c.args(["-fsSL", "--proto", "=https,file", "--retry", "2", "-A"]).arg(format!("VI-MP-updater/{}", current())).arg(url);
+    c.args(["-fsSL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "-A"]).arg(format!("VI-MP-updater/{}", current())).arg(url);
     c
 }
 
@@ -415,8 +484,30 @@ fn work_dir(tag: &str) -> PathBuf {
     std::env::temp_dir().join("vimp-update").join(tag)
 }
 
-/// Downloads the release's zip; `progress(done, total)` while it comes. Checks size and SHA-256.
+/// The release's SHA256SUMS.txt, if it has one (1 MB at most).
+fn fetch_sums(rel: &Release) -> Result<Option<String>, String> {
+    let Some(url) = &rel.sums_url else { return Ok(None) };
+    if !trusted_url(url, test_mode()) {
+        return Err(format!("{SUMS} is not on {REPO}'s releases ({url}): not installed"));
+    }
+    let out = curl(url)
+        .args(["--max-time", "30", "--max-filesize", "1048576"])
+        .output()
+        .map_err(|e| format!("cannot run curl.exe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cannot download {SUMS}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// Downloads the release's zip; `progress(done, total)` while it comes. Refuses an address outside the repo's
+/// releases, then checks size and SHA-256 (`expected_sha256`): a file that does not match is deleted.
 pub fn download(rel: &Release, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
+    if !trusted_url(&rel.url, test_mode()) {
+        return Err(format!("{} is not on {REPO}'s releases ({}): not installed", rel.asset, rel.url));
+    }
+    let sums = fetch_sums(rel)?;
+    let want = expected_sha256(rel.sha256.as_deref(), sums.as_deref(), &rel.asset)?;
     let dir = work_dir(&rel.tag);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
@@ -452,25 +543,114 @@ pub fn download(rel: &Release, mut progress: impl FnMut(u64, u64)) -> Result<Pat
     let got = std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
     progress(got, rel.size.max(got));
     if rel.size > 0 && got != rel.size {
+        let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("the download is {got} bytes, GitHub says {}", rel.size));
     }
-    if let Some(want) = &rel.sha256 {
-        let have = sha256(&zip)?;
-        if &have != want {
-            return Err(format!("the download's SHA-256 is {have}, GitHub says {want}: not installed"));
-        }
+    let checked = sha256_file(&zip).and_then(|have| verify(&have, &want, &rel.asset));
+    if checked.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    Ok(zip)
+    checked.map(|()| zip)
 }
 
-/// The file's SHA-256 by certutil.exe, lowercase hex.
-fn sha256(path: &Path) -> Result<String, String> {
-    let out = tool("certutil").arg("-hashfile").arg(path).arg("SHA256").output().map_err(|e| format!("cannot run certutil.exe: {e}"))?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase())
-        .find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| "cannot check the download (certutil gave no SHA-256)".into())
+// ---- SHA-256 (FIPS 180-4), so the check needs no other program ---------------------------------------
+
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    len: usize,
+    total: u64,
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Sha256 {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buf: [0; 64],
+            len: 0,
+            total: 0,
+        }
+    }
+}
+
+impl Sha256 {
+    fn block(&mut self, b: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, c) in b.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for i in 0..64 {
+            let t1 = h
+                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)).wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (s, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let n = (64 - self.len).min(data.len());
+            self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+            self.len += n;
+            data = &data[n..];
+            if self.len == 64 {
+                let b = self.buf;
+                self.block(&b);
+                self.len = 0;
+            }
+        }
+    }
+
+    /// The digest, lowercase hex.
+    pub fn hex(mut self) -> String {
+        let bits = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.len != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bits.to_be_bytes());
+        self.h.iter().map(|w| format!("{w:08x}")).collect()
+    }
+}
+
+/// The SHA-256 of a file, lowercase hex.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut h = Sha256::default();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    Ok(h.hex())
 }
 
 /// Unzips (tar.exe reads zips) and finds the folder with vimp.exe: the zip's root or its one folder.
@@ -633,7 +813,7 @@ pub fn clean_downloads() {
 pub fn update(rel: &Release, to: &Path, mut step: impl FnMut(&str), progress: impl FnMut(u64, u64)) -> Result<Installed, String> {
     step(&format!("Downloading {} ({:.1} MB)...", rel.asset, rel.size as f64 / 1e6));
     let zip = download(rel, progress)?;
-    step(if rel.sha256.is_some() { "Checked (SHA-256). Unzipping..." } else { "Unzipping..." });
+    step("Checked (SHA-256). Unzipping...");
     let root = extract(&zip)?;
     step("Installing...");
     let done = install(&root, to)?;
@@ -824,6 +1004,95 @@ mod tests {
         put(&d, "vimp.exe", "x");
         assert_eq!(release_root(&d).unwrap(), d);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sha256_known_answers() {
+        let hex = |d: &[u8]| {
+            let mut h = Sha256::default();
+            h.update(d);
+            h.hex()
+        };
+        // FIPS 180-4 / NIST examples.
+        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(hex(&vec![b'a'; 1_000_000]), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        // Any split of the input gives the same digest (lengths around the 55/56/64-byte padding edges).
+        for n in [55usize, 56, 63, 64, 65, 119, 120, 200] {
+            let data: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let whole = hex(&data);
+            for cut in [0, 1, n / 2, n.saturating_sub(1), n] {
+                let mut h = Sha256::default();
+                h.update(&data[..cut]);
+                h.update(&data[cut..]);
+                assert_eq!(h.hex(), whole, "n {n} cut {cut}");
+            }
+        }
+        let d = tmp("sha");
+        put(&d, "f.bin", "abc");
+        assert_eq!(sha256_file(&d.join("f.bin")).unwrap(), hex(b"abc"));
+        assert!(sha256_file(&d.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn checksums_must_be_published_and_agree() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let zip = "VI-MP-v0.2.5-windows-x64.zip";
+        let sums = format!("{a}  {zip}\n\nFiles in the zip (VI-MP-v0.2.5-windows-x64/):\n\n{b}  vimp.exe\n");
+        assert_eq!(sum_for(&sums, zip).as_deref(), Some(a.as_str()));
+        assert_eq!(sum_for(&sums, "vimp.exe").as_deref(), Some(b.as_str()));
+        assert_eq!(sum_for(&format!("{}  {zip}", a.to_uppercase()), zip).as_deref(), Some(a.as_str()));
+        assert_eq!(sum_for(&format!("{a} *{zip}"), zip).as_deref(), Some(a.as_str()), "binary-mode marker");
+        assert_eq!(sum_for(&sums, "other.zip"), None);
+        assert_eq!(sum_for("xyz  VI-MP.zip", "VI-MP.zip"), None, "not a SHA-256");
+        // Both there and equal, or only one of them: that one.
+        assert_eq!(expected_sha256(Some(&a.to_uppercase()), Some(&sums), zip).unwrap(), a);
+        assert_eq!(expected_sha256(Some(&a), None, zip).unwrap(), a);
+        assert_eq!(expected_sha256(None, Some(&sums), zip).unwrap(), a);
+        // They disagree, the list leaves the zip out, or nothing is published: refused.
+        assert!(expected_sha256(Some(&b), Some(&sums), zip).unwrap_err().contains("not installed"));
+        assert!(expected_sha256(Some(&a), Some("nothing here"), zip).unwrap_err().contains("does not list"));
+        assert!(expected_sha256(None, None, zip).unwrap_err().contains("publishes no SHA-256"));
+        assert!(verify(&a, &a.to_uppercase(), zip).is_ok());
+        assert!(verify(&a, &b, zip).unwrap_err().contains("not installed"));
+    }
+
+    #[test]
+    fn downloads_only_from_the_repos_releases() {
+        let ok = format!("https://github.com/{REPO}/releases/download/v0.2.5/VI-MP-v0.2.5-windows-x64.zip");
+        assert!(trusted_url(&ok, false));
+        assert!(trusted_url(&ok.replace("bcortezf/VI-MP", "BCortezF/vi-mp"), false), "GitHub names ignore case");
+        for bad in [
+            "http://github.com/bcortezf/VI-MP/releases/download/v0.2.5/x.zip",
+            "https://github.com/someone/VI-MP/releases/download/v0.2.5/x.zip",
+            "https://github.com/bcortezf/VI-MP-fork/releases/download/v0.2.5/x.zip",
+            "https://github.com.evil.example/bcortezf/VI-MP/releases/download/v0.2.5/x.zip",
+            "https://github.com/bcortezf/VI-MP/releases/download/../../../other/x.zip",
+            "https://github.com/bcortezf/VI-MP/releases/download/",
+            "https://evil.example/x.zip",
+            "file:///C:/test/x.zip",
+        ] {
+            assert!(!trusted_url(bad, false), "{bad}");
+        }
+        // A test (VIMP_UPDATE_URL) may use file:// and its own server.
+        assert!(trusted_url("file:///C:/test/x.zip", true));
+    }
+
+    #[test]
+    fn a_release_lists_its_checksums_file() {
+        let api = r#"{"tag_name":"v0.2.5","assets":[
+            {"name":"VI-MP-v0.2.5-windows-x64.zip","size":1,"browser_download_url":"https://github.com/bcortezf/VI-MP/releases/download/v0.2.5/VI-MP-v0.2.5-windows-x64.zip"},
+            {"name":"SHA256SUMS.txt","size":1,"browser_download_url":"https://github.com/bcortezf/VI-MP/releases/download/v0.2.5/SHA256SUMS.txt"}]}"#;
+        let r = release_from(api, "stable").unwrap();
+        assert_eq!(r.sums_url.as_deref(), Some("https://github.com/bcortezf/VI-MP/releases/download/v0.2.5/SHA256SUMS.txt"));
+        assert_eq!(r.sha256, None);
+        assert_eq!(release_from(r#"{"tag_name":"v1","assets":[{"name":"a-windows-x64.zip","browser_download_url":"u"}]}"#, "stable").unwrap().sums_url, None);
     }
 
     #[test]

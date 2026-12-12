@@ -552,7 +552,8 @@ bool meleeRemote(uint16_t id, Remote& rm, uint64_t now) {
 // ---- 6. a remote car's steering and pedals ----------------------------------------------------
 // The game keeps a vehicle's controls in a store, looked up by the vehicle's id (u32 at its +0x9C). With the
 // script lock held: the vehicle object from its reference, its store, and a float per control key (a joaat << 32).
-// car_controls=1 reads ours and writes the remote copies'; car_controls=bias writes only SET_VEHICLE_STEER_BIAS.
+// Ours are read and sent (car_controls_send=1). On the copies of the others': car_controls=1 writes them all,
+// car_controls=bias writes only SET_VEHICLE_STEER_BIAS, 0 nothing.
 const GameFn kCarFns[] = {
     {0x4B40, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48}, "script lock"},
     {0x4D9DAB0, {0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF}, "script unlock"},
@@ -581,7 +582,7 @@ bool carFnsReady() {
             return false;
         }
     g_carFns = 1;
-    logf("car controls: the 7 functions match the dump (car_controls=%s)", g_cfg.carControls == 2 ? "bias" : "1");
+    logf("car controls: the 7 functions match the dump");
     return true;
 }
 
@@ -643,12 +644,23 @@ void carControlsBroken(const char* what) {
     logf("car controls: %s failed (guarded): off for this session", what);
 }
 
-// Ours, as the driver of a car with a network id: read 10 times a second, sent when they change (NODE_CONTROLS).
+// Ours, as the driver of a car with a network id: read 10 times a second, sent when they change and once a second
+// besides (NODE_CONTROLS; a copy takes them for 2 s). Whatever car_controls says: that is about the others' copies
+// here, and theirs may want ours.
 void carControlsOurs(Ped me, uint64_t now) {
-    static uint64_t last = 0, lastLog = 0;
+    static uint64_t last = 0, lastSent = 0, lastLog = 0;
     static std::vector<uint8_t> sent;
     static uint16_t sentFor = 0;
-    if (!g_cfg.carControls || g_myId < 0 || now - last < 100) return;
+    static int said = 0, slow = 0;
+    if (!said) {
+        said = 1;
+        const char* copies = g_cfg.carControls == 1 ? "1" : g_cfg.carControls == 2 ? "bias" : "0";
+        if (!g_cfg.carControlsSend)
+            logf("car controls: sending off: car_controls_send=0 (copies: car_controls=%s)", copies);
+        else if (carFnsReady())
+            logf("car controls: on (sending ours; copies: car_controls=%s)", copies);
+    }
+    if (!g_cfg.carControlsSend || g_myId < 0 || now - last < 100) return;
     last = now;
     if (!PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) return;
     Vehicle v = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
@@ -657,22 +669,30 @@ void carControlsOurs(Ped me, uint64_t now) {
     for (auto& [l, mv] : g_myVehicles)
         if (mv.veh == v) net = mv.net;
     if (!net || !carFnsReady()) return;
+    uint64_t began = nowMs();
     if (!scriptLock()) return carControlsBroken("the script lock");
     uint64_t store = carStore(v);
     anim::Controls c;
     bool ok = store && store != ~0ull && carRead(store, c);
     scriptUnlock();
+    // A read that holds the game up is worse than wheels that do not turn on the copies.
+    slow = nowMs() - began > 50 ? slow + 1 : 0;
+    if (slow >= 3) {
+        g_cfg.carControlsSend = false;
+        logf("car controls: sending off for this session: reading ours took over 50 ms 3 times in a row");
+        return;
+    }
     if (store == ~0ull) return carControlsBroken("the vehicle's store lookup");
     if (!ok) {
         if (store) carControlsBroken("reading our controls");
         return;
     }
     std::vector<uint8_t> d = anim::controlsData(c);
-    if (net == sentFor && !anim::controlsChanged(d, sent) && now - lastLog < 1000) return;
-    if (net != sentFor || anim::controlsChanged(d, sent)) {
-        pushNode(net, anim::NODE_CONTROLS, d);
+    if (net != sentFor || anim::controlsChanged(d, sent) || now - lastSent >= 1000) {
+        pushControls(net, d);
         sent = d;
         sentFor = net;
+        lastSent = now;
     }
     if (now - lastLog >= 1000) {
         lastLog = now;

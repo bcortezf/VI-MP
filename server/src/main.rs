@@ -13,7 +13,8 @@ use vimp_server::resources::{self, ServerCfg};
 use vimp_proto::blob;
 use vimp_server::manager::{self, Manager};
 use vimp_server::script::{Out, Runtime};
-use vimp_server::{ClientResource, Config, Core, ScriptIn};
+use vimp_server::bans::Bans;
+use vimp_server::{admin, ClientResource, Config, Core, ScriptIn};
 
 /// The resources' server side: the Lua runtime, and what starts and stops resources in it.
 struct Scripts {
@@ -22,6 +23,8 @@ struct Scripts {
 }
 
 const STATS_EVERY: Duration = Duration::from_secs(10);
+/// How long TempBanPlayer bans for.
+const TEMP_BAN_MINUTES: u64 = 10;
 
 fn usage() -> ! {
     eprintln!(
@@ -33,10 +36,14 @@ fn usage() -> ! {
          --name: what the server list shows. --spawn: where freeroam players start.
          --password: players must give it to join (the server list shows the server as locked).
          --cfg: a FiveM-style server.cfg (ensure/start, set/setr/sets, exec, sv_hostname, sv_maxclients,
-         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn and vimp_resources); resources come from
+         sv_password, endpoint_add_udp, and VI:MP's vimp_spawn, vimp_pvp and vimp_resources); resources come from
          --resources, else vimp_resources, else the resources folder next to it. Flags win over the cfg.
+         Public list: off by default; set sv_master 1 in the cfg to send a heartbeat to the masterlist
+         (sv_masterUrl changes where to).
          Console: start/stop/restart/ensure <resource>, refresh (set vimp_autoreload 1 in the cfg to
-         restart a resource when its files change), say <text>, the ACE commands and RegisterCommand's."
+         restart a resource when its files change), say <text>, kick <id> [reason], ban <id|identifier>
+         [minutes] [reason], unban <identifier|#n>, banlist (bans.json beside the cfg), the ACE commands and
+         RegisterCommand's."
     );
     std::process::exit(2)
 }
@@ -45,6 +52,8 @@ struct Opts {
     cfg_path: Option<String>,
     cfg: Option<ServerCfg>,
     resources: Option<String>,
+    /// The masterlist's URL, when sv_master 1 publishes the server.
+    master: Option<String>,
 }
 
 fn parse_spawn(s: &str) -> Option<[f32; 4]> {
@@ -56,7 +65,7 @@ fn parse_spawn(s: &str) -> Option<[f32; 4]> {
 }
 
 fn config() -> (String, Config, Opts) {
-    let mut o = Opts { cfg_path: None, cfg: None, resources: None };
+    let mut o = Opts { cfg_path: None, cfg: None, resources: None, master: None };
     let mut bind: Option<String> = None;
     let mut c = Config::default();
     let (mut name, mut max, mut spawn, mut password) = (None, None, None, None);
@@ -93,6 +102,12 @@ fn config() -> (String, Config, Opts) {
                 if let Some(pw) = cfg.var("sv_password").filter(|p| !p.is_empty()) {
                     c.password = Some(pw.to_string());
                 }
+                if let Some(r) = cfg.var("vimp_pvp").filter(|s| !s.trim().is_empty()) {
+                    match vimp_server::pvp::Rule::parse(r) {
+                        Some(rule) => c.pvp = rule,
+                        None => log(&format!("server.cfg: vimp_pvp {r} is not off, opt-in, on or teams: keeping {}", c.pvp.name())),
+                    }
+                }
                 if let Some(s) = cfg.var("vimp_spawn").filter(|s| !s.trim().is_empty()) {
                     match parse_spawn(s) {
                         Some(sp) => c.spawn = Some(sp),
@@ -116,6 +131,20 @@ fn config() -> (String, Config, Opts) {
                 if bind.is_none() {
                     // FXServer's endpoint_add_udp "0.0.0.0:30120": the UDP one is ours; TCP is the same port.
                     bind = cfg.endpoints.first().cloned();
+                }
+                // Off unless the owner asks: a private server must not show up in the Public tab by accident.
+                match cfg.var("sv_master").map(str::trim) {
+                    Some("1") | Some("true") => {
+                        let url = cfg.var("sv_masterUrl").map(str::trim).filter(|u| !u.is_empty());
+                        match url {
+                            Some(u) if !vimp_server::master::valid_url(u) => {
+                                log(&format!("server.cfg: sv_masterUrl {u} is not an http(s) URL: not publishing"))
+                            }
+                            u => o.master = Some(u.unwrap_or(vimp_server::master::DEFAULT_URL).to_string()),
+                        }
+                    }
+                    None | Some("") | Some("0") | Some("false") => {}
+                    Some(v) => log(&format!("server.cfg: sv_master {v} is not 0 or 1: not publishing")),
                 }
                 if o.resources.is_none() {
                     o.resources = cfg.var("vimp_resources").filter(|r| !r.trim().is_empty()).map(str::to_string);
@@ -185,6 +214,17 @@ fn load_resources(o: &Opts, core: &mut Core, public: &mut Vec<(String, String)>)
         bytes as f64 / 1024.0
     ));
     core.set_client_resources(client);
+    // rateLimiter_<name>_rate and _burst of server.cfg (FiveM's convars).
+    for (name, value) in &loaded.convars {
+        core.limits.set_convar(name, &value.0);
+    }
+    // vimp_deferral_timeout: the seconds playerConnecting has to decide.
+    if let Some(s) = loaded.convars.get("vimp_deferral_timeout").and_then(|v| v.0.trim().parse::<u64>().ok()) {
+        core.deferral_timeout_ms = s.max(1).saturating_mul(1000);
+    }
+    // With scripts running, a new player waits for their playerConnecting, and a hit for weaponDamageEvent.
+    core.ask_before_joining(true);
+    core.script_damage = true;
     let rt = Runtime::new(loaded.convars.clone());
     let mut started = Vec::new();
     let mut s = Scripts { rt, mgr: Manager::new(root.clone(), Vec::new()) };
@@ -215,9 +255,38 @@ fn handle_out(s: &mut Scripts, core: &mut Core) {
             match o {
                 Out::Print(t) => log(&t),
                 Out::ClientEvent { target, name, args } => core.trigger_client(target, &name, &args),
+                Out::LatentClientEvent { target, name, args, rate } => core.trigger_client_latent(target, &name, &args, rate),
                 Out::State { bag, key, value } => core.send_blob(-1, blob::KIND_STATE, &blob::state(&bag, &key, &value)),
                 Out::Convar { name, value } => core.send_blob(-1, blob::KIND_CONVAR, &blob::convar(&name, &value)),
-                Out::Drop { id, reason } => core.drop_player(id, &format!("dropped: {reason}")),
+                Out::Connect { id, verdict } => core.connecting(id, verdict),
+                Out::Chat { target, line } => match u16::try_from(target) {
+                    Ok(id) => core.tell(id, &line),
+                    Err(_) => core.say(&line),
+                },
+                Out::RateLimit { name, value } => {
+                    core.limits.set_convar(&name, &value);
+                }
+                Out::Drop { id, reason } => {
+                    let shown = if reason.trim().is_empty() { "Kicked by the server." } else { reason.trim() };
+                    core.put_out(id, "kicked from the server", shown, &format!("dropped: {reason}"));
+                }
+                Out::Admin { words, by, src, allowed } => {
+                    let lines = match allowed {
+                        true => admin::run(core, &words, &by),
+                        false => vec![format!("Access denied for command {}.", words[0].to_ascii_lowercase())],
+                    };
+                    for line in lines {
+                        log(&line);
+                        if src != 0 {
+                            core.tell(src, &line);
+                        }
+                    }
+                }
+                Out::TempBan { id, reason, by } => {
+                    if let Some((_, Err(e))) = core.ban_player(id, Some(TEMP_BAN_MINUTES), &reason, &by) {
+                        log(&e);
+                    }
+                }
                 Out::VoiceMuted { id, muted } => core.set_voice_muted(id, muted),
                 Out::Resource { verb, name } => manage.push((verb, name)),
             }
@@ -244,8 +313,12 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
     let ins = core.take_script_in();
     let Some(s) = scripts else {
         for i in ins {
-            if let ScriptIn::ScriptsReady { id } = i {
-                core.send_resources(id);
+            match i {
+                ScriptIn::ScriptsReady { id } => core.send_resources(id),
+                // With no scripts there are no access lists: no player may.
+                ScriptIn::Command { from, .. } => core.tell(from, "Access denied: this server has no admins."),
+                ScriptIn::WeaponDamage { from, target, damage, weapon } => core.deliver_hurt(from, target, damage, weapon),
+                _ => {}
             }
         }
         return;
@@ -253,10 +326,12 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
     for i in ins {
         let rt = &mut s.rt;
         match i {
-            ScriptIn::Joined { id, name } => {
+            ScriptIn::Connecting { id, name, endpoint, license } => rt.player_connecting(id, &name, &endpoint, license.as_deref()),
+            ScriptIn::ConnectingGone { id } => rt.connecting_gone(id),
+            ScriptIn::Joined { id, name, old } => {
                 let ep = core.player_addr(id).map(|a| a.to_string()).unwrap_or_default();
                 let lic = core.player_license(id).map(str::to_string);
-                rt.player_joined(id, &name, &ep, lic.as_deref());
+                rt.player_joined_from(old, id, &name, &ep, lic.as_deref());
             }
             ScriptIn::Dropped { id, reason } => rt.player_dropped(id, &reason),
             ScriptIn::ScriptsReady { id } => {
@@ -271,6 +346,16 @@ fn handle_in(scripts: Option<&mut Scripts>, core: &mut Core) {
             }
             ScriptIn::Event { from, name, args } => rt.net_event(from, &name, &args),
             ScriptIn::State { from, bag, key, value } => rt.client_state(from, &bag, &key, value),
+            ScriptIn::Command { from, line } => {
+                rt.command(&line, from);
+            }
+            ScriptIn::WeaponDamage { from, target, damage, weapon } => {
+                if rt.weapon_damage_event(from, target, damage, weapon) {
+                    core.hurt_canceled();
+                } else {
+                    core.deliver_hurt(from, target, damage, weapon);
+                }
+            }
         }
         handle_out(s, core);
     }
@@ -297,11 +382,35 @@ fn main() {
         cfg.max,
         if cfg.password.is_some() { ", password" } else { "" }
     ));
+    log(&format!(
+        "pvp: rule {} (vimp_pvp); hits capped at {} damage, {}/s, {} m; /passive, /pvp, /pvp status{}",
+        cfg.pvp.name(),
+        vimp_server::combat::DAMAGE_CAP,
+        vimp_server::combat::HIT_RATE,
+        vimp_server::combat::HIT_RANGE_M,
+        if cfg.pvp == vimp_server::pvp::Rule::Teams { ", /team N" } else { "" }
+    ));
     let start = Instant::now();
     let ms = || start.elapsed().as_millis() as u64;
     let cfg_max = cfg.max;
+    let server_name = cfg.name.clone();
+    let locked = cfg.password.is_some();
+    let port = bind.parse::<std::net::SocketAddr>().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let tick_hz = cfg.tick_hz;
     let mut core = Core::new(cfg);
+    core.set_unix_time(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+    // bans.json beside server.cfg. One that cannot be read stops the server: an empty list written
+    // over it would lose every ban.
+    if let Some(p) = &opts.cfg_path {
+        let path = std::path::Path::new(p).parent().unwrap_or(std::path::Path::new(".")).join("bans.json");
+        match Bans::load(&path) {
+            Ok(b) => core.set_bans(b),
+            Err(e) => {
+                log(&format!("bans: {e}"));
+                std::process::exit(1)
+            }
+        }
+    }
     let max = cfg_max;
     let mut public: Vec<(String, String)> = Vec::new();
     let mut rt = load_resources(&opts, &mut core, &mut public);
@@ -310,6 +419,19 @@ fn main() {
         Ok(h) => Some(h),
         Err(e) => {
             log(&format!("http: cannot listen on tcp {bind}: {e} (no info.json)"));
+            None
+        }
+    };
+    let mut master = match &opts.master {
+        Some(url) => {
+            if bind.starts_with("127.") || bind.starts_with("localhost") {
+                log(&format!("masterlist: sv_master 1, but the server listens on {bind} only: players elsewhere cannot join (bind 0.0.0.0)"));
+            }
+            log(&format!("masterlist: publishing to {url} every {} s", vimp_server::master::INTERVAL.as_secs()));
+            Some(vimp_server::master::Master::new(url, Instant::now()))
+        }
+        None => {
+            log("masterlist: off (set sv_master 1 in server.cfg to be listed)");
             None
         }
     };
@@ -358,7 +480,14 @@ fn main() {
                 continue;
             }
             let Some(s) = rt.as_mut() else {
-                log(&format!("unknown command: {line} (resource commands need --cfg)"));
+                let words = resources::words(line);
+                if words.first().is_some_and(|w| admin::COMMANDS.contains(&w.to_ascii_lowercase().as_str())) {
+                    for l in admin::run(&mut core, &words, "console") {
+                        log(&l);
+                    }
+                } else {
+                    log(&format!("unknown command: {line} (resource commands need --cfg)"));
+                }
                 continue;
             };
             if !s.rt.command(line, 0) {
@@ -367,6 +496,19 @@ fn main() {
             handle_out(s, &mut core);
         }
         let now = Instant::now();
+        if let Some(m) = master.as_mut() {
+            let line = m.poll(now, || vimp_server::master::Heartbeat {
+                name: server_name.clone(),
+                port,
+                players: core.player_ids().len(),
+                max_players: max,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                locked,
+            });
+            if let Some(l) = line {
+                log(&l);
+            }
+        }
         if let Some(s) = rt.as_mut() {
             let lines = s.mgr.poll(&mut s.rt, &mut core, now);
             for l in &lines {
@@ -383,6 +525,7 @@ fn main() {
                 }
                 s.rt.tick();
                 handle_out(s, &mut core);
+                core.set_script_commands(s.rt.command_names());
             }
             core.step(ms());
             next_tick += period;

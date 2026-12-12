@@ -14,7 +14,7 @@ from [FIVEM-NATIVES.md](FIVEM-NATIVES.md), which `tools/compat_report.py` genera
 | Lua (server and client) | CfxLua, FiveM's own Lua: its syntax and native vectors. Runs pma-voice unchanged | Done. Matrices and the `glm` library are left out |
 | JavaScript | None | Possible, expensive. It blocks the most resources (oxmysql, txAdmin) |
 | C# | None | Possible in theory. Not for now |
-| Events | The basics | Fully possible. Missing: `playerConnecting` with deferrals, resource and game events |
+| Events | The basics, `playerConnecting` with deferrals | Fully possible. Missing: resource and game events |
 | Exports | Done between Lua resources | Fully possible, including the `__cfx_export_` scheme bridges use |
 | Game natives | 1501 by name | Partial forever: GTA VI shares only 26 % of GTA V's names |
 | FiveM's own functions | 122 of 388 | Those that do not depend on the game are possible. Entity ones depend on sync |
@@ -52,8 +52,8 @@ copied.
 
 **Exists.** CfxLua (FiveM's Lua 5.4) on the server (mlua) and in `vimp.asi`, one state per resource, with the same prelude
 (`server/src/prelude.lua`). Threads (`CreateThread`, `Wait`, `SetTimeout`), basic promises, `Citizen.Await`,
-`Citizen.InvokeNative` with its result markers, `msgpack`, `json`, vectors as tables, `` `hash` `` literals and
-`debug`.
+`Citizen.InvokeNative` with its result markers and pointer values, `msgpack`, `json`, vectors as tables,
+`` `hash` `` literals and `debug.traceback`.
 
 **Possible and clear.**
 
@@ -79,6 +79,39 @@ use that syntax. Decided 2026-12-10; this is how it was done:
 extensions 20 to 23), `json.encode` writes them as an `{x, y, z}` object, and the client's natives take and return
 them. mlua does not know the type, so the server asks the prelude for the numbers (`__vimp_vecparts`). Matrices and
 the `glm` library are left out.
+
+### What client scripts can reach
+
+Client scripts come from the server a player joins, so `vimp.asi` treats them, and everything the server sends
+for them, as untrusted.
+
+- **Libraries** (`client/script_sandbox.cpp`): base, `coroutine`, `table`, `string`, `math`, `utf8`; `os` with
+  only `clock`, `date`, `time` and `difftime`; `debug` with only `traceback`. No `io`, `package`, `require`,
+  `dofile`, `loadfile`, `string.dump` or FFI. `load` reads text only: a binary chunk is refused whatever mode is
+  asked for.
+- **Names and paths** (`client/script_guard.h`): a resource name is 1 to 64 of `A-Z a-z 0-9 _ -` and not a
+  Windows device name (`CON`, `NUL`, `COM1`...); a blob with any other name is dropped (and said once in
+  `vimp.log`). The path of a file in a resource is relative, `/`-separated, with no empty, `.` or `..` part, no
+  `\`, `:`, control characters or device names; such a file is left out, and so is a `ui_page` that is not such a
+  path. The one file the client writes for scripts, `vimp-kvp-<resource>.txt` (`SetResourceKvp`), is checked
+  again after its path is resolved: it must stay in the data folder. `vimp nui` checks names and paths again.
+- **`scripts=0`** in `vimp.ini`: the client does not ask for scripts, and any script blob the server sends anyway
+  (files, start, stop, events, state, convars) is ignored, both in `vimp.cpp` and in the script host.
+- **Natives.** `Citizen.InvokeNative` calls only natives in the client's table (`natives_fivem.inc`), with the
+  table's argument types; an unknown id is an error. The table types an argument as int, hash, float, bool,
+  entity, vector3 or *any*, and *any* may be a value, a string or a pointer: the table cannot say which. So for
+  *any*, a pointer is only one the client made itself: a string (copied into a buffer of its own first, with spare
+  room) or `Citizen.PointerValueInt()`, `PointerValueIntInitialized(v)`, `PointerValueFloat()`,
+  `PointerValueFloatInitialized(v)` or `PointerValueVector()`, whose values after the call come back as extra
+  results, as in FiveM. A plain integer is a value, cut to its low 32 bits, as the game's script values are. A
+  string result (`Citizen.ResultAsString()` on an *any* result) is read only from committed, readable memory, at
+  most 4 KB.
+
+  **Limits.** Cutting integers to 32 bits keeps a script from naming addresses above 4 GB (where the game's image is
+  loaded), but an address below 4 GB can still be passed to a native that takes a pointer typed
+  *any*, and a native's *any* result is still given to the script as a number (which can be an address). A
+  native that writes through a pointer more than a string's spare room (64 bytes) can still write past it. Which
+  natives take pointers is not in the table; typing them there would close this.
 
 ### JavaScript
 
@@ -106,17 +139,17 @@ it is a lot of work and most resources today are Lua.
 
 **Exists.** `AddEventHandler`, `RemoveEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerClientEvent` (to
 one, or to all with -1), `TriggerServerEvent`, network event protection, `source`, `GetInvokingResource`,
-`CancelEvent`, `WasEventCanceled`, and the events `playerJoining`, `playerDropped`, `onResourceStart` and
+`CancelEvent`, `WasEventCanceled`, latent events (`TriggerLatentClientEvent`, `TriggerLatentServerEvent`: in
+pieces at a rate, `docs/PROTOCOL.md`), the limits on events from clients (`netEvent`, `netEventFlood`,
+`netEventSize`, with their convars), and the events `playerJoining`, `playerDropped`, `onResourceStart` and
 `onServerResourceStart`.
 
 **Possible and clear.**
 
 | Missing | Note |
 |---|---|
-| `playerConnecting(name, setKickReason, deferrals)` | With `deferrals.defer/update/done/presentCard/handover`. This is where servers do whitelists and bans. It needs a connection step before entering the game. `presentCard` (adaptive cards) depends on the launcher UI |
+| `presentCard` in `playerConnecting` | VI:MP shows a card's text and never calls its callback. Drawing Adaptive Cards depends on the launcher UI |
 | `onResourceStarting`, `onResourceListRefresh` | `onResourceStop`, `onServerResourceStop`, `onClientResourceStart` and `onClientResourceStop` run |
-| Latent events (`TriggerLatentClientEvent`) | An alias today. Splitting and rate limiting are missing |
-| Size and rate limits for network events | Server protection |
 | `playerEnteredScope`, `playerLeftScope` | The server already filters by distance (300 m): it only has to emit the event |
 | `rconCommand`, `__cfx_internal:commandFallback` | The second is what the `chat` resource uses for unknown commands |
 
@@ -306,7 +339,9 @@ the console commands `restart`, `ensure`, `start`, `stop` and `refresh` (also th
 - `loadscreen`: depends on NUI.
 - FiveM's system resources (`sessionmanager`, `spawnmanager`, `mapmanager`, `chat`, `hardcap`, `baseevents`) come
   from `cfx-server-data`. Their licence has to be checked. Several resources require them as a dependency
-  (`spawnmanager` above all), so VI:MP needs its own versions.
+  (`spawnmanager` above all), so VI:MP needs its own versions. VI:MP now ships `sessionmanager`, `spawnmanager`
+  and `hardcap`, adapted from vimp (gecko-vimp), GPL-3.0-or-later (`docs/RESOURCES.md`); `chat` is part of VI:MP.
+  `mapmanager` and `baseevents` are missing.
 
 **Decided (2026-12-10).** `GetGameName()` answers `fivem`, as in FiveM, so that resources that check it run
 unchanged. `IsVimp()` answers `true` for those who want to tell the difference.
@@ -463,7 +498,7 @@ Tested with `cargo test`, the pma-voice server with a bot joining radio 5, and t
 ## Proposed order
 
 1. Manifest as real Lua, `@resource/file` (hot stop of resources: done).
-2. `playerConnecting` with deferrals (the `license:` identifier is done).
+2. `playerConnecting` with deferrals: done (`docs/RESOURCES.md`).
 3. The server's entity registry, network identifiers and routing buckets.
 4. CfxLua with native vectors: done.
 5. Native `oxmysql` and `PerformHttpRequest`.

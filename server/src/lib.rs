@@ -7,20 +7,28 @@
 //! nodes that change and the events that happen. It simulates nothing.
 
 pub mod ace;
+pub mod admin;
+pub mod bans;
+pub mod combat;
+pub mod deferral;
 pub mod http;
 pub mod ident;
 pub mod luaval;
 pub mod manager;
+pub mod master;
+pub mod pvp;
+pub mod ratelimit;
 pub mod resources;
 pub mod script;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use vimp_proto::blob;
+use vimp_proto::{blob, latent};
 use vimp_proto::{
-    newer16, read_info_request, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
-    DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
+    newer16, read_info_request, read_shot, read_vehicle, Item, Moved, Msg, Pose, RelRecv, RelSend, ServerInfo, DEFAULT_RANGE,
+    DEFAULT_TICK_HZ, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, MAX_RANGE, MAX_TICK_HZ, MIN_RANGE, MIN_TICK_HZ, NODE_IDENTITY,
     NODE_VEHICLE, RANGE_HYSTERESIS, VA_MUTED, VERSION, VF_PROXIMITY,
 };
 
@@ -31,6 +39,24 @@ pub const TIMEOUT_MS: u64 = 20_000;
 pub const RECONNECTED: &str = "reconnecting";
 /// Session numbers of earlier starts remembered per address (a HELLO with one of them is ignored).
 pub const REPLACED_KEPT: usize = 4;
+/// How long a kicked player's PINGs are answered with REFUSE again, in case the first was lost.
+pub const KICKED_MEMORY_MS: u64 = 30_000;
+
+/// A player just put out: its REFUSE, and the session it was for.
+struct Kicked {
+    session: Option<u64>,
+    refuse: Vec<u8>,
+    until: u64,
+}
+
+/// What the ban list may know a client by, as GetPlayerIdentifiers gives them: `license:` of its
+/// install key, `vimp:<name>` and `ip:`.
+fn identifiers_of(from: SocketAddr, name: &str, license: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = license.iter().map(|l| format!("license:{l}")).collect();
+    v.push(format!("vimp:{name}"));
+    v.push(format!("ip:{}", from.ip()));
+    v
+}
 /// Entries per snapshot datagram (43 bytes each: under 1200 bytes).
 pub const PER_PACKET: usize = 27;
 /// Entities a player may claim besides its own.
@@ -72,6 +98,8 @@ pub struct Config {
     pub spawn: Option<[f32; 4]>,
     /// sv_password: players must send it in their HELLO to join. None or empty: anyone joins.
     pub password: Option<String>,
+    /// vimp_pvp: who may hurt whom (`pvp`).
+    pub pvp: pvp::Rule,
 }
 
 impl Default for Config {
@@ -84,6 +112,7 @@ impl Default for Config {
             name: "VI:MP".into(),
             spawn: None,
             password: None,
+            pvp: pvp::Rule::default(),
         }
     }
 }
@@ -118,6 +147,10 @@ struct Player {
     sees: HashSet<u16>,
     /// Pieces of the blob this player is sending.
     asm: blob::Asm,
+    /// It said it puts latent events back together (HELLO_LATENT): it is sent them in pieces.
+    latent: bool,
+    latent_out: latent::Outbox,
+    latent_in: latent::Inbox,
     /// It said it runs scripts (HELLO_SCRIPTS): it may be sent blobs.
     scripts: bool,
     /// It said it shows chat (HELLO_CHAT): it is sent chat lines.
@@ -144,13 +177,22 @@ struct Player {
     /// The session numbers this address had before (replaced by a newer start), the newest last: a HELLO with
     /// one of them is a late copy from an earlier start and is ignored.
     replaced: Vec<u64>,
+    /// It said it reports hits and takes hurts (HELLO_COMBAT): its hits are taken and it is sent KIND_HURT.
+    combat: bool,
+    /// Its SHOOT events and HITs, rate limited (`combat`).
+    shots: combat::Bucket,
+    hits: combat::Bucket,
 }
 
 /// What happened, for the script runtime to take (`Core::take_script_in`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptIn {
-    /// A player joined (FiveM: playerJoining).
-    Joined { id: u16, name: String },
+    /// A player said HELLO and waits to be let in (FiveM: playerConnecting). `id` is temporary.
+    Connecting { id: u16, name: String, endpoint: String, license: Option<String> },
+    /// A connecting player will not join: it was refused, left or took too long.
+    ConnectingGone { id: u16 },
+    /// A player joined (FiveM: playerJoining). `old`: the id it was connecting with.
+    Joined { id: u16, name: String, old: Option<u16> },
     /// A player left (FiveM: playerDropped).
     Dropped { id: u16, reason: String },
     /// A player's vimp.asi runs scripts: send it the replicated convars and state, then
@@ -160,6 +202,11 @@ pub enum ScriptIn {
     Event { from: u16, name: String, args: Vec<u8> },
     /// A player set a state bag key (LocalPlayer.state:set(k, v, true)).
     State { from: u16, bag: String, key: String, value: Vec<u8> },
+    /// A chat line that is one of the server's own commands (`admin::COMMANDS`): "/ban 3 10 rude".
+    Command { from: u16, line: String },
+    /// A hit that passed the caps and the PvP rule, for the scripts' weaponDamageEvent (FiveM: cancelable).
+    /// Delivered with `Core::deliver_hurt` unless a handler cancelled it.
+    WeaponDamage { from: u16, target: u16, damage: u16, weapon: u64 },
 }
 
 /// One file each client gets: (resource, path, bytes).
@@ -258,10 +305,35 @@ pub struct Core {
     script_in: Vec<ScriptIn>,
     /// The time of the datagram or tick being handled.
     now: u64,
+    /// The unix time (seconds) when the server's clock was 0: bans end at a date.
+    unix_at_zero: u64,
+    bans: bans::Bans,
+    /// How many events each client may send.
+    pub limits: ratelimit::EventLimits,
+    kicked: HashMap<SocketAddr, Kicked>,
+    /// New players are asked about before they join (see `deferral`).
+    ask: bool,
+    pending: BTreeMap<u16, deferral::Pending>,
+    next_temp: u16,
+    /// How long the scripts have to decide about a connecting player.
+    pub deferral_timeout_ms: u64,
+    /// Who may hurt whom, and each player's passive mode.
+    pub pvp: pvp::Pvp,
+    /// What became of shots and hits.
+    pub combat: combat::CombatStats,
+    /// Scripts run: a hit goes to them first (ScriptIn::WeaponDamage) and is delivered by the caller.
+    pub script_damage: bool,
+    /// The commands the server scripts registered (lower case): a chat line "/name ..." of one of
+    /// these is run, not shown.
+    script_commands: HashSet<String>,
+    /// The combat counters last logged.
+    combat_logged: (combat::CombatStats, pvp::PvpStats),
+    combat_log_at: u64,
 }
 
 impl Core {
     pub fn new(cfg: Config) -> Core {
+        let cfg_pvp = cfg.pvp;
         Core {
             cfg,
             players: BTreeMap::new(),
@@ -274,6 +346,150 @@ impl Core {
             client_resources: Vec::new(),
             script_in: Vec::new(),
             now: 0,
+            unix_at_zero: 0,
+            bans: bans::Bans::default(),
+            limits: ratelimit::EventLimits::default(),
+            kicked: HashMap::new(),
+            ask: false,
+            pending: BTreeMap::new(),
+            next_temp: deferral::TEMP_IDS,
+            deferral_timeout_ms: deferral::DEFERRAL_TIMEOUT_MS,
+            pvp: pvp::Pvp::new(cfg_pvp),
+            combat: combat::CombatStats::default(),
+            script_damage: false,
+            script_commands: HashSet::new(),
+            combat_logged: Default::default(),
+            combat_log_at: 0,
+        }
+    }
+
+    /// Tells the date: the unix time, in seconds, at which the clock passed to on_datagram and step was 0.
+    pub fn set_unix_time(&mut self, at_zero: u64) {
+        self.unix_at_zero = at_zero;
+    }
+
+    pub fn unix_time(&self) -> u64 {
+        self.unix_at_zero + self.now / 1000
+    }
+
+    pub fn set_bans(&mut self, bans: bans::Bans) {
+        self.bans = bans;
+    }
+
+    pub fn bans(&self) -> &bans::Bans {
+        &self.bans
+    }
+
+    /// Puts a player out with `reason` (it is shown on its screen). False: no such player.
+    pub fn kick(&mut self, id: u16, reason: &str) -> bool {
+        let reason = reason.trim();
+        let (short, full) = match reason {
+            "" => ("kicked from the server", "Kicked by the server.".to_string()),
+            r => ("kicked from the server", format!("Kicked: {r}")),
+        };
+        self.put_out(id, short, &full, &full)
+    }
+
+    /// REFUSE to a player and drop it; `why` is for the log and playerDropped.
+    pub fn put_out(&mut self, id: u16, short: &str, full: &str, why: &str) -> bool {
+        if id >= deferral::TEMP_IDS {
+            return self.refuse_connecting(id, full);
+        }
+        let Some(p) = self.players.get(&id) else { return false };
+        let (to, session) = (p.addr, p.session);
+        let refuse = Msg::refuse_with_text(short, full);
+        self.out.push((to, refuse.clone()));
+        self.kicked.insert(to, Kicked { session, refuse, until: self.now + KICKED_MEMORY_MS });
+        self.drop_player(id, why);
+        true
+    }
+
+    fn banned_refusal(ban: &bans::Ban) -> (String, String) {
+        let short = match ban.expires {
+            // "banned until 12-11 15:00 UTC": what fits the 32 bytes an older client reads.
+            Some(e) => format!("banned until {}", &bans::utc(e)[5..]),
+            None => "banned from this server".to_string(),
+        };
+        (short, format!("Banned ({}): {}", ban.until(), ban.reason))
+    }
+
+    /// The name, license and address of a player, joined or still connecting.
+    fn known(&self, id: u16) -> Option<(&str, Option<&str>, SocketAddr)> {
+        match self.players.get(&id) {
+            Some(p) => Some((&p.name, p.license.as_deref(), p.addr)),
+            None => self.pending.get(&id).map(|p| (p.name.as_str(), p.license.as_deref(), p.addr)),
+        }
+    }
+
+    /// The name of a player, joined or still connecting (what `kick` and `ban` take an id of).
+    pub fn known_name(&self, id: u16) -> Option<&str> {
+        self.known(id).map(|k| k.0)
+    }
+
+    /// Everyone in whom a ban just made, put out.
+    fn put_out_banned(&mut self, ban: &bans::Ban) {
+        let now = self.unix_time();
+        let hit: Vec<u16> = self
+            .players
+            .keys()
+            .chain(self.pending.keys())
+            .copied()
+            .filter(|&id| {
+                self.known(id).is_some_and(|(name, license, addr)| {
+                    let ids = identifiers_of(addr, name, license);
+                    ban.active(now) && ids.iter().filter_map(|i| bans::clean_identifier(i)).any(|i| ban.identifiers.contains(&i))
+                })
+            })
+            .collect();
+        let (short, full) = Self::banned_refusal(ban);
+        for id in hit {
+            self.put_out(id, &short, &full, &full);
+        }
+    }
+
+    /// Bans player `id` for `minutes` (None or 0: permanently) by its license and address, and puts
+    /// it out. None: no such player. The Result says whether the list could be saved.
+    pub fn ban_player(&mut self, id: u16, minutes: Option<u64>, reason: &str, by: &str) -> Option<(bans::Ban, Result<(), String>)> {
+        let (name, license, addr) = self.known(id)?;
+        let name = name.to_string();
+        let mut ids: Vec<String> = license.iter().map(|l| format!("license:{l}")).collect();
+        // Not this computer's own address: that would lock the host out of their own server.
+        if !addr.ip().is_loopback() {
+            ids.push(format!("ip:{}", addr.ip()));
+        }
+        if ids.is_empty() {
+            ids.push(format!("vimp:{name}"));
+        }
+        let now = self.unix_time();
+        let (ban, saved) = self.bans.add(&ids, &name, reason, by, minutes, now);
+        self.log.push(format!("ban #{}: {name} (id {id}) {} by {by}: {}", ban.id, ban.until(), ban.reason));
+        // The player named, even when another ban rule would not match it, and whoever else it does.
+        let (short, full) = Self::banned_refusal(&ban);
+        self.put_out(id, &short, &full, &full);
+        self.put_out_banned(&ban);
+        Some((ban, saved))
+    }
+
+    /// Bans an identifier (`license:..`, `ip:..`, `vimp:..`), and puts out whoever has it.
+    pub fn ban_identifier(&mut self, identifier: &str, minutes: Option<u64>, reason: &str, by: &str) -> Option<(bans::Ban, Result<(), String>)> {
+        let id = bans::clean_identifier(identifier)?;
+        let now = self.unix_time();
+        let (ban, saved) = self.bans.add(&[id], "", reason, by, minutes, now);
+        self.log.push(format!("ban #{}: {identifier} {} by {by}: {}", ban.id, ban.until(), ban.reason));
+        self.put_out_banned(&ban);
+        Some((ban, saved))
+    }
+
+    /// Lifts ban `#n`, or every ban of an identifier; how many.
+    pub fn unban(&mut self, what: &str) -> Result<usize, String> {
+        let now = self.unix_time();
+        self.bans.remove(what, now)
+    }
+
+    /// A line from the server to one player's chat.
+    pub fn tell(&mut self, id: u16, line: &str) {
+        if let Some(line) = blob::clean_chat(line.as_bytes()) {
+            self.chat_to(id, 0, "", &line);
         }
     }
 
@@ -340,6 +556,32 @@ impl Core {
         self.send_blob(target, blob::KIND_EVENT, &blob::event(name, args));
     }
 
+    /// TriggerLatentClientEvent: as `trigger_client`, in pieces at `rate` bytes a second (0 or less:
+    /// the default). A client that does not put pieces together gets it at once.
+    pub fn trigger_client_latent(&mut self, target: i32, name: &str, args: &[u8], rate: i64) {
+        let body = Arc::new(blob::event(name, args));
+        if body.len() > blob::MAX_BLOB {
+            self.say(&format!("latent event {name} not sent: {} bytes, the most is {}", body.len(), blob::MAX_BLOB));
+            return;
+        }
+        let mut full = Vec::new();
+        for (&id, p) in self.players.iter_mut() {
+            if !p.scripts || (target >= 0 && target != id as i32) {
+                continue;
+            }
+            if !p.latent {
+                for it in blob::split(blob::KIND_EVENT, &body) {
+                    p.tx.push(it);
+                }
+            } else if !p.latent_out.push(body.clone(), rate) {
+                full.push(id);
+            }
+        }
+        for id in full {
+            self.say(&format!("latent event {name} not sent to player {id}: too much is waiting to go to them"));
+        }
+    }
+
     /// A blob to player `target` (-1: every player that runs scripts), if it runs scripts.
     pub fn send_blob(&mut self, target: i32, kind: u8, body: &[u8]) {
         for (&id, p) in self.players.iter_mut() {
@@ -385,7 +627,7 @@ impl Core {
     /// Network ids are shared by players and entities: a player's entity has its id.
     fn free_id(&mut self) -> u16 {
         loop {
-            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.next_id = if self.next_id >= deferral::TEMP_IDS - 1 { 1 } else { self.next_id + 1 };
             if !self.entities.contains_key(&self.next_id) && !self.players.contains_key(&self.next_id) {
                 return self.next_id;
             }
@@ -422,6 +664,33 @@ impl Core {
         if let Some(p) = id.and_then(|id| self.players.get_mut(&id)) {
             p.last_seen = now;
         }
+        // A player put out a moment ago: say it again, in case the first REFUSE was lost.
+        if id.is_none() {
+            if let Some(k) = self.kicked.get(&from) {
+                let again = match &m {
+                    Msg::Ping { .. } => true,
+                    Msg::Hello { .. } => Msg::hello_session(b) == k.session,
+                    _ => false,
+                };
+                if again {
+                    self.out.push((from, k.refuse.clone()));
+                    if matches!(m, Msg::Hello { .. }) {
+                        return;
+                    }
+                } else if matches!(m, Msg::Hello { .. }) {
+                    self.kicked.remove(&from);
+                }
+            }
+        }
+        // Another HELLO of one still connecting, or its goodbye.
+        let mut replaced = Vec::new();
+        if let (None, Some(waiting)) = (id, self.pending_at(from)) {
+            match m {
+                Msg::Hello { .. } if self.hello_while_connecting(waiting, Msg::hello_session(b), &mut replaced, now) => return,
+                Msg::Bye => return self.cancel_connecting(waiting, "left"),
+                _ => {}
+            }
+        }
         match (m, id) {
             (Msg::Hello { name, .. }, None) => {
                 // An empty one is none: a client that sends its session number sends a password field always.
@@ -432,7 +701,7 @@ impl Core {
                     self.send(from, &Msg::Refuse { reason: why.into() });
                     return;
                 }
-                self.join(from, name, key, Msg::hello_session(b), now)
+                self.join(from, name, key, Msg::hello_session(b), replaced, now)
             }
             // A late HELLO of an earlier start (one this session replaced): not ours to answer.
             (Msg::Hello { .. }, Some(id))
@@ -451,10 +720,7 @@ impl Core {
                     replaced.drain(..replaced.len() - REPLACED_KEPT);
                 }
                 self.drop_player(id, RECONNECTED);
-                self.join(from, name, key, Msg::hello_session(b), now);
-                if let Some(p) = self.by_addr.get(&from).and_then(|nid| self.players.get_mut(nid)) {
-                    p.replaced = replaced;
-                }
+                self.join(from, name, key, Msg::hello_session(b), replaced, now);
             }
             // Our WELCOME was lost, or a repeated HELLO of this start came late: say it again.
             (Msg::Hello { .. }, Some(id)) => self.welcome(from, id, now),
@@ -589,21 +855,44 @@ impl Core {
         }
     }
 
-    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, session: Option<u64>, now: u64) {
+    /// True, and the client told, if a ban keeps it out.
+    fn refuse_banned(&mut self, from: SocketAddr, name: &str, license: Option<&str>) -> bool {
+        let Some(ban) = self.bans.find(&identifiers_of(from, name, license), self.unix_time()) else { return false };
+        let (short, full) = Self::banned_refusal(ban);
+        self.log.push(format!("refused {from} ({name}): banned (#{})", ban.id));
+        self.out.push((from, Msg::refuse_with_text(&short, &full)));
+        true
+    }
+
+    /// A new client's HELLO, past the password: refused, kept connecting, or in.
+    fn join(&mut self, from: SocketAddr, name: String, key: Option<String>, session: Option<u64>, replaced: Vec<u64>, now: u64) {
         let license = key.map(|k| ident::license(&k));
+        let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
+        if self.refuse_banned(from, &name, license.as_deref()) {
+            return;
+        }
+        // Not "server full" yet: a resource may keep a queue with deferrals.
+        if self.ask {
+            return self.hold(from, name, license, session, replaced, now);
+        }
+        self.enter(from, name, license, session, replaced, None, now);
+    }
+
+    /// The player is in (WELCOME), unless the server is full.
+    #[allow(clippy::too_many_arguments)]
+    fn enter(&mut self, from: SocketAddr, name: String, license: Option<String>, session: Option<u64>, replaced: Vec<u64>, old: Option<u16>, now: u64) {
         // Coming back after a crash or a lost connection: the old session would linger until it times
         // out (TIMEOUT_MS), as a frozen copy that also takes a slot. FiveM drops it at once
         // ("Reconnecting"); so do we. Same install key AND same name, so two games on one PC (one
         // install, two names) do not throw each other out.
         if let Some(lic) = license.as_deref() {
-            let trimmed = name.trim();
-            let old: Vec<u16> = self
+            let ghosts: Vec<u16> = self
                 .players
                 .iter()
-                .filter(|(_, p)| p.addr != from && p.license.as_deref() == Some(lic) && p.name.eq_ignore_ascii_case(trimmed))
+                .filter(|(_, p)| p.addr != from && p.license.as_deref() == Some(lic) && p.name.eq_ignore_ascii_case(&name))
                 .map(|(&id, _)| id)
                 .collect();
-            for id in old {
+            for id in ghosts {
                 self.drop_player(id, RECONNECTED);
             }
         }
@@ -611,7 +900,6 @@ impl Core {
             self.send(from, &Msg::Refuse { reason: "server full".into() });
             return;
         }
-        let name = if name.trim().is_empty() { "player".to_string() } else { name.trim().to_string() };
         let id = self.free_id();
         self.log.push(format!("join: {name} (id {id}) from {from}"));
         let mut nodes = BTreeMap::new();
@@ -628,6 +916,9 @@ impl Core {
                 rx: RelRecv::default(),
                 sees: HashSet::new(),
                 asm: blob::Asm::default(),
+                latent: false,
+                latent_out: latent::Outbox::default(),
+                latent_in: latent::Inbox::default(),
                 scripts: false,
                 chat: false,
                 said: VecDeque::new(),
@@ -639,11 +930,16 @@ impl Core {
                 license,
                 vehicles: false,
                 session,
-                replaced: Vec::new(),
+                replaced,
+                combat: false,
+                shots: combat::Bucket::new(combat::SHOT_BURST),
+                hits: combat::Bucket::new(combat::HIT_BURST),
             },
         );
+        let key = self.pvp_key(id);
+        self.pvp.join(&key, now);
         self.say(&format!("{name} joined"));
-        self.script_in.push(ScriptIn::Joined { id, name });
+        self.script_in.push(ScriptIn::Joined { id, name, old });
         self.by_addr.insert(from, id);
         self.welcome(from, id, now);
     }
@@ -658,6 +954,10 @@ impl Core {
     }
 
     fn on_item(&mut self, id: u16, it: Item) {
+        // Put out by an earlier item of the same datagram.
+        if !self.players.contains_key(&id) {
+            return;
+        }
         match it {
             Item::Node { net, node, version, data } => {
                 let Some(e) = self.entities.get_mut(&net) else { return };
@@ -677,6 +977,9 @@ impl Core {
             }
             Item::Event { net, t, event, data } => {
                 if self.entities.get(&net).is_some_and(|e| e.owner == id) {
+                    if event == EVENT_SHOOT && net == id && !self.shot_passes(id, &data) {
+                        return;
+                    }
                     self.to_seers(net, Item::Event { net, t, event, data });
                 }
             }
@@ -706,7 +1009,18 @@ impl Core {
                     }
                     blob::KIND_EVENT => {
                         if let Some((name, args)) = blob::read_event(&body) {
-                            self.script_in.push(ScriptIn::Event { from: id, name, args });
+                            let verdict = self.limits.event(id, &name, args.len(), self.now);
+                            self.net_event(id, name, args, verdict);
+                        }
+                    }
+                    blob::KIND_HELLO_LATENT if !p.latent => {
+                        p.latent = true;
+                        self.blob_to(id, blob::KIND_HELLO_LATENT, &[]);
+                    }
+                    blob::KIND_LATENT => {
+                        if let Some((name, args)) = p.latent_in.push(&body).and_then(|b| blob::read_event(&b)) {
+                            let verdict = self.limits.latent_event(id, self.now);
+                            self.net_event(id, name, args, verdict);
                         }
                     }
                     blob::KIND_HELLO_CHAT if !p.chat => {
@@ -729,6 +1043,16 @@ impl Core {
                             self.on_seat_request(id, net, seat, take);
                         }
                     }
+                    blob::KIND_HELLO_COMBAT if !p.combat => {
+                        p.combat = true;
+                        let rule = self.pvp.rule.byte();
+                        self.blob_to(id, blob::KIND_HELLO_COMBAT, &[rule]);
+                    }
+                    blob::KIND_HIT if p.combat => {
+                        if let Some((target, damage, weapon)) = blob::read_hit(&body) {
+                            self.on_hit(id, target, damage, weapon);
+                        }
+                    }
                     blob::KIND_STATE => {
                         if let Some((bag, key, value)) = blob::read_state(&body) {
                             self.script_in.push(ScriptIn::State { from: id, bag, key, value });
@@ -738,6 +1062,104 @@ impl Core {
                 }
             }
             Item::Entity { .. } => {}
+        }
+    }
+
+    /// The key a player's PvP state is kept by: its license when its HELLO had one, else its name.
+    fn pvp_key(&self, id: u16) -> String {
+        match self.players.get(&id) {
+            Some(p) => match &p.license {
+                Some(l) => format!("license:{l}"),
+                None => format!("name:{}", p.name.to_ascii_lowercase()),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// A player's own SHOOT: within the caps of `combat` (rate, a finite target near the shooter).
+    fn shot_passes(&mut self, id: u16, data: &[u8]) -> bool {
+        let from = self.player_pos(id);
+        let now = self.now;
+        let ok = read_shot(data).is_some_and(|t| combat::shot_ok(t, from))
+            && self.players.get_mut(&id).is_some_and(|p| p.shots.take(now, combat::SHOT_RATE, combat::SHOT_BURST));
+        if ok {
+            self.combat.shots_relayed += 1;
+        } else {
+            self.combat.shots_dropped += 1;
+        }
+        ok
+    }
+
+    /// A HIT from player `id`: the caps of `combat`, then the PvP rule; then to the scripts' weaponDamageEvent
+    /// (when scripts run) or straight to its victim.
+    fn on_hit(&mut self, id: u16, target: u16, damage: u16, weapon: u64) {
+        let now = self.now;
+        let ok = target != id
+            && damage > 0
+            && self.players.get(&target).is_some_and(|p| p.combat)
+            && combat::hit_in_range(self.player_pos(id), self.player_pos(target))
+            && self.players.get_mut(&id).is_some_and(|p| p.hits.take(now, combat::HIT_RATE, combat::HIT_BURST));
+        if !ok {
+            self.combat.hits_dropped += 1;
+            return;
+        }
+        let (a, b) = (self.pvp_key(id), self.pvp_key(target));
+        if self.pvp.may_damage(&a, &b, now).is_err() {
+            self.combat.hits_dropped += 1;
+            return;
+        }
+        if damage > combat::DAMAGE_CAP {
+            self.combat.damage_capped += 1;
+        }
+        let damage = damage.min(combat::DAMAGE_CAP);
+        if self.script_damage {
+            self.script_in.push(ScriptIn::WeaponDamage { from: id, target, damage, weapon });
+        } else {
+            self.deliver_hurt(id, target, damage, weapon);
+        }
+    }
+
+    /// A hit the scripts let through (or any, with no scripts): to its victim, as KIND_HURT. The shooter may not
+    /// go passive for a while (`pvp`).
+    pub fn deliver_hurt(&mut self, from: u16, target: u16, damage: u16, weapon: u64) {
+        if !self.players.contains_key(&from) || !self.players.get(&target).is_some_and(|p| p.combat) {
+            self.combat.hits_dropped += 1;
+            return;
+        }
+        let key = self.pvp_key(from);
+        self.pvp.hurt_someone(&key, self.now);
+        self.combat.hits_delivered += 1;
+        self.blob_to(target, blob::KIND_HURT, &blob::hurt(from, damage.min(combat::DAMAGE_CAP), weapon));
+    }
+
+    /// A hit a weaponDamageEvent handler cancelled.
+    pub fn hurt_canceled(&mut self) {
+        self.combat.hits_canceled += 1;
+    }
+
+    /// A console line when shots or hits were counted since the last one, at most once a minute.
+    fn combat_log(&mut self, now: u64) {
+        if now.saturating_sub(self.combat_log_at) < 60_000 || self.combat_logged == (self.combat, self.pvp.stats) {
+            return;
+        }
+        self.combat_log_at = now;
+        self.combat_logged = (self.combat, self.pvp.stats);
+        let (c, p) = (self.combat, self.pvp.stats);
+        self.log.push(format!(
+            "combat: shots relayed {} dropped {}; hits delivered {} dropped {} cancelled {} capped {} (pvp {}: refused off {}, passive {}, same team {})",
+            c.shots_relayed, c.shots_dropped, c.hits_delivered, c.hits_dropped, c.hits_canceled, c.damage_capped,
+            self.pvp.rule.name(), p.refused_rule_off, p.refused_passive, p.refused_same_team
+        ));
+    }
+
+    /// An event a client sent, as its rate limiters judged it.
+    fn net_event(&mut self, from: u16, name: String, args: Vec<u8>, verdict: ratelimit::Verdict) {
+        match verdict {
+            ratelimit::Verdict::Take => self.script_in.push(ScriptIn::Event { from, name, args }),
+            ratelimit::Verdict::Ignore => {}
+            ratelimit::Verdict::Drop(why) => {
+                self.put_out(from, "kicked from the server", &why, &why);
+            }
         }
     }
 
@@ -757,11 +1179,37 @@ impl Core {
         p.said.push_back(now);
         let name = p.name.clone();
         self.log.push(format!("chat: {name}: {line}"));
+        // "/passive", "/pvp", "/team 2": the server's PvP commands, answered here.
+        let key = self.pvp_key(id);
+        if let Some(r) = self.pvp.command(&key, &name, &line, now) {
+            self.log.push(format!("pvp: {name}: {line} -> {}", r.to_sender));
+            self.chat_to(id, 0, "", &r.to_sender);
+            if let Some(o) = r.to_others {
+                let to: Vec<u16> = self.players.iter().filter(|(&i, p)| i != id && p.chat).map(|(&i, _)| i).collect();
+                for i in to {
+                    self.chat_to(i, 0, "", &o);
+                }
+            }
+            return;
+        }
+        // "/kick 3", "/ban ..", "/players": a command of the server's or of a resource, not a line
+        // for the others.
+        let word = line.strip_prefix('/').and_then(|l| l.split_whitespace().next()).map(str::to_ascii_lowercase);
+        if word.is_some_and(|w| admin::COMMANDS.contains(&w.as_str()) || self.script_commands.contains(&w)) {
+            self.script_in.push(ScriptIn::Command { from: id, line });
+            return;
+        }
         let body = blob::chat(id, &name, &line);
         let to: Vec<u16> = self.players.iter().filter(|(_, p)| p.chat).map(|(&i, _)| i).collect();
         for i in to {
             self.blob_to(i, blob::KIND_CHAT, &body);
         }
+    }
+
+    /// The commands the server scripts have registered now.
+    pub fn set_script_commands(&mut self, names: impl IntoIterator<Item = String>) {
+        self.script_commands.clear();
+        self.script_commands.extend(names);
     }
 
     /// A line from the server itself (joins, leaves, the console) to every player that shows chat.
@@ -798,8 +1246,11 @@ impl Core {
     }
 
     pub fn drop_player(&mut self, id: u16, why: &str) {
+        let key = self.pvp_key(id);
         let Some(p) = self.players.remove(&id) else { return };
+        self.pvp.leave(&key, self.now);
         self.by_addr.remove(&p.addr);
+        self.limits.forget(id);
         self.log.push(format!("leave: {} (id {id}): {why}", p.name));
         if why != RECONNECTED {
             self.say(&format!("{} {}", p.name, if why == "timed out" { "lost connection" } else { "left" }));
@@ -1099,7 +1550,10 @@ impl Core {
         for id in gone {
             self.drop_player(id, "timed out");
         }
+        self.kicked.retain(|_, k| now < k.until);
+        self.connecting_step(now);
         self.vehicles_step(now);
+        self.combat_log(now);
 
         let (rin, rout) = (self.cfg.range_in * self.cfg.range_in, self.cfg.range_out * self.cfg.range_out);
         let ids: Vec<u16> = self.players.keys().copied().collect();
@@ -1148,6 +1602,12 @@ impl Core {
                 p.tx.push(Item::Gone { net });
             }
             p.sees = sees;
+            // The next pieces of its latent events, behind what is already waiting.
+            for piece in p.latent_out.pump(now, p.tx.unacked()) {
+                for it in blob::split(blob::KIND_LATENT, &piece) {
+                    p.tx.push(it);
+                }
+            }
             let addr = p.addr;
             let mut out: Vec<Msg> = Vec::new();
             if moved.is_empty() {

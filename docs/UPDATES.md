@@ -51,7 +51,12 @@ The same zip can be built by hand: `tools\build.cmd <ViceHook folder>`, then
 ## What a release needs
 
 - One asset named `*-windows-x64.zip`, with `vimp.exe` at its root or inside one folder (as
-  `VI-MP-v0.2.3-windows-x64/`). GitHub's SHA-256 of the asset is checked before installing.
+  `VI-MP-v0.2.3-windows-x64/`), and `SHA256SUMS.txt` beside it (the workflow uploads both).
+- Before installing, `vimp.exe` checks the zip's SHA-256 (worked out in `cli/src/update.rs`, no other program)
+  against GitHub's digest of the asset and the zip's line in `SHA256SUMS.txt`. Both must agree when both are
+  there; a release with neither is refused, and so is a file that does not match (it is deleted).
+- Only HTTPS addresses under `https://github.com/bcortezf/VI-MP/releases/download/` are downloaded (GitHub's
+  redirect to its download host must be HTTPS too), except in a test with `VIMP_UPDATE_URL` (below).
 - Updates replace the files beside `vimp.exe`. Never replaced: `config.ini`, `vimp.ini`, and any file
   already in the `server` folder (`server.cfg`, resources).
 - A `vimp.exe` built in the repo (`target\release`) does not update itself.
@@ -67,4 +72,6 @@ vimp update
 ```
 
 `fake-api.json` is one release object, or a list of them for Beta, with `tag_name`, `prerelease`, and an
-asset with `name`, `size`, `digest` (`sha256:...`) and a `browser_download_url` (`file:///...` works).
+asset with `name`, `size`, `digest` (`sha256:...`) and a `browser_download_url` (`file:///...` works, and so does
+any host: only while `VIMP_UPDATE_URL` is set). It may also list a `SHA256SUMS.txt` asset. Without a SHA-256 the
+update is refused, in a test too.

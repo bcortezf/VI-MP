@@ -6,6 +6,8 @@
 // One client: joins, says HELLO_SCRIPTS, gets the resources and runs their client scripts here,
 // with natives answered by stubs (zeros; PlayerPedId a ped, GetEntityCoords a fixed place).
 // Prints what the scripts log. Exit code 0 when resources started and no script error happened.
+// VIMP_TEST_REMOTE=1: there is also another player, whose copy is made again after 4 s and who leaves after 8 s,
+// and the blips the scripts add and remove on it are counted.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -28,13 +30,20 @@ namespace {
 uint64_t g_nativeId = 0;
 uint64_t g_cells[16];
 int g_nativeCalls = 0;
+uint64_t g_pushed[16];
+int g_pushedN = 0;
+int g_blipsAdded = 0, g_blipsRemoved = 0;
+uint64_t g_lastRemoved = 0;
 }  // namespace
 
 VH_API void nativeInit(uint64_t id) {
     g_nativeId = id;
+    g_pushedN = 0;
     ++g_nativeCalls;
 }
-VH_API void nativePush64(uint64_t) {}
+VH_API void nativePush64(uint64_t v) {
+    if (g_pushedN < 16) g_pushed[g_pushedN++] = v;
+}
 VH_API uint64_t* nativeCall() {
     memset(g_cells, 0, sizeof g_cells);
     if (g_nativeId == 0x6471F11FF69D8A77ull) {  // PLAYER_PED_ID
@@ -45,6 +54,15 @@ VH_API uint64_t* nativeCall() {
     } else if (g_nativeId == 0x6C660BB25792A0F9ull) {  // GET_ENTITY_COORDS
         float v[4] = {-2349.1f, -5531.3f, 7.0f, 0};
         memcpy(g_cells, v, sizeof v);
+    } else if (g_nativeId == 0xD1F0E9882BD42914ull) {  // DOES_ENTITY_EXIST
+        g_cells[0] = 1;
+    } else if (g_nativeId == 0x2591839EDC08B3D0ull) {  // BLIP_ADD_FOR_ENTITY: a blip handle
+        g_cells[0] = 100 + static_cast<uint64_t>(++g_blipsAdded);
+    } else if (g_nativeId == 0xB8555AB50D3C3625ull && g_pushedN == 1) {  // REMOVE_BLIP(&blip): read and clear it
+        uint64_t* at = reinterpret_cast<uint64_t*>(g_pushed[0]);
+        g_lastRemoved = *at;
+        *at = 0;
+        ++g_blipsRemoved;
     }
     return g_cells;
 }
@@ -60,7 +78,7 @@ RelRecv g_rx;
 std::vector<uint8_t> g_blob;
 uint8_t g_blobKind = 0;
 int g_errors = 0;
-int g_blobs[8] = {};
+int g_blobs[32] = {};
 int g_rels = 0;
 int g_prompts = 0;  // prompts the scripts registered (native_prompts saw them)
 
@@ -95,7 +113,8 @@ void receive() {
             if (r.ok && g_id < 0) {
                 g_id = got;
                 printf("welcome, id %d\n", g_id);
-                sendBlob(1, {});  // HELLO_SCRIPTS
+                sendBlob(14, {});  // HELLO_LATENT
+                sendBlob(1, {});   // HELLO_SCRIPTS
             }
             break;
         }
@@ -118,7 +137,7 @@ void receive() {
                     std::vector<uint8_t> body;
                     body.swap(g_blob);
                     g_blobKind = 0;
-                    ++g_blobs[got.blobKind];
+                    if (got.blobKind < 32) ++g_blobs[got.blobKind];
                     scripts::onBlob(got.blobKind, body);
                 }
             }
@@ -151,6 +170,7 @@ int main(int argc, char** argv) {
 
     scripts::Env env;
     env.sendBlob = [](uint8_t kind, const std::vector<uint8_t>& body) { sendBlob(kind, body); };
+    env.pending = []() { return g_tx.pending.size(); };
     env.log = [](const char* line) {
         printf("%s\n", line);
         if (strstr(line, "script error")) ++g_errors;
@@ -162,7 +182,19 @@ int main(int argc, char** argv) {
     }, true);
     env.myServerId = []() { return g_id; };
     env.myName = []() { return std::string("scripts_test"); };
-    env.remotes = []() { return std::vector<scripts::Env::Remote>{}; };
+    static bool fakeRemote = getenv("VIMP_TEST_REMOTE") != nullptr;
+    static uint64_t began = GetTickCount64();
+    env.remotes = []() {
+        std::vector<scripts::Env::Remote> out;
+        uint64_t t = GetTickCount64() - began;
+        if (fakeRemote && g_id >= 0 && t < 8000) {
+            Entity ped;
+            ped.a = t < 4000 ? 0x3333u : 0x4444u;  // the copy is made again: another ped
+            ped.b = 1;
+            out.push_back({g_id + 1, "Other", ped});
+        }
+        return out;
+    };
     char tmp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     scripts::init(env, tmp);
@@ -193,8 +225,8 @@ int main(int argc, char** argv) {
         static uint64_t lastStat = 0;
         if (now - lastStat >= 1000) {
             lastStat = now;
-            printf("t=%llus rel=%d blobs: event %d file %d start %d state %d convar %d\n", (unsigned long long)((now - start) / 1000), g_rels,
-                   g_blobs[2], g_blobs[3], g_blobs[4], g_blobs[6], g_blobs[7]);
+            printf("t=%llus rel=%d blobs: event %d file %d start %d state %d convar %d latent %d\n", (unsigned long long)((now - start) / 1000),
+                   g_rels, g_blobs[2], g_blobs[3], g_blobs[4], g_blobs[6], g_blobs[7], g_blobs[15]);
         }
         Sleep(16);
     }
@@ -207,5 +239,7 @@ int main(int argc, char** argv) {
     send(Writer(BYE));
     printf("resources running: %zu, natives called: %d, script errors: %d, prompts registered: %d\n", scripts::running(), g_nativeCalls,
            g_errors, g_prompts);
+    if (fakeRemote)
+        printf("blips: %d added, %d removed, last removed %llu\n", g_blipsAdded, g_blipsRemoved, (unsigned long long)g_lastRemoved);
     return scripts::running() > 0 && g_errors == 0 ? 0 : 1;
 }

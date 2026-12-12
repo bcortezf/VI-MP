@@ -4,7 +4,8 @@
 //
 // It stands in for ViceHook's overlay: rectangles, Segoe UI text and images, painted with GDI+ in the same
 // order. Scenes: 0 everything (every part with sample players), 1 joining, 2 no answer, 4 the settings menu,
-// 5 voice (we talk, two others talk), 6 the menu's voice rows, 7 voice problems (no reply, silent microphone).
+// 5 voice (we talk, two others talk), 6 the menu's voice rows, 7 voice problems (no reply, silent microphone),
+// 8 waiting on playerConnecting, 9 refused with a long reason.
 #include <windows.h>
 
 #include <algorithm>
@@ -169,6 +170,12 @@ int wmain(int argc, wchar_t** argv) {
                       {"Microphone and speakers", "Hear yourself", "", "", 1},
                       {"Microphone and speakers", "Test the speakers", "Play", "", -1, -1, -1, -1, true}};
             menu(v);
+        } else if (scene == 8) {
+            badge({0, "Leonida Roleplay", "Alex", "queue: You are number 3 of 12 in the queue.\nallowlist: Checking your account...", 0});
+        } else if (scene == 9) {
+            badge({3, "Leonida Roleplay", "Alex",
+                   "You are not on the allow list of this server. Ask for a place on our community page, with the name you play "
+                   "with and the license identifier shown in the log, and come back once someone answers you.", 0});
         } else {
             playerList({}, 0, "PLAYERS", "0 near", "F3");
             badge({scene == 1 ? 0 : (scene == 2 ? 2 : 3), "190.12.44.7:7788", "Alex", "server full", 0});

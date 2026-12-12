@@ -16,6 +16,8 @@ namespace scripts {
 struct Env {
     // A blob to the server (proto/src/blob.rs kinds), reliably and in order.
     void (*sendBlob)(uint8_t kind, const std::vector<uint8_t>& body) = nullptr;
+    // Reliable items sent to the server and not acked yet (latent events wait while there are many).
+    size_t (*pending)() = nullptr;
     void (*log)(const char* line) = nullptr;
     // My server id (-1 before WELCOME).
     int (*myServerId)() = nullptr;
@@ -33,10 +35,13 @@ struct Env {
     int (*vehicleResult)(int ticket, Entity* out) = nullptr;
     // The vimp.exe that shows resource pages (nui.h); empty: none.
     std::string nuiHost;
+    // scripts=0 in vimp.ini: onBlob takes nothing.
+    bool enabled = true;
 };
 
 void init(const Env& env, const std::string& dataDir);
-// A whole blob from the server (KIND_FILE, KIND_START, KIND_STOP, KIND_EVENT, KIND_STATE, KIND_CONVAR).
+// A whole blob from the server (KIND_FILE, KIND_START, KIND_STOP, KIND_EVENT, KIND_STATE, KIND_CONVAR,
+// KIND_HELLO_LATENT, KIND_LATENT).
 void onBlob(uint8_t kind, const std::vector<uint8_t>& body);
 // Every frame: threads due, key mappings.
 void tick();

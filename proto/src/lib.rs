@@ -17,6 +17,7 @@
 
 pub mod blob;
 pub mod client;
+pub mod latent;
 pub mod rec;
 pub mod sim;
 mod timeline;
@@ -40,6 +41,8 @@ pub const MIN_RANGE: f32 = 50.0;
 pub const MAX_RANGE: f32 = 1000.0;
 pub const RANGE_HYSTERESIS: f32 = 50.0;
 pub const MAX_NAME: usize = 32;
+/// The most bytes of the whole reason of a REFUSE (`Msg::refuse_with_text`).
+pub const MAX_REFUSE_TEXT: usize = 512;
 /// The most bytes of data in one node or event.
 pub const MAX_DATA: usize = 200;
 
@@ -64,6 +67,8 @@ pub const VOICE_STATE: u8 = 8;
 pub const VOICE_FROM: u8 = 14;
 /// Server to client: what became of the voice frames we sent (at most four a second while talking).
 pub const VOICE_ACK: u8 = 15;
+/// Server to client: not let in yet, and the text for its screen (playerConnecting deferrals).
+pub const CONNECTING: u8 = 16;
 /// VOICE_ACK flag: a server script muted us, our frames go to no one.
 pub const VA_MUTED: u8 = 1;
 /// VOICE flag: also to every player within `range` metres of the speaker (the server's positions).
@@ -100,6 +105,12 @@ pub const NODE_HEALTH: u8 = 5;
 pub const NODE_MOTION: u8 = 6;
 /// On a vehicle: i8 steering, u8 throttle, u8 brake, u8 handbrake (its driver's controls).
 pub const NODE_CONTROLS: u8 = 7;
+/// On a vehicle, from its owner: 6 bytes of parts (doors open, doors broken, tyres burst, windows gone, body and
+/// engine health x 250), u8 flags (bit 0 burnout), u32 preset (client/vehstate.h).
+pub const NODE_VEHSTATE: u8 = 8;
+/// On a player, from its owner: what it wears, in up to three parts (nodes 9, 10 and 11; client/outfit.h): u8 format
+/// (1), u8 parts, u8 items in all, u8 0, u32 fold of the whole list, then up to 24 items of u32 hash, u32 variant.
+pub const NODE_OUTFIT: u8 = 9;
 
 // Event kinds (things that happen at a moment).
 pub const EVENT_JUMP: u8 = 1;
@@ -635,6 +646,55 @@ impl Msg {
             return None;
         }
         Some(u64::from_le_bytes(b[AT..AT + 8].try_into().ok()?))
+    }
+
+    /// A REFUSE with, after the short reason every client reads, the whole one: u16 length and UTF-8, at
+    /// most [`MAX_REFUSE_TEXT`] bytes (an older client reads no further than the short one).
+    pub fn refuse_with_text(reason: &str, text: &str) -> Vec<u8> {
+        let mut b = Msg::Refuse { reason: reason.into() }.encode();
+        let mut end = text.len().min(MAX_REFUSE_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        b.extend_from_slice(&(end as u16).to_le_bytes());
+        b.extend_from_slice(&text.as_bytes()[..end]);
+        b
+    }
+
+    /// CONNECTING: the server has not let this client in yet; `text` is for its screen. `session`:
+    /// the one of the HELLO it answers.
+    pub fn connecting(session: u64, text: &str) -> Vec<u8> {
+        let mut end = text.len().min(MAX_REFUSE_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut w = W::new(CONNECTING);
+        w.u64(session);
+        w.0.extend_from_slice(&(end as u16).to_le_bytes());
+        w.0.extend_from_slice(&text.as_bytes()[..end]);
+        w.0
+    }
+
+    /// A CONNECTING's session and text.
+    pub fn read_connecting(b: &[u8]) -> Option<(u64, String)> {
+        if b.len() < 13 || b[..2] != MAGIC || b[2] != CONNECTING {
+            return None;
+        }
+        let session = u64::from_le_bytes(b[3..11].try_into().ok()?);
+        let len = u16::from_le_bytes(b[11..13].try_into().ok()?) as usize;
+        let s = b.get(13..13 + len.min(MAX_REFUSE_TEXT))?;
+        Some((session, String::from_utf8(s.to_vec()).ok()?))
+    }
+
+    /// The whole reason of a REFUSE, if it carries one.
+    pub fn refuse_text(b: &[u8]) -> Option<String> {
+        if b.len() < 4 || b[..2] != MAGIC || b[2] != REFUSE {
+            return None;
+        }
+        let at = 4 + b[3] as usize;
+        let len = u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize;
+        let s = b.get(at + 2..at + 2 + len.min(MAX_REFUSE_TEXT))?;
+        String::from_utf8(s.to_vec()).ok()
     }
 }
 

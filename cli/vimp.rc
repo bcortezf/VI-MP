@@ -1,3 +1,0 @@
-// vimp.exe's icon (design/icon.html and design/icon-small.html, made into cli/vimp.ico). Ordinal 1 is also the
-// window's and the taskbar's icon (cli/src/window.rs).
-1 ICON "vimp.ico"

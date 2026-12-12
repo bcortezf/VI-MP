@@ -7,6 +7,8 @@
 # A tag must match `version` in cli/Cargo.toml (tags with "-ci." are test builds and skip that check).
 # Notes come from docs/releases/<tag>.md when it exists, otherwise GitHub writes them from the commits;
 # the SHA-256 list is added at the end either way. See docs/UPDATES.md.
+# Each release carries the zip, SHA256SUMS.txt (the updater checks the zip against it) and a GitHub build
+# provenance attestation of the zip and the programs in it (`gh attestation verify`, docs/SECURITY.md).
 name: Release
 
 on:
@@ -17,6 +19,9 @@ on:
 
 permissions:
   contents: write
+  # actions/attest-build-provenance: a signed statement that this workflow built the release files.
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -127,15 +132,45 @@ jobs:
           cmake --build build/client --config Release --target vimp
           if ($LASTEXITCODE) { throw 'vimp.asi build failed' }
 
+      # Code signing: OFF. VI:MP's programs are not signed yet; that is the main reason SmartScreen says "unknown
+      # publisher" (docs/SECURITY.md). To turn it on: pick a provider (an OV/EV certificate, Azure Trusted Signing,
+      # SignPath's open-source programme...), keep its credentials in repository secrets, set the repository
+      # variable WINDOWS_SIGNING to "true", and put the provider's signing command in place of the `throw` below,
+      # for every file in $files. It runs before Package so the zip, SHA256SUMS.txt and the attestation all cover
+      # the signed files. Until then this step is skipped.
+      - name: Sign programs (skipped unless WINDOWS_SIGNING is "true")
+        if: steps.ver.outputs.skip != 'true' && vars.WINDOWS_SIGNING == 'true'
+        run: |
+          $files = @(
+            'target/release/vimp.exe', 'target/release/vimp-server.exe', 'target/release/vimp-bot.exe',
+            'build/client/Release/vimp.asi',
+            "$env:VICEHOOK_DIR/build/Release/ViceHook.dll", "$env:VICEHOOK_DIR/build/Release/xinput1_4.dll"
+          )
+          $files | ForEach-Object { if (-not (Test-Path $_)) { throw "missing: $_" } }
+          throw 'WINDOWS_SIGNING is "true" but no signing provider is set up in .github/workflows/release.yml yet'
+
       - name: Package
         if: steps.ver.outputs.skip != 'true'
         run: ./tools/package-release.ps1 -Version '${{ steps.ver.outputs.version }}' -ViceHook $env:VICEHOOK_DIR -Out dist
+
+      - name: Attest build provenance
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/VI-MP-*/*.exe
+            dist/VI-MP-*/*.asi
+            dist/VI-MP-*/*.dll
+            dist/VI-MP-*/loader/*.dll
 
       - uses: actions/upload-artifact@v4
         if: steps.ver.outputs.skip != 'true'
         with:
           name: VI-MP-${{ steps.ver.outputs.tag }}-windows-x64
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
 
       - name: Publish release
         if: steps.ver.outputs.skip != 'true'
@@ -145,6 +180,7 @@ jobs:
           $tag = '${{ steps.ver.outputs.tag }}'
           $ver = '${{ steps.ver.outputs.version }}'
           $zip = "dist/VI-MP-v$ver-windows-x64.zip"
+          $sumsFile = 'dist/SHA256SUMS.txt'
           $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
           $own = "docs/releases/$tag.md"
           if (Test-Path $own) {
@@ -154,19 +190,19 @@ jobs:
             if ($LASTEXITCODE) { $gen = '' }
             ("**Experimental.** VI:MP is an early multiplayer mod for GTA VI running under larp. Expect bugs and back up your saves.`n`nSee ``README-RELEASE.txt`` in the zip to install and play.`n`n" + ($gen -join "`n")) | Set-Content -NoNewline $notes
           }
-          $sums = Get-Content dist/SHA256SUMS.txt
+          $sums = Get-Content $sumsFile
           Add-Content $notes "`n`n## SHA-256`n`n``````"
           Add-Content $notes $sums
           Add-Content $notes '```'
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag already exists: replacing its zip only."
-            gh release upload $tag $zip --clobber
+            Write-Host "Release $tag already exists: replacing its zip and SHA256SUMS.txt only."
+            gh release upload $tag $zip $sumsFile --clobber
           } else {
             $flags = @('--title', "VI:MP v$ver", '--notes-file', $notes)
             if ('${{ github.ref_type }}' -eq 'tag') { $flags += '--verify-tag' } else { $flags += @('--target', '${{ github.sha }}') }
             if ('${{ steps.ver.outputs.prerelease }}' -eq 'true') { $flags += @('--prerelease', '--latest=false') } else { $flags += '--latest' }
-            gh release create $tag $zip @flags
+            gh release create $tag $zip $sumsFile @flags
           }
           if ($LASTEXITCODE) { throw 'publishing the release failed' }
