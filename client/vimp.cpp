@@ -131,7 +131,7 @@ struct Settings {
     int taskMs = 0;                          // task_ms: a new walk order this often (0: follow.h's 200 ms)
     float minRate = 0.8f;                    // min_rate: lead's slowest walk animation while ahead
     float retaskDeg = 0.0f;                  // retask_deg: lead gives a new walk order only past this turn (0: every 200 ms)
-    float nudge = 0.0f;                      // nudge: lead slides the ped this part of its gap per second (0 off)
+    float nudge = 1.5f;                      // nudge: lead slides the ped this part of its gap per second (0 off, as before)
     float maxRate = 1.4f;                    // max_rate: lead's fastest walk animation while catching up (1.6 crashed the game while sprinting)
     bool blendAsSpeed = false;               // blend_as=speed (see drive)
     bool forceGait = true;                   // force_gait: lead holds the sender's gait every frame
@@ -151,7 +151,8 @@ struct Settings {
     bool downSync = false, duckSync = false, climbSync = false;  // stance_sync=1 (all) or down_sync, duck_sync, climb_sync
     int duckDetect = 0;                      // duck_detect: how we tell we crouch: 0 ducking (IS_PED_DUCKING), 1 crouch, 2 height
     float duckHeight = 0.70f;                // duck_height: duck_detect=height, crouched below this height above the ground
-    bool meleeSync = false;                  // melee_sync=1: a remote's punches are played (TASK_COMBAT_PED: real AI)
+    bool meleeSync = true;                   // melee_sync: a remote's punches are played (TASK_COMBAT_PED: real AI); 0 off
+    bool copyHitGuard = true;                // copy_hit_guard: what a copy's own blows or car take from us is given back
     int carControls = 0;                     // car_controls: 0 off, 1 the game's controls store, 2 (bias) steer bias only
     bool carControlsSend = true;             // car_controls_send=0: do not read or send our own controls
     std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
@@ -449,7 +450,9 @@ void loadSettings() {
     }
     g_cfg.leadMs = std::atoi(iniString("lead_ms", "700").c_str());
     g_cfg.forceGait = iniString("force_gait", "0") == "1";
-    g_cfg.nudge = static_cast<float>(std::atof(iniString("nudge", "0").c_str()));
+    // 1.5 by default: the walk animation's rate gave the copy no ground (1.3 m behind at its sender's 1.9 m/s with the
+    // rate at 1.4). follow_test with a ped like that: 0.51 m off on average, 3.2 m at most; nudged 1.5: 0.19 and 1.1.
+    g_cfg.nudge = static_cast<float>(std::atof(iniString("nudge", "1.5").c_str()));
     g_cfg.retaskDeg = static_cast<float>(std::atof(iniString("retask_deg", "0").c_str()));
     g_cfg.minRate = static_cast<float>(std::atof(iniString("min_rate", "0.8").c_str()));
     g_cfg.taskMs = std::atoi(iniString("task_ms", "0").c_str());
@@ -484,7 +487,10 @@ void loadSettings() {
         (void)all;
         g_cfg.climbSync = iniString("climb_sync", all ? "1" : "0") == "1";
     }
-    g_cfg.meleeSync = iniString("melee_sync", "0") == "1";
+    // On by default since 0.2.7-beta.5 (punches were not shown at all), with copy_hit_guard: the copy's own blows
+    // take nothing from us, only its player's real hits (HURT) do.
+    g_cfg.meleeSync = iniString("melee_sync", "1") == "1";
+    g_cfg.copyHitGuard = iniString("copy_hit_guard", "1") != "0";
     {
         std::string dd = iniString("duck_detect", "ducking");
         g_cfg.duckDetect = dd == "crouch" || dd == "1" ? 1 : dd == "height" || dd == "2" ? 2 : 0;
@@ -712,7 +718,7 @@ struct Remote {
     // - ahead) and beside it, how often it was placed part of the way, and the walk animation's rate. Says whether
     // a copy that is "off" lags, runs ahead or cuts corners.
     struct MoveStats {
-        int n = 0, places = 0, rateN = 0;
+        int n = 0, places = 0, rateN = 0, nudges = 0;
         double behindSum = 0, besideSum = 0, rateSum = 0;
     } diagMove;
     bool keptIn = false;                  // enter_keep: seated before its sender, left in (logged once)
@@ -3289,7 +3295,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     float curA[3] = {cur.x, cur.y, cur.z}, curV[3] = {0, 0, zVel};
     follow::Step o = follow::step(g_cfg.move, fk, rm.follow, tg, curA, curV, now);
     if (o.place) {
-        ++rm.diagMove.places;
+        if (o.nudged) ++rm.diagMove.nudges;
+        else ++rm.diagMove.places;
         bool full = o.err > fk.teleportM || g_cfg.move == follow::SET;
         bool fromFar = o.err > fk.teleportM;
         if (fromFar && g_cfg.placeClear) {
@@ -3839,9 +3846,9 @@ uint32_t g_resentSeen = 0;
 // "moving: 1.20 m behind, 0.30 m beside, placed 2, rate 1.35": where a moving copy is against its pose this second.
 std::string moveText(const Remote::MoveStats& m) {
     if (!m.n) return "";
-    char b[128];
-    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, rate %.2f", m.behindSum / m.n, m.besideSum / m.n,
-                  m.places, m.rateN ? m.rateSum / m.rateN : 0.0);
+    char b[160];
+    std::snprintf(b, sizeof b, " | moving: %.2f m behind, %.2f m beside, placed %d, nudged %d, rate %.2f", m.behindSum / m.n,
+                  m.besideSum / m.n, m.places, m.nudges, m.rateN ? m.rateSum / m.rateN : 0.0);
     return b;
 }
 

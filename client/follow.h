@@ -29,7 +29,7 @@ struct Params {
     float leadAheadS = 1.0f;  // lead: further, so the ped never slows down for its goal
     float maxRate = 1.4f;     // lead: the walk animation at most this fast while behind
     float minRate = 0.8f;     // lead: and at least this fast while ahead
-    float nudgeRate = 0.0f;   // lead: slide this part of the gap per second (1.5: ~78 % in a second); 0 off
+    float nudgeRate = 0.0f;   // lead: slide this part of the gap per second (1.5: ~78 % in a second); 0 off (vimp.ini nudge=1.5)
     uint32_t taskEveryMs = 200;
     // lead: a new walk order only when it changes something (each one restarts the ped's stride):
     // the gait changed, the way turned more than this, the ped is near the last goal, or this long passed. 0: always.
@@ -58,6 +58,7 @@ struct State {
 
 struct Step {
     bool place = false;    // SET_ENTITY_COORDS to placePos, heading
+    bool nudged = false;   // lead: this place is the nudge (a few cm toward the pose), not a placing
     float placePos[3] = {};
     bool setVel = false;   // SET_ENTITY_VELOCITY to vel
     float vel[3] = {};
@@ -146,6 +147,7 @@ inline Step step(Mode mode, const Params& k, State& s, const Target& t, const fl
         float dt = std::fmin(static_cast<float>(now - s.lastStep) / 1000.0f, 0.1f);
         float part = 1.0f - std::exp(-k.nudgeRate * dt);
         o.place = true;
+        o.nudged = true;
         o.placePos[0] = cur[0] + dx * part;
         o.placePos[1] = cur[1] + dy * part;
         o.placePos[2] = cur[2];

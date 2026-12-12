@@ -80,9 +80,14 @@ static Row aheadOf(const std::vector<Row>& rows, const Row& r, double t, double 
 static double g_aheadMs = 700;
 static bool g_adapt = false;
 
-static Result run(const std::vector<Row>& rows, follow::Mode mode) {
+// rateWorks=false: SET_PED_MOVE_RATE_OVERRIDE plays the animation faster but the ped covers no more ground (what the
+// game showed: a copy 1.3 m behind at its sender's 1.9 m/s with the rate at 1.4). The game also takes its time to
+// start a walk order (reactMs). nudge: follow::Params::nudgeRate.
+static Result run(const std::vector<Row>& rows, follow::Mode mode, bool rateWorks = true, float nudge = 0.0f, double reactMs = 0) {
     follow::Params k;
     k.retaskTurnDeg = 12.0f;
+    k.nudgeRate = nudge;
+    double startAt = -1;
     follow::State s;
     const double dt = 1.0 / 30.0;  // larp's frame rate in these tests
     float pos[3], vel[3] = {0, 0, 0}, goal[3];
@@ -115,13 +120,18 @@ static Result run(const std::vector<Row>& rows, follow::Mode mode) {
             for (int i = 0; i < 3; ++i) goal[i] = o.goal[i];
             gaitSpeed = o.blend <= 1.f ? 1.6f : (o.blend <= 2.f ? 4.6f : 7.2f);
             baseSpeed = gaitSpeed;
+            if (!walking && startAt < 0) startAt = t + reactMs;
             walking = true;
         }
-        if (o.stand) walking = false;
-        if (o.moveRate > 0) gaitSpeed = baseSpeed * o.moveRate;
+        if (o.stand) {
+            walking = false;
+            startAt = -1;
+        }
+        if (o.moveRate > 0 && rateWorks) gaitSpeed = baseSpeed * o.moveRate;
+        bool started = walking && (startAt < 0 || t >= startAt);
         // The animation: toward the goal at the gait's speed, 6 m/s² at most.
         float want[2] = {0, 0};
-        if (walking) {
+        if (started) {
             float gx = goal[0] - pos[0], gy = goal[1] - pos[1], g = std::sqrt(gx * gx + gy * gy);
             if (g > 0.3f) {
                 want[0] = gx / g * gaitSpeed;
@@ -170,8 +180,18 @@ int main(int argc, char** argv) {
     for (auto [n, r] : {std::pair{"task ", task}, std::pair{"blend", blend}, std::pair{"lead ", lead}})
         std::printf("  %s: off avg %.2f m, max %.2f m, running avg %.2f m, placed %d times\n", n, r.avg, r.max, r.avgRun,
                     r.placed);
+    // The ped the game showed: the rate gives no ground, a walk order starts 300 ms late.
+    Result leadGame = run(rows, follow::LEAD, false, 0.0f, 300), nudged = run(rows, follow::LEAD, false, 1.0f, 300);
+    std::printf("  lead, game-like ped (no ground from the rate, 300 ms to start): off avg %.2f m, max %.2f m, running %.2f m, placed %d\n",
+                leadGame.avg, leadGame.max, leadGame.avgRun, leadGame.placed);
+    std::printf("  lead + nudge 1.0, same ped: off avg %.2f m, max %.2f m, running %.2f m, placed %d\n", nudged.avg, nudged.max,
+                nudged.avgRun, nudged.placed);
+    for (float n : {0.5f, 1.5f, 2.0f, 3.0f}) {
+        Result r = run(rows, follow::LEAD, false, n, 300);
+        std::printf("  lead + nudge %.1f: off avg %.2f m, max %.2f m, running %.2f m\n", n, r.avg, r.max, r.avgRun);
+    }
     bool ok = blend.avg < task.avg && blend.avgRun < task.avgRun && blend.avg < 0.5 && blend.placed <= task.placed &&
-              lead.avg < task.avg;
+              lead.avg < task.avg && nudged.avg < leadGame.avg * 0.7;
     std::printf("follow_test: %s\n", ok ? "all ok (blend and lead follow closer than task)" : "FAILED");
     return ok ? 0 : 1;
 }

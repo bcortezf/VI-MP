@@ -11,6 +11,10 @@ model=auto
 fallback_model=32EDCFD0174003E8
 ; lead: walk orders aimed further ahead and a faster walk animation while behind (best in the game autotest: 1.0 m avg, never placed). blend: also a velocity (broke the gait in game). task: walk orders only. set: placed every frame.
 move=lead
+; nudge (lead): each frame the copy slides this part of its gap per second toward where its player is, a few cm, the walk
+; animation still playing. The faster walk animation gave the copy no ground in the game (1.3 m behind at its player's
+; speed); 1.5 halves the gap in follow_test. 0: off, as before 0.2.7-beta.5. [moving: ... nudged N]
+nudge=1.5
 ; Name tags over remote players (1/0) and how high above their position.
 tags=1
 tag_height=1.0
@@ -129,9 +133,12 @@ stance_sync=0
 ; of all three goes to the log either way, to see which one works in this build. [crouch:]
 duck_detect=ducking
 duck_height=0.70
-; melee_sync=1: a remote player punching a player is played with the game's own fighting (TASK_COMBAT_PED, real AI:
-; it may hurt). Your punches are always sent. [melee:]
-melee_sync=0
+; melee_sync=1 (default since 0.2.7-beta.5): a remote player punching a player is played with the game's own fighting
+; (TASK_COMBAT_PED, real AI). Your punches are always sent. 0: not played (as before). [melee:]
+melee_sync=1
+; copy_hit_guard=1: health that a copy's own blows or car take from you here is given back; only the real hits, which
+; their player's game reports, count. 0: off. [combat: ... given back]
+copy_hit_guard=1
 ; car_controls: what is done here with the steering and pedals of the other players' cars. 1: all of them are
 ; written into the car's copy (the game's own controls store, under its script lock; each function is checked
 ; against the dump first). bias: only the steering, with SET_VEHICLE_STEER_BIAS. 0: nothing. [car controls:]
